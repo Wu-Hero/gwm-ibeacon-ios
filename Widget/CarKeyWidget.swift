@@ -21,7 +21,7 @@ struct CarKeyProvider: TimelineProvider {
 }
 
 struct NoopControlIntent: AppIntent {
-    static var title: LocalizedStringResource = "车辆控制"
+    static let title: LocalizedStringResource = "车辆控制"
     static var openAppWhenRun: Bool { false }
 
     func perform() async throws -> some IntentResult {
