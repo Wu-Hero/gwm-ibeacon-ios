@@ -50,6 +50,7 @@ public struct ProjectionStore: Sendable {
     @discardableResult
     public func save(_ projection: WidgetProjection, expectedIdentity: ProjectionIdentity? = nil) throws -> Bool {
         try withFileLock(lockURL) {
+            if let expectedIdentity, !projection.identity.matches(expectedIdentity) { return false }
             if let existing = try store.load(WidgetProjection.self, from: Self.fileName) {
                 if existing.version >= projection.version { return false }
                 if let expectedIdentity, !existing.identity.matches(expectedIdentity) { return false }

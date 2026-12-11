@@ -44,8 +44,8 @@ public enum VehicleStatusParser {
             batteryPercent: UnitNumber.int(from: payload["powerBatteryPercent"]),
             cabinTemperatureC: UnitNumber.double(from: payload["cbnTemp"]),
             speedKmh: UnitNumber.double(from: payload["vehicleSpeed"]),
-            locked: lockState(payload["mainDrveDoorLockSts"]),
-            trunkOpen: onOff(payload["backDoorSts"]),
+            locked: lockState(field(payload, "door", "mainDrveDoorLockSts")),
+            trunkOpen: onOff(field(payload, "door", "backDoorSts")),
             sentinelOn: sentinelState(payload["sentinelModests"]),
             windowsClosed: windowsClosed(payload),
             tires: tires(payload),
@@ -53,6 +53,16 @@ public enum VehicleStatusParser {
             longitude: UnitNumber.double(from: payload["longitude"])
         )
         return VehicleStatusParseResult(code: code, snapshot: snapshot, issue: nil)
+    }
+
+    /// Reads `key` from a nested status group such as `door` or `tirePress`, and
+    /// falls back to a flat root key because captured payloads contain both
+    /// shapes (see the documented `vehicleStatusInfo` sample).
+    private static func field(_ payload: [String: JSONValue], _ group: String, _ key: String) -> JSONValue? {
+        if let grouped = payload[group]?.decodedJSONValue?.objectValue?[key] {
+            return grouped
+        }
+        return payload[key]
     }
 
     private static func codeString(_ value: JSONValue?) -> String? {
@@ -99,33 +109,35 @@ public enum VehicleStatusParser {
         let keys = ["lfWinPosnSts", "rfWinPosnSts", "lbWinPosnSts", "rbWinPosnSts"]
         var states: [Int] = []
         for key in keys {
-            guard let value = UnitNumber.int(from: payload[key]) else { return nil }
+            guard let value = UnitNumber.int(from: field(payload, "windows", key)) else { return nil }
             guard value == 1 || value == 2 else { return nil }
             states.append(value)
         }
-        guard !states.isEmpty else { return nil }
         return states.allSatisfy { $0 == 1 }
     }
 
     private static func tires(_ payload: [String: JSONValue]) -> TireReadings? {
-        let keys = ["lfTirePressVal", "rfTirePressVal", "lbTirePressVal", "rbTirePressVal",
-                    "lfTireTempVal", "rfTireTempVal", "lbTireTempVal", "rbTireTempVal",
-                    "lfTirePressIndcrSts", "rfTirePressIndcrSts", "lbTirePressIndcrSts", "rbTirePressIndcrSts"]
-        guard keys.contains(where: { payload[$0] != nil }) else { return nil }
+        let pressKeys = ["lfTirePressVal", "rfTirePressVal", "lbTirePressVal", "rbTirePressVal"]
+        let tempKeys = ["lfTireTempVal", "rfTireTempVal", "lbTireTempVal", "rbTireTempVal"]
+        let indicatorKeys = ["lfTirePressIndcrSts", "rfTirePressIndcrSts", "lbTirePressIndcrSts", "rbTirePressIndcrSts"]
+        func press(_ key: String) -> JSONValue? { field(payload, "tirePress", key) }
+        func temp(_ key: String) -> JSONValue? { field(payload, "tireTemp", key) }
+        guard (pressKeys + indicatorKeys).contains(where: { press($0) != nil }) || tempKeys.contains(where: { temp($0) != nil }) else {
+            return nil
+        }
 
-        let indicators = ["lfTirePressIndcrSts", "rfTirePressIndcrSts", "lbTirePressIndcrSts", "rbTirePressIndcrSts"]
-            .compactMap { UnitNumber.int(from: payload[$0]) }
+        let indicators = indicatorKeys.compactMap { UnitNumber.int(from: press($0)) }
         let allNormal = indicators.isEmpty ? nil : indicators.allSatisfy { $0 == 0 }
 
         return TireReadings(
-            leftFrontKPa: UnitNumber.int(from: payload["lfTirePressVal"]),
-            rightFrontKPa: UnitNumber.int(from: payload["rfTirePressVal"]),
-            leftRearKPa: UnitNumber.int(from: payload["lbTirePressVal"]),
-            rightRearKPa: UnitNumber.int(from: payload["rbTirePressVal"]),
-            leftFrontC: UnitNumber.double(from: payload["lfTireTempVal"]),
-            rightFrontC: UnitNumber.double(from: payload["rfTireTempVal"]),
-            leftRearC: UnitNumber.double(from: payload["lbTireTempVal"]),
-            rightRearC: UnitNumber.double(from: payload["rbTireTempVal"]),
+            leftFrontKPa: UnitNumber.int(from: press("lfTirePressVal")),
+            rightFrontKPa: UnitNumber.int(from: press("rfTirePressVal")),
+            leftRearKPa: UnitNumber.int(from: press("lbTirePressVal")),
+            rightRearKPa: UnitNumber.int(from: press("rbTirePressVal")),
+            leftFrontC: UnitNumber.double(from: temp("lfTireTempVal")),
+            rightFrontC: UnitNumber.double(from: temp("rfTireTempVal")),
+            leftRearC: UnitNumber.double(from: temp("lbTireTempVal")),
+            rightRearC: UnitNumber.double(from: temp("rbTireTempVal")),
             allNormal: allNormal
         )
     }
