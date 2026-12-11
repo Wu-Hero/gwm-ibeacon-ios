@@ -24,7 +24,7 @@ public enum JWT {
     }
 
     public static func secondsRemaining(_ token: String, now: Date = .now) -> TimeInterval? {
-        guard let expiration else { return nil }
-        return expiration.timeIntervalSince(now)
+        guard let expiresAt = Self.expiration(token) else { return nil }
+        return expiresAt.timeIntervalSince(now)
     }
 }
