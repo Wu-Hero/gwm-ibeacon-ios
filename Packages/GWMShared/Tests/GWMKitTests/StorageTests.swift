@@ -1,7 +1,7 @@
 import Foundation
-import GWMModels
+import GWMCore
 import XCTest
-@testable import GWMStorage
+@testable import GWMKit
 
 final class StorageTests: XCTestCase {
     private var root: URL!

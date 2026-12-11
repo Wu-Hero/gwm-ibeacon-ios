@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import GWMModels
+@testable import GWMCore
 
 final class VehicleStatusParserTests: XCTestCase {
     func testParsesDocumentedShapeAndUnits() throws {

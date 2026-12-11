@@ -1,5 +1,5 @@
 import Foundation
-import GWMModels
+import GWMCore
 
 public struct SessionStore: Sendable {
     public static let fileName = "session.json"

@@ -19,3 +19,4 @@ Demo/
 .toolchain/
 .venv/
 .local/
+dist/

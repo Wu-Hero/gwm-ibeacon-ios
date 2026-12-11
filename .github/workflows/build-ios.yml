@@ -39,8 +39,8 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Test GWMKit
-        run: swift test --package-path Packages/GWMKit
+      - name: Test GWMShared
+        run: swift test --package-path Packages/GWMShared
 
       - name: Build unsigned archive
         run: |

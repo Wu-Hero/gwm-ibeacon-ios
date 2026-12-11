@@ -1,5 +1,5 @@
 import Foundation
 
-public enum GWMKitInfo {
+public enum GWMCoreInfo {
     public static let schemaVersion = 1
 }

@@ -1,4 +1,4 @@
-import GWMModels
+import GWMCore
 import SwiftUI
 
 struct RootView: View {
@@ -25,7 +25,7 @@ private struct PlaceholderPage: View {
             ContentUnavailableView(
                 title,
                 systemImage: symbol,
-                description: Text("P0 工程骨架 · GWMKit schema v\(GWMKitInfo.schemaVersion)")
+                description: Text("P0 工程骨架 · GWMShared schema v\(GWMCoreInfo.schemaVersion)")
             )
             .navigationTitle(title)
         }
