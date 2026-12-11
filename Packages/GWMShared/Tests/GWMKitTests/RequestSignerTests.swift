@@ -13,7 +13,7 @@ final class RequestSignerTests: XCTestCase {
     }
 
     func testPercentEncodingKeepsOnlyUnreservedBytes() {
-        XCTAssertEqual(RequestSigner.percentEncoded("a b!{('*"), "a%20b%21%7B%7D%28%27%2A")
+        XCTAssertEqual(RequestSigner.percentEncoded("a b!{}('*"), "a%20b%21%7B%7D%28%27%2A")
         XCTAssertEqual(RequestSigner.percentEncoded("~-_."), "~-_.")
         XCTAssertEqual(RequestSigner.percentEncoded("中文"), "%E4%B8%AD%E6%96%87")
     }
