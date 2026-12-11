@@ -1,0 +1,83 @@
+name: GwmIbeacon
+options:
+  bundleIdPrefix: com.gwm.ibeacon
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  GwmIbeacon:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: WEY
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    entitlements:
+      path: App/GwmIbeacon.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.gwm.ibeacon
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gwm.ibeacon
+        PRODUCT_NAME: GwmIbeacon
+        CODE_SIGN_ENTITLEMENTS: App/GwmIbeacon.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+    dependencies:
+      - target: CarKeyWidget
+        embed: true
+
+  CarKeyWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widget
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: WEY 车况
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Widget/CarKeyWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.gwm.ibeacon
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gwm.ibeacon.CarKeyWidget
+        PRODUCT_NAME: CarKeyWidget
+        CODE_SIGN_ENTITLEMENTS: Widget/CarKeyWidget.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1"
+
+schemes:
+  GwmIbeacon:
+    build:
+      targets:
+        GwmIbeacon: all
+        CarKeyWidget: all
+    run:
+      config: Debug
+    archive:
+      config: Release

@@ -1,0 +1,77 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          python3 - "$SDK" <<'PY'
+          import sys
+          version = tuple(int(x) for x in sys.argv[1].split("."))
+          if version < (26, 0):
+              raise SystemExit(f"iOS 26 SDK required, runner has {sys.argv[1]}")
+          print("iOS SDK OK:", sys.argv[1])
+          PY
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned archive
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild \
+            -project GwmIbeacon.xcodeproj \
+            -scheme GwmIbeacon \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/GwmIbeacon.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tail -n 80
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R build/GwmIbeacon.xcarchive/Products/Applications/GwmIbeacon.app build/Payload/
+          (cd build && zip -qry GwmIbeacon-unsigned.ipa Payload)
+          shasum -a 256 build/GwmIbeacon-unsigned.ipa | tee build/SHA256SUMS.txt
+
+      - name: Verify IPA structure
+        run: python3 tools/verify_ipa.py build/GwmIbeacon-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: gwm-ibeacon-ios-unsigned
+          path: |
+            build/GwmIbeacon-unsigned.ipa
+            build/SHA256SUMS.txt
+          retention-days: 7
