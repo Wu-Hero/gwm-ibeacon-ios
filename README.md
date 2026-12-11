@@ -30,3 +30,10 @@ iOS 26+ SwiftUI 主 App + WidgetKit 扩展，用于替换原 Flutter 界面。
 - 仓库不含任何账号令牌、`securityPwd` 密文、`APP_KEY`、`AUTH_SECRET` 或 `deviceToken`。
 - P0 仅验证工程、Widget 扩展与 CI 出包链路；业务页面、登录、TAP/TSP 接口、App Group 数据流在后续阶段接入。
 - 详细设计见内部文档（不随本仓库分发）。
+
+## 构建验证
+
+- 2026-12-11：`Build iOS IPA` 运行 `48789074717` 成功。
+- 产物：`GwmIbeacon-unsigned.ipa`，23,475 字节。
+- SHA-256：`2eed45df9b53888876ef0fca847ac2e8a0358983b38c7b635f3037351ecd13a5`。
+- 已验证 App 与 Widget 均为 arm64、最低 iOS 26.0、含 AppIntents 元数据且未签名；签名安装与真机行为尚未验证。
