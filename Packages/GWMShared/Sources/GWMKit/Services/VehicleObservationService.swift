@@ -1,5 +1,5 @@
-import DarwinNotify
-import Dispatch
+import CoreFoundation
+import os
 import Foundation
 import GWMCore
 
@@ -34,8 +34,36 @@ public struct VehicleScreen: Sendable, Equatable {
     }
 }
 
+/// One process-lifetime observer keeps its callback pointer valid even during stream cancellation.
+private final class VehicleChanges: Sendable {
+    static let shared = VehicleChanges()
+    static let name = "com.gwm.ibeacon.vehicle-state.changed"
+    private let subscribers = OSAllocatedUnfairLock(initialState: [UUID: AsyncStream<Void>.Continuation]())
+
+    private init() {
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                        Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            VehicleChanges.shared.publish()
+        }, Self.name as CFString, nil, .deliverImmediately)
+    }
+
+    private func publish() {
+        let listeners = subscribers.withLock { Array($0.values) }
+        for listener in listeners { listener.yield(()) }
+    }
+
+    func stream() -> AsyncStream<Void> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let id = UUID()
+            subscribers.withLock { $0[id] = continuation }
+            continuation.onTermination = { [weak self] _ in
+                self?.subscribers.withLock { $0[id] = nil }
+            }
+        }
+    }
+}
+
 public struct VehicleObservationService: Sendable {
-    private static let notification = "com.gwm.ibeacon.vehicle-state.changed"
     let store: CommandLedgerStore
     private let clock: @Sendable () -> Date
 
@@ -45,18 +73,12 @@ public struct VehicleObservationService: Sendable {
     }
 
     /// Darwin notifications carry no payload. Every consumer revalidates the file under lock.
-    public static func changes() -> AsyncStream<Void> {
-        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            var token: Int32 = 0
-            let status = notify_register_dispatch(notification, &token, DispatchQueue.global(qos: .utility)) { _ in
-                continuation.yield(())
-            }
-            guard status == 0 else { continuation.finish(); return }
-            continuation.onTermination = { [token] _ in _ = notify_cancel(token) }
-        }
-    }
+    public static func changes() -> AsyncStream<Void> { VehicleChanges.shared.stream() }
 
-    static func notifyChange() { _ = notify_post(notification) }
+    static func notifyChange() {
+        let name = CFNotificationName(rawValue: VehicleChanges.name as CFString)
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, nil, nil, true)
+    }
 
     /// A local read must also work in the extension without creating an empty state file.
     public func current() async throws -> VehicleScreen {
