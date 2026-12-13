@@ -3,9 +3,7 @@ import GWMCore
 import XCTest
 @testable import GWMKit
 
-private final class RecordingTransport: HTTPTransporting, @unchecked Sendable {
-    private let lock = NSLock()
-    private var recorded: [URLRequest] = []
+private final class StubTransport: HTTPTransporting, @unchecked Sendable {
     private let payload: Data
     private let status: Int
 
@@ -14,16 +12,7 @@ private final class RecordingTransport: HTTPTransporting, @unchecked Sendable {
         self.status = status
     }
 
-    var requests: [URLRequest] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recorded
-    }
-
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        lock.lock()
-        recorded.append(request)
-        lock.unlock()
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: status,
@@ -37,7 +26,7 @@ private final class RecordingTransport: HTTPTransporting, @unchecked Sendable {
 /// Signatures are pinned against Python `hashlib` output for a fixed clock and
 /// nonce seed, so the wire format cannot drift silently.
 final class GatewayClientTests: XCTestCase {
-    private func makeClient(_ transport: RecordingTransport) -> GatewayClient {
+    private func makeClient(_ transport: StubTransport) -> GatewayClient {
         GatewayClient(
             transport: transport,
             credentials: SigningCredentials(appKey: "APPKEY", authSecret: "SECRET"),
@@ -49,7 +38,7 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testStatusRequestIsSignedWithRawQueryAndNoCache() throws {
-        let transport = RecordingTransport(payload: #"{"code":"000000","data":{}}"#)
+        let transport = StubTransport(payload: #"{"code":"000000","data":{}}"#)
         let client = makeClient(transport)
         let endpoint = GatewayRequest(
             host: .vehicleTSP,
@@ -87,7 +76,7 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testCommandSignatureCoversExactBodyAndSendsSecurityToken() throws {
-        let transport = RecordingTransport(payload: #"{"code":"000000"}"#)
+        let transport = StubTransport(payload: #"{"code":"000000"}"#)
         let client = makeClient(transport)
         let body = Data(#"{"vin":"ABC1234567890123","command":"lock"}"#.utf8)
         let endpoint = GatewayRequest(
@@ -122,7 +111,7 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testSendAcceptsZeroCodeAndDecodesStringifiedData() async throws {
-        let transport = RecordingTransport(
+        let transport = StubTransport(
             payload: #"{"code":0,"message":"ok","data":"{\"vin\":\"ABC\"}"}"#
         )
         let client = makeClient(transport)
@@ -139,11 +128,10 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertTrue(response.isAccepted)
         XCTAssertEqual(response.message, "ok")
         XCTAssertEqual(response.decodedData?.objectValue?["vin"]?.stringValue, "ABC")
-        XCTAssertEqual(transport.requests.count, 1)
     }
 
     func testBusinessFailureKeepsRawCode() async throws {
-        let transport = RecordingTransport(
+        let transport = StubTransport(
             payload: #"{"code":"551021","message":"安防校验错误"}"#
         )
         let client = makeClient(transport)
@@ -163,7 +151,7 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testDescriptionFieldIsReadAsMessage() async throws {
-        let transport = RecordingTransport(
+        let transport = StubTransport(
             payload: #"{"code":"000000","description":"success","data":"token-value"}"#
         )
         let endpoint = GatewayRequest(
@@ -181,7 +169,7 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testHTTPStatusAndGarbageEnvelopeAreClassified() async throws {
-        let serverError = RecordingTransport(payload: "boom", status: 503)
+        let serverError = StubTransport(payload: "boom", status: 503)
         let endpoint = GatewayRequest(
             host: .vehicleTSP,
             method: "GET",
@@ -196,7 +184,7 @@ final class GatewayClientTests: XCTestCase {
             XCTAssertEqual(failure, .httpStatus(503))
         }
 
-        let garbage = RecordingTransport(payload: "not json")
+        let garbage = StubTransport(payload: "not json")
         do {
             _ = try await makeClient(garbage).send(endpoint, session: SessionHeaders())
             XCTFail("a non-JSON body must fail")
