@@ -1,4 +1,5 @@
 import Foundation
+import GWMCore
 import XCTest
 @testable import GWMKit
 
@@ -159,6 +160,24 @@ final class GatewayClientTests: XCTestCase {
         } catch let failure as GatewayFailure {
             XCTAssertEqual(failure, .business(code: "551021", message: "安防校验错误"))
         }
+    }
+
+    func testDescriptionFieldIsReadAsMessage() async throws {
+        let transport = RecordingTransport(
+            payload: #"{"code":"000000","description":"success","data":"token-value"}"#
+        )
+        let endpoint = GatewayRequest(
+            host: .business,
+            method: "POST",
+            path: "/app-api/api/v3.0/vehicle/security/generate-token",
+            body: Data(#"{"expireTime":43200,"eventType":1,"version":1,"securityPwd":"X"}"#.utf8),
+            gateway: .business
+        )
+        let response = try await makeClient(transport).send(endpoint, session: SessionHeaders())
+
+        XCTAssertTrue(response.isAccepted)
+        XCTAssertEqual(response.message, "success")
+        XCTAssertEqual(response.data?.stringValue, "token-value")
     }
 
     func testHTTPStatusAndGarbageEnvelopeAreClassified() async throws {

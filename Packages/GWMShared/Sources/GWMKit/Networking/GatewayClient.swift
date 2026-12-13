@@ -1,4 +1,5 @@
 import Foundation
+import GWMCore
 
 /// What the gateway said, before any domain interpretation. `code` is kept as
 /// the raw string: success codes appear both as `0` and `000000`, and business
@@ -162,7 +163,9 @@ public struct GatewayClient: Sendable {
         }
         let code = codeString(object["code"]) ?? codeString(object["status"])
         guard let code else { throw GatewayFailure.invalidEnvelope }
-        let message = object["message"]?.stringValue ?? object["msg"]?.stringValue
+        let message = object["message"]?.stringValue
+            ?? object["msg"]?.stringValue
+            ?? object["description"]?.stringValue
         let response = GatewayResponse(code: code, message: message, data: object["data"])
         if !response.isAccepted {
             throw GatewayFailure.business(code: code, message: message)
