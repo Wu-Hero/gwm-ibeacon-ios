@@ -33,8 +33,9 @@ struct CommandGate: Sendable {
             let command = operation.command
             let id = operation.id.uuidString
             guard !ledger.entries.contains(where: { $0.id == id }) else { return .busy }
-            if command.deduplicatesWhilePending,
-               ledger.active(resource: command.ledgerResource, nowMs: now.gwmMilliseconds) != nil { return .busy }
+            for resource in command.blockingResources {
+                if ledger.active(resource: resource, nowMs: now.gwmMilliseconds) != nil { return .busy }
+            }
             guard VehicleActionPolicy.matches(operation, in: ledger, at: now) else { return .cancelled }
             _ = try session.controlHeaders(at: now)
             var entry = CommandLedgerEntry(
@@ -60,6 +61,8 @@ struct CommandGate: Sendable {
             guard let index = ledger.entries.firstIndex(where: { $0.id == operation.id.uuidString }),
                   ledger.entries[index].phase == .pending, ledger.entries[index].isOpen,
                   ledger.entries[index].command == operation.command.rawValue,
+                  ledger.entries[index].source == operation.source,
+                  ledger.entries[index].resource == operation.command.ledgerResource,
                   ledger.entries[index].createdAtMs == operation.createdAtMs,
                   let deadline = ledger.entries[index].deadlineMs, deadline > now.gwmMilliseconds,
                   !Task.isCancelled, operation.isCurrent(at: now),

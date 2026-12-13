@@ -1,5 +1,4 @@
 import GWMCore
-import GWMDesign
 import GWMKit
 import SwiftUI
 
@@ -7,24 +6,105 @@ struct ControlView: View {
     let model: AppModel
     let screen: VehicleScreen
     let identity: ProjectionIdentity
-    @Environment(\.dynamicTypeSize) private var size
+    let frontOnly: Bool
+    let expanded: Bool
+
+    init(model: AppModel, screen: VehicleScreen, identity: ProjectionIdentity,
+         frontOnly: Bool = false, expanded: Bool = false) {
+        self.model = model
+        self.screen = screen
+        self.identity = identity
+        self.frontOnly = frontOnly
+        self.expanded = expanded
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VehicleHeading(screen: screen, error: model.refreshError).padding(.horizontal, 6)
-                QuickControls(model: model, screen: screen, identity: identity)
-                sentinel
-                engine
-                Text("寻车和发动机启停仅反馈网关结果。网关受理后，请确认车辆的实际状态。")
-                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 6)
-            }
-            .frame(maxWidth: 740).padding()
+        if screen.session == .ready(identity), screen.projection.map({ identity.matches($0.identity) }) != false,
+           model.identity == identity {
+            ControlPage(model: model, screen: screen, identity: identity, frontOnly: frontOnly, expanded: expanded)
+                .id([identity.identityEpoch, identity.ssoId, identity.vin])
         }
-        .navigationTitle("车控")
+    }
+}
+
+private struct ControlPage: View {
+    let model: AppModel
+    let screen: VehicleScreen
+    let identity: ProjectionIdentity
+    @State private var frontOnly: Bool
+    @State private var expanded: Bool
+    @State private var draft = ClimateDraft()
+    @State private var showQuick = false
+    @Environment(\.dynamicTypeSize) private var size
+
+    init(model: AppModel, screen: VehicleScreen, identity: ProjectionIdentity, frontOnly: Bool, expanded: Bool) {
+        self.model = model
+        self.screen = screen
+        self.identity = identity
+        _frontOnly = State(initialValue: frontOnly)
+        _expanded = State(initialValue: expanded)
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 7) {
+                    surround.id("surround")
+                    if !model.canControl {
+                        Text("当前缺少控制配置，仅可查看车况。")
+                    } else if let error = model.refreshError {
+                        Text(error)
+                    } else if screen.projection?.stale != false {
+                        Text("请刷新车况后再操作。")
+                    }
+                    scenes
+                    if let target = screen.projection?.sentinelControl?.optimisticValue {
+                        Text(target ? "哨兵目标为开启，等待车况确认" : "哨兵目标为关闭，等待车况确认")
+                    }
+                    TimelineView(.periodic(from: .now, by: 5)) { _ in
+                        let readings = VehicleActionPolicy.measuredComfort(in: screen.projection)
+                        let controls = ComfortControls(model: model, identity: identity, measured: readings)
+                        VStack(spacing: 7) {
+                            ClimatePanel(controls: controls, draft: $draft)
+                            SeatPanel(controls: controls, duration: draft.duration, frontOnly: $frontOnly)
+                            WindowPanel(controls: controls)
+                        }
+                    }
+                }
+                .font(.footnote)
+                .frame(maxWidth: 740)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(expanded ? .automatic : .hidden)
+            .onChange(of: expanded) { _, _ in proxy.scrollTo("surround", anchor: .top) }
+            .onKeyPress(.escape) {
+                guard expanded else { return .ignored }
+                expanded = false
+                return .handled
+            }
+            .accessibilityAction(.escape) { expanded = false }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { feedback }
+        .navigationTitle(screen.summary?.licenseNumber.map { "车控 · \($0)" } ?? "车控")
         .navigationBarTitleDisplayMode(.inline)
         .background(Color(uiColor: .systemGroupedBackground))
-        .toolbar { RefreshButton(model: model) }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("快捷操作", systemImage: "lock.open", action: { showQuick = true })
+                    .labelStyle(.titleAndIcon)
+            }
+            RefreshButton(model: model)
+        }
+        .sheet(isPresented: $showQuick) {
+            ScrollView {
+                VehicleHeading(screen: screen, error: model.refreshError)
+                QuickControls(model: model, screen: screen, identity: identity)
+                Text("寻车仅反馈网关结果，请核对车辆实际状态。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .padding().presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+        }
         .alert("确认远程操作？", isPresented: Binding(
             get: { model.confirmation != nil },
             set: { if !$0 { model.cancelConfirmation() } }
@@ -34,65 +114,74 @@ struct ControlView: View {
         } message: { request in
             let car = VehicleText.value(screen.summary?.licenseNumber)
             if request.command == .startEngine {
-                Text("即将为 \(car) 启动发动机。请确认车辆已安全停放，周围通风良好。")
+                Text("即将为 \(car) 启动发动机 30 分钟。请确认车辆已安全停放，周围通风良好。网关受理后请核对车辆状态。")
             } else {
-                Text("即将对 \(car) 执行发动机熄火。请确认车辆已安全停稳。")
+                Text("即将对 \(car) 执行发动机熄火。请确认车辆已安全停稳。网关受理后请核对车辆状态。")
             }
         }
     }
 
-    private var sentinel: some View {
-        let projection = screen.projection
-        let request = ControlRequest.sentinel(projection).map { ControlRequest(command: $0, identity: identity) }
-        let layout = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
-            : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            VStack(alignment: .leading, spacing: 7) {
-                Text("哨兵模式").font(.headline).accessibilityAddTraits(.isHeader)
-                Text("实测 \(VehicleText.state(projection?.sentinelOn, yes: "已开启", no: "已关闭"))")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                if let target = projection?.sentinelControl?.optimisticValue {
-                    Text(target ? "目标为开启，等待车况确认" : "目标为关闭，等待车况确认").font(.footnote)
-                } else if request == nil {
-                    Text("请刷新哨兵状态后再操作。").font(.footnote)
-                }
+    private var surround: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(spacing: 8) {
+                Image(systemName: "video.slash").font(.largeTitle).accessibilityHidden(true)
+                Text("暂不支持实时环视").font(.headline)
+                Text("停车照片可在车辆页查看。")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                if let request { model.request(request) }
-            } label: {
-                VehicleActionLabel(symbol: "shield.lefthalf.filled", title: request?.command.title ?? "哨兵",
-                                   active: projection?.displaySentinelOn() == true)
-            }
-            .buttonStyle(.plain).frame(maxWidth: size.isAccessibilitySize ? .infinity : 110)
-            .disabled(request.map { model.allowed($0) } != true)
-        }
-        .vehiclePanel()
-    }
-
-    private var engine: some View {
-        let layout = size >= .xLarge ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
-        return VStack(alignment: .leading, spacing: 16) {
-            Label("远程发动机", systemImage: "engine.combustion.fill")
-                .font(.headline).accessibilityAddTraits(.isHeader)
-            layout {
-                engineButton(.startEngine)
-                engineButton(.stopEngine)
-            }
-        }
-        .vehiclePanel()
-    }
-
-    private func engineButton(_ command: VehicleCommand) -> some View {
-        let request = ControlRequest(command: command, identity: identity)
-        return Button {
-            model.request(request)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, minHeight: 150)
+            .background(.quaternary, in: .rect(cornerRadius: 12))
         } label: {
-            Text(command.title).font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 32)
+            HStack {
+                Label("环视监控", systemImage: "video").fontWeight(.semibold)
+                Spacer()
+                Text("能力未接入").foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 32)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 4)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
+        .accessibilityIdentifier("control.surround")
+    }
+
+    private var scenes: some View {
+        let projection = screen.projection
+        let sentinel = ControlRequest.sentinel(projection)
+        let layout = size >= .xxLarge ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
+        return layout {
+            scene(.startEngine, title: "远程启动", icon: "engine.combustion")
+            scene(.stopEngine, title: "远程熄火", icon: "power")
+            scene(sentinel, title: sentinel?.title ?? "哨兵 —", icon: "shield.lefthalf.filled")
+                .accessibilityValue(VehicleText.state(projection?.sentinelOn, yes: "实测已开", no: "实测已关"))
+        }
+    }
+
+    private func scene(_ command: VehicleCommand?, title: String, icon: String) -> some View {
+        let request = command.map { ControlRequest(command: $0, identity: identity) }
+        return Button {
+            if let request { model.request(request) }
+        } label: {
+            Label(title, systemImage: icon).font(.caption.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 34)
         }
         .buttonStyle(.bordered)
-        .disabled(!model.allowed(request))
-        .accessibilityHint("需要再次确认")
+        .disabled(request.map { model.allowed($0) } != true)
+        .accessibilityHint(request?.needsConfirmation == true ? "需要再次确认" : "根据哨兵实测状态操作")
+    }
+
+    @ViewBuilder private var feedback: some View {
+        if model.sending != nil || model.receipt != nil {
+            HStack {
+                if let sending = model.sending {
+                    ProgressView("正在提交\(sending.title)…")
+                } else if let receipt = model.receipt {
+                    Text(receipt).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("关闭提示", systemImage: "xmark.circle", action: model.dismissReceipt)
+                        .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                }
+            }
+            .font(.footnote).padding(.horizontal).frame(maxWidth: .infinity, minHeight: 48)
+            .background(.regularMaterial)
+        }
     }
 }

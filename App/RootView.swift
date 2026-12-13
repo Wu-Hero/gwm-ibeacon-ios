@@ -9,7 +9,7 @@ struct RootView: View {
         if let message = model.startupFailure {
             ScrollView {
                 ContentUnavailableView {
-                    Label("暂时无法打开", systemImage: "exclamationmark.triangle")
+                    Label("暂时无法读取本机数据", systemImage: "externaldrive.badge.exclamationmark")
                 } description: {
                     Text(message)
                 } actions: {
@@ -23,6 +23,7 @@ struct RootView: View {
             switch model.session {
             case .signedOut:
                 LoginView(model: model)
+                    .accessibilityIdentifier("login-screen")
             case .needsVehicle:
                 VehiclePicker(model: model)
             case let .ready(identity):
@@ -57,7 +58,7 @@ struct RootView: View {
             }
             Tab("设置", systemImage: "gearshape.fill", value: AppTab.settings) {
                 NavigationStack {
-                    SettingsView(model: model, screen: screen)
+                    SettingsView(model: model, screen: screen, identity: identity)
                 }
             }
         }

@@ -25,7 +25,7 @@ enum ProjectionBuilder {
         var full = ledger.snapshot ?? VehicleSnapshot(
             capturedAtMs: value.sampleAtMs, evRangeKm: value.evRangeKm, fuelLiters: value.fuelLiters,
             batteryPercent: value.batteryPercent, locked: value.locked, trunkOpen: value.trunkOpen,
-            sentinelOn: value.sentinelOn, windowsClosed: value.windowsClosed
+            sentinelOn: value.sentinelOn, windowsClosed: value.windowsClosed, comfort: value.comfort
         )
         var times = full.sampleTimesMs ?? [:]
         func mergeReading<T>(_ key: String, _ path: WritableKeyPath<VehicleSnapshot, T?>) {
@@ -40,6 +40,18 @@ enum ProjectionBuilder {
         mergeReading("cabin", \.cabinTemperatureC)
         mergeReading("speed", \.speedKmh)
         mergeReading("windows", \.windowsClosed)
+        if let sampleComfort = sample.comfort {
+            var comfort = full.comfort ?? VehicleComfort()
+            comfort.merge(sampleComfort, captured: captured)
+            full.comfort = comfort
+            value.comfort = comfort
+            // A partial update must not leave an older all-closed badge on an open window.
+            if sample.windowsClosed == nil, captured > (times["windows"] ?? 0),
+               VehicleCorner.allCases.contains(where: { sampleComfort[windowOpen: $0] != nil }) {
+                full.windowsClosed = nil
+                times["windows"] = nil
+            }
+        }
         if let tires = sample.tires {
             var readings = full.tires ?? TireReadings()
             func mergeWheel<T>(_ key: String, _ path: WritableKeyPath<TireReadings, T?>) {
@@ -116,6 +128,12 @@ enum ProjectionBuilder {
         value.doorControl = control(door, target: door?.target?.locked, observationMs: value.lockSampleAtMs)
         value.trunkControl = control(trunk, target: trunk?.target?.trunkOpen, observationMs: value.trunkSampleAtMs)
         value.sentinelControl = control(sentinel, target: sentinel?.target?.sentinelOn, observationMs: value.sentinelSampleAtMs)
+        var active: [CommandLedgerEntry.Resource: WidgetProjection.Control] = [:]
+        for entry in ledger.entries where entry.isOpen && (entry.deadlineMs ?? 0) > nowMs {
+            guard let command = VehicleCommand(rawValue: entry.command), case .comfort = command else { continue }
+            active[entry.resource] = control(entry, target: nil, observationMs: nil)
+        }
+        value.comfortControls = active.isEmpty ? nil : active
         return value
     }
 

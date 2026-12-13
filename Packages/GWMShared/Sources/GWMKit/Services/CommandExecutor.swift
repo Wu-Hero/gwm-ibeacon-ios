@@ -131,7 +131,10 @@ struct CommandExecutor: Sendable {
             case .cancelled, .busy: return
             }
             entry.receiptAtMs = now
-            if entry.phase == .rejected || entry.target == nil {
+            // A set-point adjustment has no matching sensor. Keep an ambiguous
+            // dispatch reserved until expiry, without scheduling a pointless GET.
+            let receiptOnly = entry.target == nil && (entry.phase == .accepted || entry.resource == .stateless)
+            if entry.phase == .rejected || receiptOnly {
                 entry.settledAtMs = now
                 entry.confirmDueAtMs = nil
             } else if entry.confirmDueAtMs != nil {

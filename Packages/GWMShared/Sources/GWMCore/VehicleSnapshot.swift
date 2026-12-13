@@ -50,6 +50,7 @@ public struct VehicleSnapshot: Codable, Sendable, Equatable {
     public var trunkOpen: Bool?
     public var sentinelOn: Bool?
     public var windowsClosed: Bool?
+    public var comfort: VehicleComfort?
     public var tires: TireReadings?
     public var latitude: Double?
     public var longitude: Double?
@@ -68,7 +69,8 @@ public struct VehicleSnapshot: Codable, Sendable, Equatable {
         windowsClosed: Bool? = nil,
         tires: TireReadings? = nil,
         latitude: Double? = nil,
-        longitude: Double? = nil
+        longitude: Double? = nil,
+        comfort: VehicleComfort? = nil
     ) {
         self.capturedAtMs = capturedAtMs
         self.mileageKm = mileageKm
@@ -81,6 +83,7 @@ public struct VehicleSnapshot: Codable, Sendable, Equatable {
         self.trunkOpen = trunkOpen
         self.sentinelOn = sentinelOn
         self.windowsClosed = windowsClosed
+        self.comfort = comfort
         self.tires = tires
         self.latitude = latitude
         self.longitude = longitude

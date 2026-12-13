@@ -108,7 +108,7 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
             }
             content = .vehicle(CarKeyVehicle(
                 modelName: display.modelName, status: status, projection: projection,
-                actions: display.state == .controlUnavailable ? [] : display.actions
+                controls: display.controls, artwork: display.artwork
             ))
         }
     }
@@ -129,27 +129,24 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
         let time = Int64(date.timeIntervalSince1970 * 1_000)
         let sample = WidgetProjection(
             version: 0, sampleAtMs: time, generatedAtMs: time, identity: .init(vin: nil, ssoId: nil),
-            evRangeKm: 128, fuelLiters: 32.5, batteryPercent: 82, tireNormal: true,
+            rangeKm: 262, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, tireNormal: true,
             windowsClosed: true, address: "示例公园停车场", locked: true, trunkOpen: false, sentinelOn: true
         )
         return Self(date: date, content: .vehicle(CarKeyVehicle(
-            modelName: "WEY 蓝山", status: "预览", projection: sample, actions: []
+            modelName: "WEY 蓝山", status: "预览", projection: sample,
+            controls: WidgetSnapshot(state: .ready, projection: sample).controls
         )))
     }
 }
 
 /// Keep the projection's identity, owner and ledger metadata out of WidgetKit entries.
 struct CarKeyVehicle: Sendable, Equatable {
-    struct Control: Sendable, Equatable {
-        let title: String
-        let symbol: String
-        let active: Bool
-        let value: String
-        let action: WidgetAction?
-    }
+    typealias Control = WidgetSnapshot.Control
 
     let modelName: String?
     let status: String?
+    let artwork: Data?
+    let rangeKm: Int?
     let evRangeKm: Int?
     let batteryPercent: Int?
     let fuelLiters: Double?
@@ -159,12 +156,15 @@ struct CarKeyVehicle: Sendable, Equatable {
     let sampledAt: Date?
     let controls: [Control]
 
-    init(modelName: String?, status: String?, projection: WidgetProjection, actions: [WidgetAction]) {
+    init(modelName: String?, status: String?, projection: WidgetProjection, controls: [Control],
+         artwork: Data? = nil) {
         func nonblank(_ value: String?) -> String? {
             guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
             return text
         }
         self.modelName = nonblank(modelName)
+        self.artwork = artwork
+        rangeKm = projection.rangeKm
         evRangeKm = projection.evRangeKm
         batteryPercent = projection.batteryPercent
         fuelLiters = projection.fuelLiters
@@ -172,33 +172,6 @@ struct CarKeyVehicle: Sendable, Equatable {
         windowsClosed = projection.windowsClosed
         address = nonblank(projection.address)
         sampledAt = projection.sampleAtMs.map(vehicleDate)
-
-        let locked = projection.displayLocked()
-        let trunk = projection.displayTrunkOpen()
-        let sentinel = projection.displaySentinelOn()
-        let lockState = locked.map { $0 ? "已闭锁" : "已解锁" } ?? "门锁状态未知"
-        let lockTarget = locked != projection.locked ? (locked == true ? "目标闭锁" : "目标解锁") : lockState
-        let trunkState = trunk.map { $0 ? "已打开" : "已关闭" } ?? "状态未知"
-        let sentinelState = sentinel.map { $0 ? "已开启" : "已关闭" } ?? "状态未知"
-        func allowed(_ command: VehicleCommand) -> WidgetAction? {
-            actions.first { $0.command == command && !$0.binding.isEmpty }
-        }
-        // Only offer a direction consistent with both the sample and the displayed state.
-        let trunkAction = projection.trunkOpen.flatMap { allowed($0 ? .closeTrunk : .openTrunk) }
-        let sentinelAction = projection.sentinelOn.flatMap { allowed($0 ? .disableSentinel : .enableSentinel) }
-        let controls = [
-            Control(title: "解锁", symbol: "lock.open.fill", active: locked == false, value: lockTarget,
-                    action: allowed(.unlock)),
-            Control(title: "闭锁", symbol: "lock.fill", active: locked == true, value: lockTarget,
-                    action: allowed(.lock)),
-            Control(title: "寻车", symbol: "light.beacon.max.fill", active: false, value: "", action: allowed(.find)),
-            Control(title: "后备箱", symbol: "car.side.rear.open.fill", active: trunk == true,
-                    value: trunk == projection.trunkOpen ? trunkState : (trunk == true ? "目标打开" : "目标关闭"),
-                    action: trunk == projection.trunkOpen ? trunkAction : nil),
-            Control(title: "哨兵", symbol: "shield.lefthalf.filled", active: sentinel == true,
-                    value: sentinel == projection.sentinelOn ? sentinelState : (sentinel == true ? "目标开启" : "目标关闭"),
-                    action: sentinel == projection.sentinelOn ? sentinelAction : nil)
-        ]
         self.controls = controls
         self.status = status ?? (controls.contains { $0.action == nil } ? "打开 App 刷新" : nil)
     }

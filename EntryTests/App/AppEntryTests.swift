@@ -101,10 +101,47 @@ final class AppEntryTests: XCTestCase {
         model.setForeground(false)
         XCTAssertEqual(stub.reloads, 1)
     }
+
+    @MainActor
+    func testUnconfiguredColdStartShowsLoginAndSendsNothing() async {
+        let stub = EntryStub()
+        stub.local = VehicleScreen(session: .signedOut)
+        let model = stub.launch(configured: false, standalone: true)
+        await waitForEntry { model.available }
+        XCTAssertNil(model.startupFailure)
+        XCTAssertTrue(model.prepared)
+        XCTAssertEqual(model.session, .signedOut)
+        XCTAssertTrue(model.isStandalone)
+        XCTAssertFalse(model.canLogin)
+        model.requestCode(phone: "13800000000")
+        XCTAssertEqual(model.accountError, model.loginIssue)
+        XCTAssertEqual(stub.sms, 0)
+        XCTAssertEqual(stub.commands, 0)
+        XCTAssertTrue(stub.handlers.isEmpty)
+        model.setForeground(false)
+    }
+
+    @MainActor
+    func testRepeatedSMSAndReturningFromBackgroundRespectCooldown() async {
+        let stub = EntryStub()
+        stub.local = VehicleScreen(session: .signedOut)
+        let model = stub.launch()
+        await waitForEntry { model.available }
+        for _ in 0..<2 { model.requestCode(phone: "13800000000") }
+        await waitForEntry { model.available }
+        XCTAssertEqual(stub.sms, 1)
+        model.setForeground(false)
+        model.setForeground(true)
+        await waitForEntry { model.available }
+        model.requestCode(phone: "13800000000")
+        XCTAssertNil(model.activity)
+        XCTAssertEqual(stub.sms, 1)
+        model.setForeground(false)
+    }
 }
 
 @MainActor
-private func waitForEntry(_ predicate: @MainActor () -> Bool) async {
+func waitForEntry(_ predicate: @MainActor () -> Bool) async {
     for _ in 0..<1000 {
         if predicate() { return }
         await Task.yield()
@@ -113,7 +150,7 @@ private func waitForEntry(_ predicate: @MainActor () -> Bool) async {
 }
 
 @MainActor
-private final class EntryStub {
+final class EntryStub {
     var owner = ProjectionIdentity(
         vin: String(repeating: "A", count: 17),
         ssoId: "test", identityEpoch: "first"
@@ -123,6 +160,7 @@ private final class EntryStub {
     var stops = 0
     var commands = 0
     var reloads = 0
+    var sms = 0
     var failSignOut = false
     var handlers: [AppServices.PollHandler] = []
     var notify: AsyncStream<Void>.Continuation?
@@ -135,14 +173,14 @@ private final class EntryStub {
         )
     }
 
-    func launch() -> AppModel {
+    func launch(configured: Bool = true, standalone: Bool = false) -> AppModel {
         let services = AppServices(
-            canLogin: true, canControl: true,
+            canLogin: configured, canControl: configured,
             current: {
                 self.reads += 1
                 return self.local
             },
-            requestCode: { _ in XCTFail("Unexpected SMS") },
+            requestCode: { _ in self.sms += 1 },
             login: { _, _ in throw LoginFailure.invalidResponse },
             loadVehicles: { throw VehicleListFailure.invalidResponse },
             select: { _, _ in throw SessionIdentityFailure.stale },
@@ -162,7 +200,8 @@ private final class EntryStub {
             stopPolling: { self.stops += 1 },
             manualRefresh: { XCTFail("Unexpected refresh") },
             geocode: { _ in throw CancellationError() },
-            saveAddress: { _, _ in XCTFail("Unexpected address") }
+            saveAddress: { _, _ in XCTFail("Unexpected address") },
+            loginIssue: configured ? nil : "未配置短信服务", isStandalone: standalone, canQuery: configured
         )
         let model = AppModel(
             bootstrap: { services },

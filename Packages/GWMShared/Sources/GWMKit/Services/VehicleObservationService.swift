@@ -66,6 +66,8 @@ private final class VehicleChanges: Sendable {
 public struct VehicleObservationService: Sendable {
     let store: CommandLedgerStore
     private let clock: @Sendable () -> Date
+    private let diagnosticCounter = DiagnosticsLog.Counter()
+    private let imported = OSAllocatedUnfairLock(initialState: Optional<ProjectionIdentity>.none)
 
     public init(layout: StorageLayout, clock: @escaping @Sendable () -> Date = { .now }) {
         store = CommandLedgerStore(layout: layout)
@@ -85,22 +87,38 @@ public struct VehicleObservationService: Sendable {
         try Task.checkCancellation()
         let now = clock()
         let nowMs = now.gwmMilliseconds
-        return try store.db.transaction { files in
-            guard let session = try files.session(), session.isActive else { return .init(session: .signedOut) }
+        let (session, phone, retained) = try store.db.transaction { files -> (VehicleSession, String?, CommandLedger?) in
+            guard let session = try files.session(), session.isActive else { return (.signedOut, nil, nil) }
             let phone = DiagnosticsRedaction.phone(session.phone)
-            guard let identity = session.vehicleIdentity else { return .init(session: .needsVehicle, phone: phone) }
-            var state = try files.ledger(for: identity)
-            CommandReconciler.advance(&state, nowMs: nowMs)
-            let recent = state.entries.reversed().prefix(6).compactMap { entry -> VehicleScreen.Recent? in
-                guard let command = VehicleCommand(rawValue: entry.command), let source = entry.source else { return nil }
-                return .init(command: command, phase: entry.phase, source: source, createdAtMs: entry.createdAtMs)
-            }
-            let ids = Set(state.entries.map(\.id))
-            let events = DiagnosticsLog(layout: files.layout).count(for: ids, on: now)
-            return VehicleScreen(session: .ready(identity), phone: phone, summary: state.summary,
-                                 snapshot: state.snapshot, projection: ProjectionBuilder.build(state, nowMs: nowMs),
-                                 recent: recent, revision: state.version, diagnosticCount: events)
+            guard let identity = session.vehicleIdentity else { return (.needsVehicle, phone, nil) }
+            return (.ready(identity), phone, try files.ledger(for: identity, includeUndated: true))
         }
+        guard case let .ready(identity) = session, var state = retained else {
+            return VehicleScreen(session: session, phone: phone)
+        }
+        // Import once per active identity, before a switch or a logout can clear the retained ledger.
+        if !state.entries.isEmpty, imported.withLock({ $0 != identity }) {
+            do {
+                try OperationHistoryStore(layout: store.db.layout, identity: identity).record(state)
+                imported.withLock { $0 = identity }
+            } catch { /* Optional history may be retried on the next local read. */ }
+        }
+        state.entries.removeAll { $0.deadlineMs == nil }
+        CommandReconciler.advance(&state, nowMs: nowMs)
+        let recent = state.entries.reversed().prefix(6).compactMap { entry -> VehicleScreen.Recent? in
+            guard let command = VehicleCommand(rawValue: entry.command), let source = entry.source else { return nil }
+            return .init(command: command, phase: entry.phase, source: source, createdAtMs: entry.createdAtMs)
+        }
+        var events = 0
+        if !state.entries.isEmpty {
+            events = await diagnosticCounter.count(in: DiagnosticsLog(layout: store.db.layout),
+                                                   for: Set(state.entries.map(\.id)), on: now)
+            try Task.checkCancellation()
+            try store.db.requireCurrent(identity)
+        }
+        return VehicleScreen(session: session, phone: phone, summary: state.summary,
+                             snapshot: state.snapshot, projection: ProjectionBuilder.build(state, nowMs: nowMs),
+                             recent: recent, revision: state.version, diagnosticCount: events)
     }
 
     func markFailure(for identity: ProjectionIdentity) async throws {

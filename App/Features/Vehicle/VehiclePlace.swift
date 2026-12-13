@@ -16,6 +16,7 @@ struct VehiclePlace: Equatable, Sendable {
 
     init?(_ screen: VehicleScreen) {
         guard case let .ready(identity) = screen.session,
+              identity.matches(identity), screen.projection?.identity.matches(identity) != false,
               let latitude = screen.snapshot?.latitude, let longitude = screen.snapshot?.longitude,
               CLLocationCoordinate2DIsValid(.init(latitude: latitude, longitude: longitude)),
               latitude != 0 || longitude != 0 else { return nil }
@@ -24,16 +25,23 @@ struct VehiclePlace: Equatable, Sendable {
         self.longitude = longitude
     }
 
+    /// Keep the location timestamp independent of more recent energy and lock readings.
+    static func sampleTime(in screen: VehicleScreen) -> Int64? {
+        screen.snapshot?.sampleTimesMs?["position"] ?? screen.snapshot?.capturedAtMs
+    }
+
     @MainActor
     func reverseGeocode() async throws -> String? {
         let location = CLLocation(latitude: latitude, longitude: longitude)
         guard let request = MKReverseGeocodingRequest(location: location) else { return nil }
         request.preferredLocale = Locale(identifier: locale)
         let items = try await withTaskCancellationHandler {
-            try await request.mapItems
+            try Task.checkCancellation()
+            return try await request.mapItems
         } onCancel: {
             Task { @MainActor in request.cancel() }
         }
+        try Task.checkCancellation()
         return items.first?.address?.fullAddress
     }
 }

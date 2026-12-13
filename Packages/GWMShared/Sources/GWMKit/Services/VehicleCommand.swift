@@ -3,7 +3,7 @@ import Foundation
 import GWMCore
 
 /// The commands this app sends. Instruction payloads follow §8.3 verbatim.
-public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
+public enum VehicleCommand: RawRepresentable, Codable, Sendable, Hashable, CaseIterable {
     case unlock
     case lock
     case openTrunk
@@ -13,6 +13,47 @@ public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
     case stopEngine
     case enableSentinel
     case disableSentinel
+    case comfort(ComfortCommand)
+
+    public static let allCases: [Self] = [
+        .unlock, .lock, .openTrunk, .closeTrunk, .find, .startEngine, .stopEngine, .enableSentinel, .disableSentinel
+    ] + ComfortCommand.allCases.map { Self.comfort($0) }
+
+    /// Keep the original single-string encoding for operations, history and legacy Widget buttons.
+    public var rawValue: String {
+        switch self {
+        case .unlock: "unlock"
+        case .lock: "lock"
+        case .openTrunk: "openTrunk"
+        case .closeTrunk: "closeTrunk"
+        case .find: "find"
+        case .startEngine: "startEngine"
+        case .stopEngine: "stopEngine"
+        case .enableSentinel: "enableSentinel"
+        case .disableSentinel: "disableSentinel"
+        case let .comfort(action): "comfort.\(action.key)"
+        }
+    }
+
+    private static let byKey: [String: Self] = Dictionary(uniqueKeysWithValues: allCases.map { ($0.rawValue, $0) })
+
+    public init?(rawValue: String) {
+        guard let command = Self.byKey[rawValue] else { return nil }
+        self = command
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let command = Self(rawValue: try container.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown vehicle command")
+        }
+        self = command
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     /// Every command is recorded for send evidence; only stateful resources are
     /// de-duplicated while unsettled.
@@ -21,6 +62,7 @@ public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
         case .unlock, .lock: .locked
         case .openTrunk, .closeTrunk: .trunkOpen
         case .enableSentinel, .disableSentinel: .sentinelOn
+        case let .comfort(action): action.resource
         case .find, .startEngine, .stopEngine: .stateless
         }
     }
@@ -29,17 +71,26 @@ public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
         ledgerResource != .stateless
     }
 
+    var blockingResources: [CommandLedgerEntry.Resource] {
+        switch self {
+        case let .comfort(action): action.blockingResources
+        default: deduplicatesWhilePending ? [ledgerResource] : []
+        }
+    }
+
     var observedTarget: WidgetProjection.Target? {
         switch self {
         case .lock, .unlock: .init(locked: self == .lock)
         case .openTrunk, .closeTrunk: .init(trunkOpen: self == .openTrunk)
         case .enableSentinel, .disableSentinel: .init(sentinelOn: self == .enableSentinel)
+        case let .comfort(action): action.target.map { .init(comfort: $0) }
         case .find, .startEngine, .stopEngine: nil
         }
     }
 
     var instructions: JSONValue {
         switch self {
+        case let .comfort(action): action.instructions
         case .unlock:
             .object(["0x05": .object(["doorLatch": .object(["operationTime": .string("0"), "switchOrder": .string("1")])])])
         case .lock:

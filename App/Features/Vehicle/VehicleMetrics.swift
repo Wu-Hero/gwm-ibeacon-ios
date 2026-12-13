@@ -27,10 +27,27 @@ enum VehicleText {
 }
 
 extension View {
+    func vehicleGlass(radius: CGFloat) -> some View {
+        modifier(VehicleGlass(radius: radius))
+    }
+
     func vehiclePanel() -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 22))
+    }
+}
+
+private struct VehicleGlass: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: radius))
+        } else {
+            content.glassEffect(.regular, in: .rect(cornerRadius: radius))
+        }
     }
 }
 
@@ -41,16 +58,17 @@ struct VehicleHeading: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(VehicleText.value(screen.summary?.modelName))
-                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 16) { identifiers }
-                VStack(alignment: .leading, spacing: 6) { identifiers }
+            if showMileage {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { vehicle; Spacer(minLength: 0); mileage }
+                    VStack(alignment: .leading, spacing: 6) { vehicle; mileage }
+                }
+            } else {
+                vehicle
+                Label("采样 \(VehicleText.time(screen.snapshot?.capturedAtMs ?? screen.projection?.sampleAtMs))",
+                      systemImage: "clock")
+                    .foregroundStyle(.secondary).font(.caption).monospacedDigit()
             }
-            .font(.subheadline.weight(.medium))
-            Label("采样 \(VehicleText.time(screen.snapshot?.capturedAtMs ?? screen.projection?.sampleAtMs))",
-                  systemImage: "clock")
-                .foregroundStyle(.secondary).font(.caption).monospacedDigit()
             if screen.snapshot == nil {
                 VehicleBadge("尚无车况", symbol: "car", active: false)
             } else if screen.projection?.stale == true {
@@ -64,12 +82,22 @@ struct VehicleHeading: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private var identifiers: some View {
-        Text(VehicleText.value(screen.summary?.licenseNumber)).privacySensitive()
-        if showMileage {
-            Text("总里程 \(screen.snapshot?.mileageKm?.formatted() ?? "—") km")
-                .foregroundStyle(.secondary).monospacedDigit()
+    private var vehicle: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(VehicleText.value(screen.summary?.modelName))
+                .font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            Text(VehicleText.value(screen.summary?.licenseNumber))
+                .font(.subheadline.weight(.medium)).foregroundStyle(.secondary).privacySensitive()
         }
+    }
+
+    private var mileage: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            Text("\(screen.snapshot?.mileageKm?.formatted() ?? "—") km")
+                .font(.headline).monospacedDigit()
+            Text("总里程").font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -78,48 +106,66 @@ struct VehicleMetrics: View {
     @Environment(\.dynamicTypeSize) private var size
 
     private var columns: [GridItem] {
-        let count = size.isAccessibilitySize ? 1 : (size >= .xLarge ? 2 : 4)
-        return Array(repeating: GridItem(.flexible(), spacing: 6), count: count)
+        let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 4)
+        return Array(repeating: GridItem(.flexible(), spacing: 7), count: count)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            LazyVGrid(columns: columns, spacing: 18) {
-                metric("纯电续航", snapshot?.evRangeKm?.formatted() ?? "—", "km", "bolt.car.fill")
-                metric("动力电量", snapshot?.batteryPercent?.formatted() ?? "—", "%", "battery.75percent")
-                metric("油量", VehicleText.decimal(snapshot?.fuelLiters), "L", "fuelpump.fill")
-                metric("车内温度", VehicleText.decimal(snapshot?.cabinTemperatureC), "°C", "thermometer.medium")
+        VStack(spacing: 8) {
+            LazyVGrid(columns: columns, spacing: 8) {
+                metric("纯电续航", snapshot?.evRangeKm?.formatted() ?? "—", "km", "bolt.car.fill", .blue)
+                metric("动力电量", snapshot?.batteryPercent?.formatted() ?? "—", "%", "battery.75percent", .green)
+                metric("油量", VehicleText.decimal(snapshot?.fuelLiters), "L", "fuelpump.fill", .orange)
+                metric("车内温度", VehicleText.decimal(snapshot?.cabinTemperatureC), "°C", "thermometer.medium", .cyan)
             }
-            Divider()
-            Text("胎压与胎温").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
             let tires = snapshot?.tires
-            LazyVGrid(columns: columns, spacing: 15) {
+            LazyVGrid(columns: columns, spacing: 10) {
                 wheel("左前", tires?.leftFrontKPa, tires?.leftFrontC)
                 wheel("右前", tires?.rightFrontKPa, tires?.rightFrontC)
                 wheel("左后", tires?.leftRearKPa, tires?.leftRearC)
                 wheel("右后", tires?.rightRearKPa, tires?.rightRearC)
             }
+            .padding(.horizontal, 6).padding(.vertical, 8).vehicleGlass(radius: 15)
+            if tires?.allNormal == false {
+                Label("胎压异常，请检查轮胎", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.bold()).padding(8).vehicleGlass(radius: 14)
+            }
         }
-        .vehiclePanel()
     }
 
-    private func metric(_ title: String, _ value: String, _ unit: String, _ symbol: String) -> some View {
-        VStack(spacing: 5) {
-            Image(systemName: symbol).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text(title).font(.caption).fixedSize(horizontal: false, vertical: true)
-            Text(value).font(.title2.bold()).monospacedDigit().minimumScaleFactor(0.72)
-            Text(unit).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+    private func metric(_ title: String, _ value: String, _ unit: String,
+                        _ symbol: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 3) {
+                Image(systemName: symbol).foregroundStyle(color).accessibilityHidden(true)
+                Text(title)
+            }
+            .font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value).font(.title3.bold()).monospacedDigit()
+                Text(unit).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .lineLimit(1).minimumScaleFactor(0.7)
         }
+        .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+        .padding(8).vehicleGlass(radius: 16)
         .accessibilityElement(children: .combine)
     }
 
     private func wheel(_ title: String, _ kPa: Int?, _ degrees: Double?) -> some View {
-        VStack(spacing: 4) {
+        let pressure = kPa?.formatted() ?? "—"
+        let temperature = VehicleText.decimal(degrees)
+        return VStack(spacing: 3) {
             Text(title).foregroundStyle(.secondary)
-            Text("\(kPa?.formatted() ?? "—") kPa").fontWeight(.semibold)
-            Text("\(VehicleText.decimal(degrees)) °C")
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("\(pressure) kPa").fontWeight(.semibold)
+                Text("\(temperature)°C").foregroundStyle(.secondary)
+            }
+            .lineLimit(1).minimumScaleFactor(0.72)
         }
-        .font(.caption).monospacedDigit().accessibilityElement(children: .combine)
+        .font(.caption2).monospacedDigit()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title)轮，胎压 \(pressure) 千帕，胎温 \(temperature) 摄氏度")
     }
 }
 

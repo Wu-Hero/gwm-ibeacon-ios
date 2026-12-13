@@ -2,6 +2,7 @@ import Foundation
 import GWMCore
 import GWMKit
 import WidgetKit
+import UIKit
 
 /// Adapts the shared runtime to operations replaceable in an isolated app host.
 @MainActor
@@ -23,35 +24,51 @@ struct AppServices {
     var manualRefresh: @MainActor () async -> Void
     var geocode: @MainActor (VehiclePlace) async throws -> String?
     var saveAddress: @MainActor (String, VehiclePlace) async throws -> Void
+    var runtime: VehicleRuntime?
+    var loginIssue: String?
+    var isStandalone = false
+    var canQuery = true
 
     static func live() async throws -> Self {
-        let runtime = try await AppBootstrap.live(.app)
+        let access = try await AppBootstrap.application(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
+        return connected(access)
+    }
+
+    static func connected(_ access: ApplicationAccess) -> Self {
+        let runtime = access.runtime
+        @Sendable func online() throws -> VehicleRuntime {
+            guard let runtime else { throw BootstrapFailure.configuration }
+            return runtime
+        }
         return Self(
-            canLogin: runtime.canLogin,
-            canControl: runtime.canControl,
-            current: { try await runtime.observations.current() },
-            requestCode: { try await runtime.service.requestCode(phone: $0) },
-            login: { try await runtime.login(phone: $0, code: $1) },
-            loadVehicles: { try await runtime.service.loadVehicles() },
-            select: { try await runtime.service.select(vin: $0, from: $1) },
-            signOut: { try await runtime.service.signOut() },
-            perform: { try await runtime.perform($0, for: $1) },
+            canLogin: runtime?.canLogin == true,
+            canControl: runtime?.canControl == true,
+            current: { try await access.observations.current() },
+            requestCode: { try await online().service.requestCode(phone: $0) },
+            login: { try await online().login(phone: $0, code: $1) },
+            loadVehicles: { try await online().service.loadVehicles() },
+            select: { try await online().service.select(vin: $0, from: $1) },
+            signOut: { try await access.signOut() },
+            perform: { try await online().perform($0, for: $1) },
             changes: { VehicleObservationService.changes() },
             startPolling: { identity, receive in
+                guard let runtime else { return }
                 await runtime.polling.start(
                     for: identity, lowPower: { ProcessInfo.processInfo.isLowPowerModeEnabled }
                 ) { event in
                     receive(event)
                 }
             },
-            stopPolling: { await runtime.polling.stop() },
-            manualRefresh: { await runtime.polling.manualRefresh() },
+            stopPolling: { await runtime?.polling.stop() },
+            manualRefresh: { await runtime?.polling.manualRefresh() },
             geocode: { try await $0.reverseGeocode() },
             saveAddress: { text, place in
-                try await runtime.observations.saveAddress(
+                try await access.observations.saveAddress(
                     text, for: place.identity, latitude: place.latitude, longitude: place.longitude
                 )
-            }
+            },
+            runtime: runtime, loginIssue: access.loginIssue, isStandalone: access.isStandalone,
+            canQuery: runtime != nil
         )
     }
 }

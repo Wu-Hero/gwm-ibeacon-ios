@@ -24,6 +24,8 @@ public enum VehicleActionPolicy {
         case .enableSentinel, .disableSentinel:
             return available(value.sentinelControl) && ProjectionBuilder.fresh(value.sentinelSampleAtMs, at: now)
                 && value.sentinelOn == (command == .disableSentinel)
+        case let .comfort(action):
+            return action.allowed(in: value, at: date)
         case .find, .startEngine, .stopEngine:
             return true
         }
@@ -38,9 +40,10 @@ public enum VehicleActionPolicy {
     /// state invalidates a previously displayed toggle, even when it looks the same again.
     static func observation(_ command: VehicleCommand, in state: CommandLedger) -> String {
         let change: Int64?
-        switch command.ledgerResource {
-        case .trunkOpen: change = state.snapshot?.sampleTimesMs?["trunkChange"]
-        case .sentinelOn: change = state.snapshot?.sampleTimesMs?["sentinelChange"]
+        switch command {
+        case .openTrunk, .closeTrunk: change = state.snapshot?.sampleTimesMs?["trunkChange"]
+        case .enableSentinel, .disableSentinel: change = state.snapshot?.sampleTimesMs?["sentinelChange"]
+        case let .comfort(action): change = action.lastChange(in: state.observed?.comfort)
         default: change = nil
         }
         return digest([state.identity?.identityEpoch ?? "", state.identity?.vin ?? "",
@@ -52,6 +55,11 @@ public enum VehicleActionPolicy {
     }
 
     static func matches(_ operation: VehicleOperation, in state: CommandLedger, at now: Date) -> Bool {
+        if operation.source == .widget, !widgetCommands.contains(operation.command) { return false }
+        if case .comfort = operation.command {
+            // Only the App's explicit perform path binds a new manual action to observed state.
+            guard operation.source == .app, operation.observationBinding != nil else { return false }
+        }
         guard let binding = operation.observationBinding else { return true }
         guard state.refreshFailed != true, let measured = state.observed,
               binding == observation(operation.command, in: state) else { return false }

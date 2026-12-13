@@ -48,6 +48,8 @@ public enum VehicleStatusParser {
             return VehicleStatusParseResult(code: code, snapshot: nil, issue: "missing-status")
         }
 
+        let comfort = comfortReadings(payload)
+        let windows = VehicleCorner.allCases.compactMap { comfort[windowOpen: $0] }
         let snapshot = VehicleSnapshot(
             capturedAtMs: int64(payload["acquisitionTime"]),
             mileageKm: UnitNumber.int(from: payload["mileage"]),
@@ -59,10 +61,11 @@ public enum VehicleStatusParser {
             locked: lockState(field(payload, "door", "mainDrveDoorLockSts")),
             trunkOpen: onOff(field(payload, "door", "backDoorSts")),
             sentinelOn: sentinelState(payload["sentinelModests"]),
-            windowsClosed: windowsClosed(payload),
+            windowsClosed: windows.count == 4 ? !windows.contains(true) : nil,
             tires: tires(payload),
             latitude: UnitNumber.double(from: payload["latitude"]),
-            longitude: UnitNumber.double(from: payload["longitude"])
+            longitude: UnitNumber.double(from: payload["longitude"]),
+            comfort: comfort.isEmpty ? nil : comfort
         )
         return VehicleStatusParseResult(code: code, snapshot: snapshot, issue: nil)
     }
@@ -118,15 +121,35 @@ public enum VehicleStatusParser {
         return number != 0
     }
 
-    private static func windowsClosed(_ payload: [String: JSONValue]) -> Bool? {
-        let keys = ["lfWinPosnSts", "rfWinPosnSts", "lbWinPosnSts", "rbWinPosnSts"]
-        var states: [Int] = []
-        for key in keys {
-            guard let value = UnitNumber.int(from: field(payload, "windows", key)) else { return nil }
-            guard value == 1 || value == 2 else { return nil }
-            states.append(value)
+    private static func comfortReadings(_ payload: [String: JSONValue]) -> VehicleComfort {
+        var result = VehicleComfort()
+        result[.airConditioner] = onOff(payload["airConditionSts"])
+        result[.automatic] = onOff(payload["airConditionAutoModEnaSts"])
+        result[.frontDefrost] = onOff(payload["frontFrost"])
+        result[.rearDefrost] = onOff(payload["backFrost"])
+        result[.purifier] = onOff(payload["airCleanSts"])
+        result[.cabinClean] = onOff(payload["cabinClean"])
+        result[.steeringHeat] = onOff(payload["steerWheelHeat"]) ?? onOff(payload["gripHeatSts"])
+
+        func level(_ key: String) -> SeatLevel? {
+            guard let number = UnitNumber.double(from: field(payload, "seat", key)),
+                  let raw = Int(exactly: number) else { return nil }
+            return SeatLevel(rawValue: raw)
         }
-        return states.allSatisfy { $0 == 1 }
+        func read(_ corner: VehicleCorner, seat: String, window: String) {
+            result[corner, .heat] = level(seat + "SeatHeatSts")
+            result[corner, .ventilate] = level(seat + "SeatVentSts")
+            switch UnitNumber.double(from: field(payload, "windows", window + "WinPosnSts")) {
+            case 1: result[windowOpen: corner] = false
+            case 2: result[windowOpen: corner] = true
+            default: break
+            }
+        }
+        read(.leftFront, seat: "mainDriver", window: "lf")
+        read(.rightFront, seat: "vice", window: "rf")
+        read(.leftBack, seat: "lb", window: "lb")
+        read(.rightBack, seat: "rb", window: "rb")
+        return result
     }
 
     private static func tires(_ payload: [String: JSONValue]) -> TireReadings? {

@@ -1,0 +1,31 @@
+"""Copy only named synthetic UI evidence from the XCTest attachment manifest."""
+import json
+import sys
+from pathlib import Path
+
+
+def collect(folder: Path, dest: Path) -> None:
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    names = {"login", "login-small", "vehicle", "control", "front-seats", "surround", "settings", "widget-settings", "widget"}
+    missing = set(names)
+    for test in manifest:
+        for attachment in test.get("attachments", []):
+            base = Path(attachment.get("suggestedHumanReadableName", "")).stem
+            match = next((key for key in names if base == f"screen-{key}" or base.startswith(f"screen-{key}_")), None)
+            if not match:
+                continue
+            file = folder / Path(attachment["exportedFileName"]).name
+            data = file.read_bytes()
+            if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 1000:
+                raise SystemExit("Invalid screenshot: " + match)
+            (dest / f"screen-{match}.png").write_bytes(data)
+            missing.discard(match)
+    if missing:
+        print("Available attachment labels:", [a.get("suggestedHumanReadableName") for t in manifest
+                                                for a in t.get("attachments", [])][:25])
+        raise SystemExit(f"Missing synthetic UI captures: {sorted(missing)}")
+    print(f"Collected {len(names)} simulator screenshots")
+
+
+if __name__ == "__main__":
+    collect(Path(sys.argv[1]), Path(sys.argv[2]))

@@ -66,7 +66,7 @@ public struct CommandLedger: Codable, Sendable, Equatable {
 }
 
 extension AtomicJSONStore {
-    func ledger(for identity: ProjectionIdentity) throws -> CommandLedger {
+    func ledger(for identity: ProjectionIdentity, includeUndated: Bool = false) throws -> CommandLedger {
         if try load(CommandLedger.self, from: CommandLedgerStore.legacyName) != nil {
             throw StorageError.migrationRequired
         }
@@ -74,7 +74,9 @@ extension AtomicJSONStore {
         guard var current = saved, current.identity?.matches(identity) == true else {
             return CommandLedger(identity: identity, lastStartMs: saved?.lastStartMs)
         }
-        current.entries.removeAll { $0.identity?.matches(identity) != true || $0.deadlineMs == nil }
+        current.entries.removeAll {
+            $0.identity?.matches(identity) != true || (!includeUndated && $0.deadlineMs == nil)
+        }
         if current.observed?.identity.matches(identity) != true { current.observed = nil }
         return current
     }
@@ -115,11 +117,15 @@ public struct CommandLedgerStore: Sendable {
         _ body: (inout CommandLedger, SessionFile) throws -> T
     ) throws -> (T, WidgetProjection?) {
         var events: [(CommandLedgerEntry, CommandEvent)] = []
+        var history: CommandLedger?
         let committed = try db.transaction { files -> (T, WidgetProjection?) in
             guard let session = try files.session(), session.vehicleIdentity?.matches(identity) == true else {
                 throw SessionIdentityFailure.stale
             }
-            var ledger = try files.ledger(for: identity)
+            var ledger = try files.ledger(for: identity, includeUndated: true)
+            // Undated records can still have an owner. Keep them out of all control paths.
+            let legacy = ledger.entries.filter { $0.deadlineMs == nil }
+            if !legacy.isEmpty { ledger.entries.removeAll { $0.deadlineMs == nil } }
             let before = ledger
             CommandReconciler.advance(&ledger, nowMs: nowMs)
             let result = try body(&ledger, session)
@@ -132,8 +138,14 @@ public struct CommandLedgerStore: Sendable {
                     if previous?.receiptAtMs == nil, entry.receiptAtMs != nil { events.append((entry, .receipt)) }
                     if previous?.settledAtMs == nil, entry.settledAtMs != nil { events.append((entry, .finished)) }
                 }
-                ledger.trim(nowMs: nowMs)
                 ledger.version += 1
+                // Capture the final result even for entries about to leave the send window.
+                let untrimmed = ledger
+                ledger.trim(nowMs: nowMs)
+                if before.entries != untrimmed.entries || ledger.entries.count != untrimmed.entries.count || !legacy.isEmpty {
+                    history = untrimmed
+                    if !legacy.isEmpty { history?.entries.append(contentsOf: legacy) }
+                }
                 try files.save(ledger, to: Self.fileName)
             }
             let projection = ProjectionBuilder.build(ledger, nowMs: nowMs)
@@ -145,6 +157,9 @@ public struct CommandLedgerStore: Sendable {
                 }
             }
             return (result, projection)
+        }
+        if let history {
+            try? OperationHistoryStore(layout: db.layout, identity: identity).record(history)
         }
         for (entry, event) in events { log(entry, event: event, nowMs: nowMs) }
         return committed

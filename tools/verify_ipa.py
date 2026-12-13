@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Check the generated public Xcode project or a downloaded unsigned IPA."""
+"""Verify the CI archive separately from runtime configuration readiness."""
 from __future__ import annotations
 
+import argparse
 import json
 import plistlib
 import subprocess
-import sys
+import re
 import zipfile
 from pathlib import Path
 
@@ -30,11 +31,41 @@ CONFIG = {
 }
 
 
-def check_config(target: str, info: dict, *, source: bool) -> None:
+def check_config(target: str, info: dict, *, source: bool, public: bool = True) -> None:
     expected = {key: f"$({setting})" if source else "" for key, setting in CONFIG[target].items()}
     expected["GWMGroupID"] = "$(GWM_GROUP_ID)" if source else GROUP
-    if {key: value for key, value in info.items() if key.startswith("GWM")} != expected:
-        raise SystemExit(f"{target} Info.plist has incorrect App Group or public configuration")
+    actual = {key: value for key, value in info.items() if key.startswith("GWM")}
+    if actual.keys() != expected.keys() or actual.get("GWMGroupID") != expected["GWMGroupID"]:
+        raise SystemExit(f"{target} unexpected App Group or configuration keys")
+    if (source or public) and actual != expected:
+        raise SystemExit(f"{target} unexpected public build configuration")
+
+
+def service_gaps(infos: dict[str, dict]) -> list[str]:
+    gaps = []
+    for target, fields in CONFIG.items():
+        for key in fields:
+            raw = infos[target].get(key)
+            value = raw.strip() if isinstance(raw, str) else ""
+            if (not value or value.startswith(("$(", "$" + "{", "<"))
+                    or re.fullmatch(r"(?i)(test|fixture|synthetic|demo|placeholder|changeme)", value)
+                    or (key == "GWMAccountSecret32" and len(value) != 32)
+                    or (key == "GWMAccountSecret36" and len(value) != 36)):
+                gaps.append(f"{target}.{key}")
+    if any(infos[APP].get(key) != infos[WIDGET].get(key) for key in SHARED):
+        gaps.append("inconsistent shared configuration")
+    return gaps
+
+
+def check_members(names: list[str]) -> None:
+    forbidden = {"dev_creds.json", "creds.json", "session.json", "installation.json", "vehicle-state.json",
+                 "command-ledger.json", "widget-projection.json", "key.properties", ".env", "secrets.plist"}
+    for name in names:
+        parts = name.lower().replace("\\", "/").split("/")
+        if (".." in parts or not parts[0] or parts[-1] in forbidden
+                or parts[-1].endswith((".p12", ".p8", ".key", ".pem", ".xcconfig", ".mobileprovision", ".jsonl"))
+                or any(s.endswith(".xctest") or s in {"entrytests", "fixtures", "diagnostics"} for s in parts)):
+            raise SystemExit("Unexpected private, test or unsafe file in IPA")
 
 
 def check_project() -> None:
@@ -73,7 +104,7 @@ def check_project() -> None:
             print(f"OK {configuration} {target} Swift 6, App Group {GROUP}, public configuration")
 
 
-def check_ipa(ipa: Path) -> None:
+def check_ipa(ipa: Path, *, require_services: bool = False, public: bool = True) -> None:
     if not ipa.is_file() or ipa.stat().st_size == 0:
         raise SystemExit("IPA missing or empty")
     with zipfile.ZipFile(ipa) as archive:
@@ -84,8 +115,8 @@ def check_ipa(ipa: Path) -> None:
             raise SystemExit("Duplicate IPA entries")
         if any("_CodeSignature/" in n or n.endswith("embedded.mobileprovision") for n in names):
             raise SystemExit("Unexpected signing payload in unsigned IPA")
-        if any(n.endswith(".xcconfig") or ".xctest/" in n for n in names):
-            raise SystemExit("Unexpected configuration or tests in IPA")
+        check_members(names)
+        configs = {}
 
         app = f"Payload/{APP}.app/"
         widget = f"{app}PlugIns/{WIDGET}.appex/"
@@ -100,7 +131,16 @@ def check_ipa(ipa: Path) -> None:
             if (info.get("CFBundleExecutable") != target or executable not in names
                     or not archive.getinfo(executable).file_size):
                 raise SystemExit(f"Invalid or missing {target} executable")
-            check_config(target, info, source=False)
+            check_config(target, info, source=False, public=public)
+            configs[target] = info
+            binary = archive.read(executable)
+            if any(marker in binary for marker in (b"MockTransport", b"EntryStub", b"LoginScript", b"ScreenshotFixture")):
+                raise SystemExit(f"Unexpected test double in {target}")
+            if target == APP:
+                if not all(path in binary for path in (b"login-sms/send", b"sms-login", b"query-vehicle-list", b"getLastStatus")):
+                    raise SystemExit("App service routes missing")
+                if not any("gwmibeacon" in spec.get("CFBundleURLSchemes", []) for spec in info.get("CFBundleURLTypes", [])):
+                    raise SystemExit("Missing vehicle URL scheme")
             point = info.get("NSExtension", {}).get("NSExtensionPointIdentifier")
             if target == WIDGET and point != "com.apple.widgetkit-extension":
                 raise SystemExit("Unexpected widget extension point")
@@ -109,13 +149,29 @@ def check_ipa(ipa: Path) -> None:
         if metadata not in names or b"CarActionIntent" not in archive.read(metadata):
             raise SystemExit("CarActionIntent missing from widget AppIntents metadata")
 
-    print(f"OK unsigned IPA ({ipa.stat().st_size} bytes), app + widget, App Group {GROUP}, empty configuration, CarActionIntent")
+    for field in ("CFBundleVersion", "CFBundleShortVersionString"):
+        if not configs[APP].get(field) or configs[APP][field] != configs[WIDGET].get(field):
+            raise SystemExit("App and widget versions must agree")
+    print(f"OK unsigned IPA ({ipa.stat().st_size} bytes), app + widget, App Group {GROUP}, CarActionIntent")
+    gaps = service_gaps(configs)
+    if gaps:
+        print("SERVICE_CHECK=INCOMPLETE " + ", ".join(gaps))
+        if require_services:
+            raise SystemExit("Incomplete configuration. Do not label this as a working online release.")
+    else:
+        print("SERVICE_CHECK=PRESENT (values not authenticated, live sign-in still requires device verification)")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: verify_ipa.py <ipa> | --project")
-    if sys.argv[1] == "--project":
+    parser = argparse.ArgumentParser(description=__doc__)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--project", action="store_true")
+    choice.add_argument("--release", type=Path, help="strict service-readiness check on a local unsigned IPA")
+    choice.add_argument("ipa", type=Path, nargs="?", help="verify a public CI archive")
+    args = parser.parse_args()
+    if args.project:
         check_project()
+    elif args.release:
+        check_ipa(args.release, require_services=True, public=False)
     else:
-        check_ipa(Path(sys.argv[1]))
+        check_ipa(args.ipa)

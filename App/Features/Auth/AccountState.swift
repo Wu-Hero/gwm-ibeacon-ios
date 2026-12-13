@@ -44,6 +44,8 @@ enum AccountMessage {
         switch error {
         case let failure as BootstrapFailure:
             return failure.localizedDescription
+        case VehicleServiceFailure.missingConfiguration:
+            return "当前安装包未配置对应的账号或车辆服务。"
         case VehicleListFailure.invalidResponse:
             return "车辆列表格式异常，请重新查询。"
         case VehicleListFailure.account(.transport), LoginFailure.account(.transport), is URLError:

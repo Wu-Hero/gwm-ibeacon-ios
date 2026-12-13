@@ -31,8 +31,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: WEY
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
         GWMGroupID: "$(GWM_GROUP_ID)"
         GWMBusinessKey: "$(GWM_APP_KEY)"
         GWMBusinessSecret: "$(GWM_AUTH_SECRET)"
@@ -82,8 +82,8 @@ targets:
       path: Widget/Info.plist
       properties:
         CFBundleDisplayName: WEY 车况
-        CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
         GWMGroupID: "$(GWM_GROUP_ID)"
         GWMBusinessKey: "$(GWM_APP_KEY)"
         GWMBusinessSecret: "$(GWM_AUTH_SECRET)"

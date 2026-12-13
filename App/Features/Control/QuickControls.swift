@@ -11,17 +11,26 @@ struct QuickControls: View {
 
     var body: some View {
         let projection = screen.projection
-        let count = size.isAccessibilitySize ? 1 : (size >= .xLarge ? 2 : 4)
-        VStack(alignment: .leading, spacing: 14) {
-            measuredStatus
-            Divider()
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 14) {
-                action(.unlock, symbol: "lock.open.fill", active: projection?.displayLocked() == false)
-                action(.lock, symbol: "lock.fill", active: projection?.displayLocked() == true)
+        let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 4)
+        VStack(spacing: 9) {
+            measuredStatus.padding(.horizontal, 12).padding(.vertical, 8).vehicleGlass(radius: 18)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 8) {
+                action(.unlock, symbol: "lock.open.fill", active: projection?.locked == false)
+                action(.lock, symbol: "lock.fill", active: projection?.locked == true)
                 action(.find, symbol: "light.beacon.max.fill", active: false)
                 action(ControlRequest.trunk(projection), symbol: "car.side.rear.open.fill",
-                       active: projection?.displayTrunkOpen() == true)
+                       active: projection?.trunkOpen == true)
             }
+            if !model.canControl || projection?.stale != false || projection?.trunkOpen == nil
+                || model.sending != nil || model.receipt != nil {
+                feedback.padding(.horizontal, 12).padding(.vertical, 8).vehicleGlass(radius: 16)
+            }
+        }
+    }
+
+    private var feedback: some View {
+        let projection = screen.projection
+        return VStack(alignment: .leading, spacing: 6) {
             if !model.canControl {
                 Label("当前版本缺少控制配置，仅可查看车况。", systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -40,7 +49,6 @@ struct QuickControls: View {
                 }
             }
         }
-        .vehiclePanel()
     }
 
     private var measuredStatus: some View {
@@ -52,7 +60,9 @@ struct QuickControls: View {
             : AnyLayout(HStackLayout(spacing: 10))
         return VStack(alignment: .leading, spacing: 8) {
             layout {
-                Text("车锁 \(VehicleText.state(locked, yes: "已锁", no: "未锁"))")
+                Label("车锁 \(VehicleText.state(locked, yes: "已锁", no: "未锁"))",
+                      systemImage: locked.map { $0 ? "lock.fill" : "lock.open.fill" } ?? "questionmark.circle")
+                    .foregroundStyle(.blue)
                 Text("车窗 \(VehicleText.state(windows, yes: "已关", no: "未关严"))")
                 Text("后备箱 \(VehicleText.state(trunk, yes: "已开", no: "已关"))")
             }
@@ -73,6 +83,7 @@ struct QuickControls: View {
             if let request { model.request(request) }
         } label: {
             VehicleActionLabel(symbol: symbol, title: command?.title ?? "后备箱", active: active)
+                .padding(.vertical, 5).vehicleGlass(radius: 17)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(command?.title ?? "后备箱状态未知")

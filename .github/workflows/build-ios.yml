@@ -88,6 +88,7 @@ jobs:
       - name: Generate project and verify both public configurations
         run: |
           set -euo pipefail
+          python3 tools/test_verify_ipa.py -v
           xcodegen generate
           python3 tools/verify_ipa.py --project | tee build/delivery/evidence/verification.txt
 
@@ -107,11 +108,17 @@ jobs:
           status=0
           xcodebuild test -project GwmIbeacon.xcodeproj -scheme GwmIbeacon \
             -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -derivedDataPath build/DerivedData -parallel-testing-enabled NO \
+            -derivedDataPath build/DerivedData -resultBundlePath build/Entry.xcresult -parallel-testing-enabled NO \
             -only-testing:EntryTests 2>&1 | tee build/entry.log || status=$?
           python3 tools/verify_tests.py entry build/entry.log build/delivery/evidence \
             | tee -a build/delivery/evidence/verification.txt
           exit "$status"
+
+      - name: Export simulator screenshots retained by EntryTests
+        run: |
+          set -euo pipefail
+          xcrun xcresulttool export attachments --path build/Entry.xcresult --output-path build/screens
+          python3 tools/collect_screens.py build/screens build/delivery/evidence
 
       - name: Archive unsigned Release and verify IPA
         run: |
@@ -126,8 +133,22 @@ jobs:
           (cd build && zip -qry delivery/GwmIbeacon-unsigned.ipa Payload)
           python3 tools/verify_ipa.py build/delivery/GwmIbeacon-unsigned.ipa \
             | tee -a build/delivery/evidence/verification.txt
+          if python3 tools/verify_ipa.py --release build/delivery/GwmIbeacon-unsigned.ipa > build/release-check.txt 2>&1; then
+            echo 'Runtime configuration present. Device checks pending.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            grep -q '^SERVICE_CHECK=INCOMPLETE' build/release-check.txt || { cat build/release-check.txt; exit 1; }
+            echo 'Unsigned build for verification. Online login and vehicle service parameters missing.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cp build/release-check.txt build/delivery/evidence/
           git diff --quiet HEAD --
           (cd build/delivery && shasum -a 256 GwmIbeacon-unsigned.ipa evidence/* | tee SHA256SUMS.txt)
+
+      - name: Collect compilation and assertion errors
+        if: failure()
+        run: |
+          mkdir -p build/delivery/evidence
+          grep -Eh 'error:|[Tt]est [Cc]ase .*failed|FAILED|[Ff]atal error' build/shared.log build/entry.log 2>/dev/null \
+            | head -150 > build/delivery/evidence/errors.txt || true
 
       - name: Preserve available evidence on failure
         if: failure()

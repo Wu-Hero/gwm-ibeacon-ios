@@ -34,6 +34,7 @@ public struct VehicleService: Sendable {
     private let coordinator: SessionCoordinator
     private let loginFlow: LoginFlow?
     private let list: VehicleListService?
+    private let parking: ParkingService
     private let deviceId: String
     private let executor: CommandExecutor
     private let reconciler: CommandReconciler
@@ -72,6 +73,7 @@ public struct VehicleService: Sendable {
                       identity: lifecycle, deviceId: deviceId, clock: clock)
         }
         self.list = client.map { VehicleListService(client: $0) }
+        self.parking = ParkingService(gateway: gateway)
         self.executor = CommandExecutor(gateway: gateway, gate: CommandGate(), ledgerStore: ledger, clock: clock)
         self.reconciler = CommandReconciler(ledger: ledger, gateway: gateway, clock: clock)
         self.securityCredential = securityCredential
@@ -160,6 +162,20 @@ public struct VehicleService: Sendable {
             throw VehicleServiceFailure.invalidStatus
         }
         return value
+    }
+
+    /// Read only on demand. A picker change or sign-out invalidates even an in-flight response.
+    public func parkingInfo(for identity: ProjectionIdentity) async throws -> ParkingInfo {
+        try Task.checkCancellation()
+        guard try selectedIdentity().matches(identity) else { throw SessionIdentityFailure.stale }
+        let session = try await authorized(epoch: identity.identityEpoch)
+        guard session.vehicleIdentity?.matches(identity) == true, let vin = identity.vin else {
+            throw SessionIdentityFailure.stale
+        }
+        let info = try await parking.fetch(vin: vin, accessToken: session.accessToken)
+        try Task.checkCancellation()
+        guard try selectedIdentity().matches(identity) else { throw SessionIdentityFailure.stale }
+        return info
     }
 
     /// If confirmation is due this performs at most one bounded read. It never dispatches a command.

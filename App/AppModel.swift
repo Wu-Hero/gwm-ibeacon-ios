@@ -28,6 +28,7 @@ final class AppModel {
     private(set) var sending: VehicleCommand?
     private(set) var confirmation: ControlRequest?
     private(set) var receipt: String?
+    private(set) var imageRevision = 0
 
     private let bootstrap: @MainActor () async throws -> AppServices
     private let widgets: WidgetUpdates
@@ -50,6 +51,22 @@ final class AppModel {
     }
     var canLogin: Bool { services?.canLogin == true }
     var canControl: Bool { services?.canControl == true }
+    var runtime: VehicleRuntime? { services?.runtime }
+    var loginIssue: String? { services?.loginIssue }
+    var isStandalone: Bool { services?.isStandalone == true }
+    var canQuery: Bool { services?.canQuery == true }
+
+    func artwork(_ kind: VehicleArtworkKind, for owner: ProjectionIdentity) async -> Data? {
+        guard let runtime, identity == owner else { return nil }
+        let result = try? await runtime.artwork(kind, for: owner)
+        guard !Task.isCancelled, identity == owner else { return nil }
+        return result
+    }
+
+    func artworkChanged() {
+        imageRevision &+= 1
+        if !isStandalone { widgets.observe(screen, force: true) }
+    }
     var available: Bool { foreground && prepared && startupFailure == nil && activity == nil }
 
     init(
@@ -104,7 +121,8 @@ final class AppModel {
     }
 
     func requestCode(phone: String) {
-        guard available, canLogin, session == .signedOut, cooldown.secondsLeft(at: now()) == 0 else { return }
+        guard available, session == .signedOut, cooldown.secondsLeft(at: now()) == 0 else { return }
+        guard canLogin else { accountError = loginIssue ?? BootstrapFailure.configuration.localizedDescription; return }
         if let invalid = LoginField.invalid(phone: phone) { accountError = invalid.message; return }
         run(.requestingCode) { [weak self] services in
             try await services.requestCode(phone)
@@ -115,7 +133,8 @@ final class AppModel {
     }
 
     func login(phone: String, code: String) {
-        guard available, canLogin, session == .signedOut else { return }
+        guard available, session == .signedOut else { return }
+        guard canLogin else { accountError = loginIssue ?? BootstrapFailure.configuration.localizedDescription; return }
         if let invalid = LoginField.invalid(phone: phone, code: code) { accountError = invalid.message; return }
         run(.loggingIn) { [weak self] services in
             let result = try await services.login(phone, code)
@@ -126,6 +145,7 @@ final class AppModel {
 
     func loadVehicles() {
         guard available, session != .signedOut else { return }
+        guard canQuery else { accountError = "当前安装包未配置车辆查询，无法更新车辆列表。"; return }
         if identity != nil { choosingVehicle = true }
         choices = nil
         run(.loadingVehicles) { [weak self] services in
@@ -215,6 +235,7 @@ final class AppModel {
     private func recover(_ error: any Error, during operation: AccountActivity) async {
         if operation == .restoring {
             startupFailure = AccountMessage.failure(error, during: .restoring)
+            services = nil
             return
         }
         if let services, operation == .loggingIn || operation == .loadingVehicles || operation == .selecting {
@@ -246,6 +267,7 @@ final class AppModel {
         }
         if session != nextSession {
             tab = .vehicle
+            imageRevision &+= 1
             choices = nil
             choosingVehicle = false
             refreshError = nil
@@ -256,7 +278,7 @@ final class AppModel {
         }
         prepared = true
         screen = next
-        widgets.observe(next, force: forceWidget)
+        if !isStandalone { widgets.observe(next, force: forceWidget) }
     }
 
     private func valid(_ ticket: UUID) -> Bool {
@@ -294,7 +316,7 @@ final class AppModel {
 
     private func updatePolling() {
         guard let services else { return }
-        guard available, let identity, !choosingVehicle, tab != .settings else {
+        guard available, canQuery, let identity, !choosingVehicle, tab != .settings else {
             polling.stop(services)
             return
         }
@@ -314,6 +336,7 @@ final class AppModel {
 
     func refresh() {
         guard available, let services else { return }
+        guard canQuery else { refreshError = "当前仅能查看缓存，未配置车辆查询服务。"; return }
         polling.requestRefresh(services)
     }
 
@@ -346,7 +369,7 @@ final class AppModel {
               next.projection.map({ owner.matches($0.identity) }) != false,
               next.summary.map({ $0.vin == owner.vin }) != false else { return false }
         screen = next
-        widgets.observe(next)
+        if !isStandalone { widgets.observe(next) }
         resolveAddress()
         return true
     }

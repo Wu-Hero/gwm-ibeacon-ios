@@ -29,7 +29,7 @@ struct CommandReconciler: Sendable {
             } else if entry.phase == .sending, let sent = entry.sentAtMs, sent <= nowMs - requestTimeoutMs {
                 // Transport may have completed before process death or receipt write failure.
                 entry.phase = .unknown
-                if entry.target == nil { entry.settledAtMs = nowMs }
+                if entry.resource == .stateless { entry.settledAtMs = nowMs }
             }
             ledger.entries[index] = entry
         }
@@ -62,6 +62,12 @@ struct CommandReconciler: Sendable {
                           sample.capturedAtMs == measured.sentinelSampleAtMs,
                           entry.hasNewEvidence(at: measured.sentinelSampleAtMs) else { continue }
                 case .stateless: continue
+                case .airConditioner, .cabinClean, .purifier, .steeringHeat, .defrost,
+                     .leftFrontSeat, .rightFrontSeat, .leftBackSeat, .rightBackSeat,
+                     .leftFrontWindow, .rightFrontWindow, .leftBackWindow, .rightBackWindow, .windowPair:
+                    guard entry.hasNewEvidence(at: captured), let expected = target.comfort,
+                          expected.matches(sample.comfort, measured: measured.comfort, captured: captured)
+                    else { continue }
                 }
                 entry.phase = .confirmed
                 entry.settledAtMs = now

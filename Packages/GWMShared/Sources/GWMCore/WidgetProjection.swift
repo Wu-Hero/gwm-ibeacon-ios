@@ -20,11 +20,14 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         public var locked: Bool?
         public var trunkOpen: Bool?
         public var sentinelOn: Bool?
+        public var comfort: VehicleComfort?
 
-        public init(locked: Bool? = nil, trunkOpen: Bool? = nil, sentinelOn: Bool? = nil) {
+        public init(locked: Bool? = nil, trunkOpen: Bool? = nil, sentinelOn: Bool? = nil,
+                    comfort: VehicleComfort? = nil) {
             self.locked = locked
             self.trunkOpen = trunkOpen
             self.sentinelOn = sentinelOn
+            self.comfort = comfort
         }
     }
 
@@ -45,6 +48,8 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     public var doorControl: Control?
     public var trunkControl: Control?
     public var sentinelControl: Control?
+    public var comfort: VehicleComfort?
+    public var comfortControls: [CommandLedgerEntry.Resource: Control]?
     public var lockSampleAtMs: Int64?
     public var trunkSampleAtMs: Int64?
     public var sentinelSampleAtMs: Int64?
@@ -92,7 +97,8 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         phase: Phase = .none,
         target: Target? = nil,
         owner: String? = nil,
-        stale: Bool = false
+        stale: Bool = false,
+        comfort: VehicleComfort? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.version = version
@@ -114,6 +120,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         self.target = target
         self.owner = owner
         self.stale = stale
+        self.comfort = comfort?.sampled(at: sampleAtMs)
     }
 
     /// Value the widget should render: target while a command is pending or
@@ -148,6 +155,9 @@ public struct CommandLedgerEntry: Codable, Sendable, Equatable {
         case locked
         case trunkOpen
         case sentinelOn
+        case airConditioner, cabinClean, purifier, steeringHeat, defrost
+        case leftFrontSeat, rightFrontSeat, leftBackSeat, rightBackSeat
+        case leftFrontWindow, rightFrontWindow, leftBackWindow, rightBackWindow, windowPair
         /// Commands without a Widget state (find, engine). They are recorded for
         /// send evidence but never block another command.
         case stateless

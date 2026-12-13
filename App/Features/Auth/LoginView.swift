@@ -6,34 +6,38 @@ struct LoginView: View {
     @State private var code = ""
     @FocusState private var focus: LoginField?
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("WEY")
-                        .font(.largeTitle.weight(.black)).tracking(6)
-                        .accessibilityLabel("魏牌")
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("WEY").font(.system(.largeTitle, design: .rounded, weight: .black))
+                        .tracking(7).accessibilityLabel("魏牌")
                     Text("短信登录").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Text("使用绑定车辆的手机号登录。")
+                    Text("使用绑定车辆的手机号登录，查看车况与停车位置。")
                         .font(.subheadline).foregroundStyle(.secondary)
-                }
-                .padding(.top, 42)
+                }.padding(.top, 44)
 
-                VStack(alignment: .leading, spacing: 16) {
-                    TextField("手机号", text: $phone)
-                        .textContentType(.telephoneNumber).keyboardType(.numberPad)
-                        .focused($focus, equals: .phone).privacySensitive()
-                        .frame(minHeight: 44)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 14) {
+                        Image(systemName: "iphone").frame(width: 22).foregroundStyle(.secondary).accessibilityHidden(true)
+                        TextField("手机号", text: $phone)
+                            .textContentType(.telephoneNumber).keyboardType(.numberPad)
+                            .focused($focus, equals: .phone).privacySensitive()
+                            .frame(minHeight: 44).accessibilityIdentifier("login-phone")
+                    }
                     Divider()
-                    let layout = typeSize >= .xxLarge
-                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                    let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                         : AnyLayout(HStackLayout(spacing: 12))
                     layout {
-                        TextField("6 位验证码", text: $code)
-                            .textContentType(.oneTimeCode).keyboardType(.numberPad)
-                            .focused($focus, equals: .code).privacySensitive()
-                            .frame(minHeight: 44)
+                        HStack(spacing: 14) {
+                            Image(systemName: "lock").frame(width: 22).foregroundStyle(.secondary).accessibilityHidden(true)
+                            TextField("6 位验证码", text: $code)
+                                .textContentType(.oneTimeCode).keyboardType(.numberPad)
+                                .focused($focus, equals: .code).privacySensitive()
+                                .frame(minHeight: 44).accessibilityIdentifier("login-code")
+                        }
                         TimelineView(.periodic(from: .now, by: 1)) { context in
                             let seconds = model.cooldown.secondsLeft(at: context.date)
                             Button {
@@ -47,40 +51,50 @@ struct LoginView: View {
                                         .monospacedDigit().font(.subheadline.weight(.semibold))
                                 }
                             }
-                            .buttonStyle(.bordered).disabled(seconds > 0)
-                            .layoutPriority(1)
+                            .buttonStyle(.bordered).disabled(!model.canLogin || seconds > 0)
+                            .accessibilityIdentifier("login-sms").layoutPriority(1)
                         }
                     }
                 }
-                .padding().background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 22))
-                .disabled(!model.canLogin || !model.available)
+                .padding(18).background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 22))
+                .disabled(!model.available)
 
-                if !model.canLogin {
-                    Label("当前版本缺少登录配置，请使用配置完整的版本。", systemImage: "info.circle")
-                        .font(.callout).foregroundStyle(.secondary)
-                } else if let error = model.accountError {
+                if let error = model.accountError {
                     AccountErrorLabel(message: error)
+                } else if let issue = model.loginIssue {
+                    Label(issue, systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
                 }
                 Button {
                     focus = LoginField.invalid(phone: phone, code: code)
                     model.login(phone: phone, code: code)
                 } label: {
                     Group {
-                        if model.activity == .loggingIn {
-                            ProgressView("正在登录…")
-                        } else {
-                            Text("登录").font(.headline)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 32)
+                        if model.activity == .loggingIn { ProgressView("正在登录…") }
+                        else { Text("登录").font(.headline) }
+                    }.frame(maxWidth: .infinity, minHeight: 32)
                 }
                 .controlSize(.large).buttonStyle(.borderedProminent)
-                .disabled(!model.canLogin || !model.available)
-            }
-            .frame(maxWidth: 500).padding(24)
+                .disabled(!model.canLogin || !model.available).accessibilityIdentifier("login-submit")
+                if model.isStandalone {
+                    Label("独立模式 · 主 App 使用本机存储。启用桌面小组件需为两端签入同一 App Group。",
+                          systemImage: "iphone").font(.footnote).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: 490).padding(.horizontal, 24).padding(.bottom, 30)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(Color(uiColor: .systemGroupedBackground))
+        .background {
+            Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
+            if !reduceTransparency {
+                LinearGradient(colors: [Color.teal.opacity(0.13), .clear], startPoint: .topLeading, endPoint: .center)
+                    .ignoresSafeArea()
+            }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { focus = nil }
+            }
+        }
     }
 }
 

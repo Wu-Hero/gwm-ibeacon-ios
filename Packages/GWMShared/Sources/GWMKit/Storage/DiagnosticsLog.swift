@@ -51,11 +51,42 @@ public enum DiagnosticsRedaction {
     }
 }
 
-/// JSONL diagnostics shared by app and widget. Retention is one day; a daily
-/// size cap prevents 1-second polling from growing without bound.
+public struct DiagnosticsReport: Sendable, Equatable {
+    public let generatedAtMs: Int64
+    public let attempts: Int
+    public let failures: Int
+    public let rateLimited: Int
+    public let averageLatencyMs: Int?
+    public let p95LatencyMs: Int?
+    public let eventCount: Int
+    public let recent: [DiagnosticEvent]
+}
+
+private extension DiagnosticEvent {
+    // Apply the same allowlist to old files, new writes, previews and exports.
+    func sanitized(includeID: Bool) -> DiagnosticEvent {
+        if kind == "network" {
+            let status = http.flatMap { (100...599).contains($0) ? $0 : nil }
+            let duration = latencyMs.flatMap { (0...86_400_000).contains($0) ? $0 : nil }
+            return DiagnosticEvent(ts: ts, kind: "network", http: status, latencyMs: duration,
+                                   outcome: status.map { (200..<300).contains($0) ? "ok" : "httpError" } ?? "transportError")
+        }
+        let label = CommandEvent(rawValue: kind)?.rawValue ?? (["read", "status_poll"].contains(kind) ? kind : "other")
+        let origin = source.flatMap { CommandLedgerEntry.Source(rawValue: $0)?.rawValue }
+        let result = WidgetProjection.Phase(rawValue: outcome)?.rawValue ?? (outcome == "ok" ? "ok" : "unknown")
+        return DiagnosticEvent(ts: ts, kind: label, source: origin, outcome: result,
+                               operationID: includeID ? operationID : nil)
+    }
+}
+
+/// Daily JSONL shared by the app and widget. All file operations use the
+/// diagnostics lock, independently of the session and dispatch transaction.
 public struct DiagnosticsLog: Sendable {
     public let directory: URL
     private let now: @Sendable () -> Date
+    private var lockURL: URL { directory.appendingPathComponent(".diagnostics.lock") }
+    private static let capacity = 20 * 1024 * 1024
+    private static let day: TimeInterval = 86_400
 
     public init(layout: StorageLayout, now: @escaping @Sendable () -> Date = { .now }) {
         self.directory = layout.directory("diagnostics")
@@ -70,74 +101,232 @@ public struct DiagnosticsLog: Sendable {
         return directory.appendingPathComponent(name, isDirectory: false)
     }
 
-    func count(for ids: Set<String>, on date: Date) -> Int {
-        guard !ids.isEmpty, let data = try? Data(contentsOf: fileURL(for: date)) else { return 0 }
-        let decoder = JSONDecoder()
-        return data.split(separator: 0x0A).reduce(into: 0) { count, line in
-            if let event = try? decoder.decode(DiagnosticEvent.self, from: Data(line)),
-               let id = event.operationID, ids.contains(id.uuidString) { count += 1 }
-        }
-    }
-
     public func append(_ event: DiagnosticEvent) throws {
+        let instant = now()
+        // Legacy non-request events may carry relative counters. Newly generated
+        // command and HTTP events are always timestamped wall-clock milliseconds.
+        let dated = event.kind == "network" || CommandEvent(rawValue: event.kind) != nil
+        if dated, !(instant.addingTimeInterval(-Self.day).gwmMilliseconds...instant.gwmMilliseconds).contains(event.ts) {
+            return
+        }
+        let date = dated ? Date(timeIntervalSince1970: Double(event.ts) / 1_000) : instant
+        var line = try JSONEncoder().encode(event.sanitized(includeID: true))
+        line.append(0x0A)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try withFileLock(directory.appendingPathComponent(".diagnostics.lock")) {
-            try appendLocked(event)
+        try withFileLock(lockURL) {
+            // Sweep the partial UTC day periodically. On every write enforce the
+            // byte limit and remove whole expired days using file metadata only.
+            let last = try lockURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            let elapsed = instant.timeIntervalSince(last ?? .distantPast)
+            let sweep = elapsed < 0 || elapsed >= 900
+            try pruneLocked(instant, age: Self.day, capacity: Self.capacity - line.count, sweep: sweep)
+            if sweep { try? FileManager.default.setAttributes([.modificationDate: instant], ofItemAtPath: lockURL.path) }
+            let url = fileURL(for: date)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let handle = try FileHandle(forUpdating: url)
+                defer { try? handle.close() }
+                try repairTail(handle)
+                try handle.write(contentsOf: line)
+            } else {
+                try replace(line, at: url)
+            }
         }
     }
 
-    private func appendLocked(_ event: DiagnosticEvent) throws {
-        let url = fileURL(for: now())
-        let line = try JSONEncoder().encode(event)
-        var data = line
-        data.append(0x0A)
-        if FileManager.default.fileExists(atPath: url.path) {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
-        } else {
-            try data.write(to: url, options: [.atomic])
+    /// Discard only bytes after the last newline if a writer died mid-record.
+    private func repairTail(_ handle: FileHandle) throws {
+        var end = try handle.seekToEnd()
+        guard end > 0 else { return }
+        try handle.seek(toOffset: end - 1)
+        if try handle.read(upToCount: 1)?.first == 0x0A { return }
+        while end > 0 {
+            let length = min(end, 4096)
+            end -= length
+            try handle.seek(toOffset: end)
+            let bytes = try handle.read(upToCount: Int(length)) ?? Data()
+            if let last = bytes.lastIndex(of: 0x0A) {
+                end += UInt64(last + 1)
+                break
+            }
         }
-        #if os(iOS)
-        try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
-        #endif
+        try handle.truncate(atOffset: end)
+        try handle.seek(toOffset: end)
+    }
+
+    private func replace(_ data: Data, at url: URL) throws {
+        if data.isEmpty { try FileManager.default.removeItem(at: url); return }
+        try AtomicJSONStore(layout: StorageLayout(root: directory)).writeProtected(data, to: url)
+    }
+
+    private func files() throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ).filter { $0.pathExtension == "jsonl" && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
     public func prune(maxAge: TimeInterval = 24 * 3600, maxBytes: Int = 20 * 1024 * 1024) throws {
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
-        try withFileLock(directory.appendingPathComponent(".diagnostics.lock")) {
-            try pruneLocked(maxAge: maxAge, maxBytes: maxBytes)
+        try withFileLock(lockURL) {
+            try pruneLocked(now(), age: min(Self.day, max(0, maxAge)), capacity: min(Self.capacity, max(0, maxBytes)), sweep: true)
         }
     }
 
-    private func pruneLocked(maxAge: TimeInterval, maxBytes: Int) throws {
-        let files = try FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ).filter { $0.pathExtension == "jsonl" }
-
-        let cutoff = now().addingTimeInterval(-maxAge)
-        var remaining: [(url: URL, modified: Date, size: Int)] = []
-        for url in files {
-            let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let modified = values.contentModificationDate ?? .distantPast
+    private func pruneLocked(_ instant: Date, age: TimeInterval, capacity: Int, sweep: Bool) throws {
+        let cutoff = instant.addingTimeInterval(-age)
+        let boundary = fileURL(for: cutoff).lastPathComponent
+        var budget = capacity
+        for url in try files() {
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let size = values.fileSize ?? 0
-            if modified < cutoff {
-                try? FileManager.default.removeItem(at: url)
-            } else {
-                remaining.append((url, modified, size))
+            if budget == 0 || url.lastPathComponent < boundary {
+                try FileManager.default.removeItem(at: url)
+                continue
+            }
+            // A restore or clock correction can leave old file metadata on fresh events.
+            let partialDay = sweep && (url.lastPathComponent == boundary || (values.contentModificationDate ?? instant) < cutoff)
+            if size <= budget && !partialDay { budget -= size; continue }
+            // Free a little headroom when full to amortize compaction during polling.
+            let keep = size > budget && capacity > 1024 * 1024 ? max(0, budget - 512 * 1024) : budget
+            let data = try Self.tail(of: url, limit: keep)
+            var trimmed = Data()
+            let decoder = JSONDecoder()
+            Self.forEachLine(in: data) { line in
+                if partialDay {
+                    guard let event = try? decoder.decode(DiagnosticEvent.self, from: line),
+                          event.ts >= cutoff.gwmMilliseconds else { return }
+                }
+                trimmed.append(line)
+                trimmed.append(0x0A)
+            }
+            if trimmed.count != size { try replace(trimmed, at: url) }
+            budget -= trimmed.count
+        }
+    }
+
+    private static func tail(of url: URL, limit: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        let start = size > UInt64(limit) ? size - UInt64(limit) : 0
+        try handle.seek(toOffset: start == 0 ? 0 : start - 1)
+        let data = try handle.readToEnd() ?? Data()
+        guard start > 0 else { return data }
+        guard let first = data.firstIndex(of: 0x0A) else { return Data() }
+        return Data(data.dropFirst(first + 1))
+    }
+
+    /// A corrupt file full of separators must not allocate an array of tiny slices.
+    private static func forEachLine(in data: Data, _ visit: (Data) throws -> Void) rethrows {
+        var start = data.startIndex
+        while let end = data[start...].firstIndex(of: 0x0A) {
+            if (1...1024).contains(end - start) { try visit(data[start..<end]) }
+            start = end + 1
+        }
+    }
+
+    private func forEachEvent(at instant: Date, _ visit: (DiagnosticEvent) throws -> Void) throws {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        // Snapshot the bounded files under lock. Decode, sort and export after release.
+        let snapshots = try withFileLock(lockURL) {
+            var budget = Self.capacity
+            var snapshots: [Data] = []
+            for file in try files() where budget > 0 {
+                let data = try Self.tail(of: file, limit: budget)
+                budget -= data.count
+                snapshots.append(data)
+            }
+            return snapshots
+        }
+        let window = instant.addingTimeInterval(-Self.day).gwmMilliseconds...instant.gwmMilliseconds
+        let decoder = JSONDecoder()
+        for snapshot in snapshots.reversed() {
+            try Self.forEachLine(in: snapshot) { line in
+                guard let event = try? decoder.decode(DiagnosticEvent.self, from: line), window.contains(event.ts) else { return }
+                try Task.checkCancellation()
+                try visit(event.sanitized(includeID: false))
             }
         }
+    }
 
-        var total = remaining.reduce(0) { $0 + $1.size }
-        for file in remaining.sorted(by: { $0.modified < $1.modified }) where total > maxBytes {
-            try? FileManager.default.removeItem(at: file.url)
-            total -= file.size
+    func report() throws -> DiagnosticsReport {
+        let instant = now()
+        let cutoff = instant.addingTimeInterval(-3600).gwmMilliseconds
+        var count = 0, attempts = 0, failures = 0, limited = 0
+        var latencies: [Int] = []
+        var recent: [DiagnosticEvent] = []
+        try forEachEvent(at: instant) { event in
+            count += 1
+            recent.append(event)
+            if recent.count == 200 {
+                recent.sort { $0.ts < $1.ts }
+                recent.removeFirst(100)
+            }
+            guard event.kind == "network", event.ts >= cutoff else { return }
+            attempts += 1
+            if event.outcome != "ok" { failures += 1 }
+            if event.http == 429 { limited += 1 }
+            if let time = event.latencyMs { latencies.append(time) }
+        }
+        latencies.sort()
+        recent.sort { $0.ts < $1.ts }
+        return DiagnosticsReport(
+            generatedAtMs: instant.gwmMilliseconds, attempts: attempts, failures: failures, rateLimited: limited,
+            averageLatencyMs: latencies.isEmpty ? nil : latencies.reduce(0, +) / latencies.count,
+            p95LatencyMs: latencies.isEmpty ? nil : latencies[(latencies.count * 95 - 1) / 100],
+            eventCount: count, recent: Array(recent.suffix(100).reversed())
+        )
+    }
+
+    func export() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var result = Data()
+        try forEachEvent(at: now()) { event in
+            var line = try encoder.encode(event)
+            line.append(0x0A)
+            if result.count + line.count <= Self.capacity { result.append(line) }
+        }
+        return result
+    }
+
+    /// Track the current day's command counts by inode and complete-line offset.
+    /// A regular status poll normally reads just its single new network line.
+    actor Counter {
+        private var file: URL?
+        private var inode: UInt64?
+        private var offset: UInt64 = 0
+        private var counts: [String: Int] = [:]
+
+        func count(in log: DiagnosticsLog, for ids: Set<String>, on date: Date) -> Int {
+            guard !ids.isEmpty, FileManager.default.fileExists(atPath: log.directory.path) else { return 0 }
+            let url = log.fileURL(for: date)
+            do {
+                let chunk = try withFileLock(log.lockURL) {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                    let number = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+                    let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                    if url != file || inode != number || size < offset {
+                        file = url
+                        inode = number
+                        offset = 0
+                        counts.removeAll()
+                    }
+                    guard size > offset else { return Data() }
+                    let limit = min(size - offset, UInt64(DiagnosticsLog.capacity))
+                    let data = try DiagnosticsLog.tail(of: url, limit: Int(limit))
+                    offset = size - UInt64(data.count) + UInt64((data.lastIndex(of: 0x0A) ?? -1) + 1)
+                    return data
+                }
+                let decoder = JSONDecoder()
+                DiagnosticsLog.forEachLine(in: chunk) { line in
+                    if let event = try? decoder.decode(DiagnosticEvent.self, from: line), let id = event.operationID {
+                        counts[id.uuidString, default: 0] += 1
+                    }
+                }
+                return ids.reduce(0) { $0 + (counts[$1] ?? 0) }
+            } catch { return 0 }
         }
     }
 }
@@ -168,6 +357,5 @@ extension CommandLedgerStore {
             ts: nowMs, kind: event.rawValue, source: source.rawValue,
             outcome: phase.rawValue, operationID: id
         ))
-        if event == .finished { try? log.prune() }
     }
 }

@@ -1,9 +1,11 @@
 # GWMShared 接入与验证
 
-主 App 和 Widget 分别通过 `AppBootstrap.live(.app)` 和 `AppBootstrap.live(.widget)` 获得 `VehicleRuntime`。两端共用 App Group、安装标识和同一份车辆主状态。测试使用临时目录、模拟传输、可控时钟和合成数据。
+主 App 通过 `AppBootstrap.application(protectedDataAvailable:)` 取得本地观测、登录诊断和可用的联网运行时。Widget 使用 `AppBootstrap.live(.widget)`。没有业务参数时主 App 仍可读取本机状态和退出，禁止创建带虚假凭证的网络客户端。测试使用临时目录、模拟传输、可控时钟和合成数据。
 
 ## 本地车况与迁移
 
+- 主 App 在设备保护允许后才选择存储。系统未提供 App Group 时使用应用私有的 Application Support/VehicleStore。扩展不会进入私有模式。文件、权限或内容异常会终止当前恢复流程。
+- 重签恢复共享空间后，主 App 依次锁住私有和共享目录。迁移标记阻止并发读取未验证数据。安装标识、账号代次、会话、未结操作、发送时间、图片及历史完成校验和写后回读才清理原件。冲突时保留两份，暂停操作。登录或退出凭据不从历史和诊断重建。
 - 主 App 持锁读取 `command-ledger.json`，转换为 `vehicle-state.json` 并回读验证。v2 记录保留身份、时间和操作证据。无归属的 v1 记录隔离。迁移中断后相同副本可继续清理，内容冲突时保留两份文件并暂停控制。
 - `runtime.observations.current()` 读取当前会话、车型、实测数据和操作摘要，不发网络请求。`runtime.polling` 在车辆和车控页启动，结束一次读取后等待 1 秒，低电量至少 10 秒。连续失败三次或 HTTP 429 后逐步退避至 30 秒。手动刷新最多排队一次。
 - 车端采样时间和本机请求时间分开保存。状态超过 5 分钟标记过期。尾门、哨兵分别检查自己的采样时间。逆编码写入复查身份与成对坐标，位置改变时旧地址失效。
@@ -53,6 +55,12 @@ func simulatedAction(_ service: VehicleService, identity: ProjectionIdentity) as
 | `doorControl`、`trunkControl`、`sentinelControl` | 临时目标与资源实测值分离。到期或出现更新的相反采样时以实测为准。 |
 
 界面通过 `runtime.perform(_:for:)` 或经本机认证的 `performWidget` 提交。Widget 不传 VIN 或凭证，按按钮 ID 和当前车辆的状态核对方向。操作预算从点击开始共 60 秒，包含续期和排队。两端共用 3 秒发送间隔，门锁、尾门和哨兵分别占用资源。只有同一身份且采样晚于发送与基线的匹配实测才能确认。寻车和发动机启停只报告网关结果。
+
+## 车控与本机资源
+
+- 空调、座椅、车窗通过 `VehicleCommand.comfort` 和原有执行器发送。旧动作保留原字符串标识。座椅加热与通风共享座位，双窗与任一对应单窗互斥。各传感器保留自己的采样时间。车控超时或未收到明确回执时不自动重发。
+- `service.parkingInfo(for:)` 在读取前后核验当前身份。照片请求不带账号网关凭证。`runtime.artwork(_:for:)` 只返回目标车辆的缩略图。图片和操作历史按账号与车辆隔离，身份变化立即使旧调用失效。
+- `runtime.history(for:)` 以操作 ID 合并可归属的记录，支持筛选和游标分页。`runtime.diagnostics(for:)` 汇总传输层请求。`runtime.exportDiagnostics(for:)` 重新编码白名单字段，排除业务正文和敏感身份。切车后拒绝旧页面的查询。
 
 ## 验证
 
