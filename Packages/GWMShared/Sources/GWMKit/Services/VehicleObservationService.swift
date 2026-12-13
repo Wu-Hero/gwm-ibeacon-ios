@@ -1,4 +1,4 @@
-import Darwin
+import DarwinNotify
 import Dispatch
 import Foundation
 import GWMCore
@@ -48,7 +48,7 @@ public struct VehicleObservationService: Sendable {
     public static func changes() -> AsyncStream<Void> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             var token: Int32 = 0
-            let status = notify_register_dispatch(notification, &token, .global(qos: .utility)) { _ in
+            let status = notify_register_dispatch(notification, &token, DispatchQueue.global(qos: .utility)) { _ in
                 continuation.yield(())
             }
             guard status == 0 else { continuation.finish(); return }
