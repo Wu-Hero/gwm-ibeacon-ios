@@ -129,10 +129,10 @@ final class VehicleStatusParserTests: XCTestCase {
     }
 
     func testVINNormalization() {
-        XCTAssertEqual(VehicleIdentity.normalizedVIN("  ABC1234567890123 "), "ABC1234567890123")
-        XCTAssertEqual(VehicleIdentity.normalizedVIN("ABC-1234567890123"), "ABC1234567890123")
-        XCTAssertNil(VehicleIdentity.normalizedVIN("ABC123456789012"))
-        XCTAssertNil(VehicleIdentity.normalizedVIN("ABC 123456789012"))
+        XCTAssertEqual(VehicleIdentity.normalizedVIN("  ABC12345678901234 "), "ABC12345678901234")
+        XCTAssertEqual(VehicleIdentity.normalizedVIN("ABC-12345678901234"), "ABC12345678901234")
+        XCTAssertNil(VehicleIdentity.normalizedVIN("ABC1234567890123"))
+        XCTAssertNil(VehicleIdentity.normalizedVIN("ABC 1234567890123"))
         XCTAssertNil(VehicleIdentity.normalizedVIN(""))
     }
 

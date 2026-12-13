@@ -65,7 +65,7 @@ final class VehicleStatusServiceTests: XCTestCase {
 
     func testFetchesSanitizedVINAndParsesSnapshot() async throws {
         let service = makeService { request in
-            XCTAssertEqual(request.url?.query, "vin=ABC1234567890123")
+            XCTAssertEqual(request.url?.query, "vin=ABC12345678901234")
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertEqual(request.value(forHTTPHeaderField: "gwm-auth-sign")?.count, 64)
             XCTAssertNil(request.value(forHTTPHeaderField: "securityToken"))
@@ -73,8 +73,8 @@ final class VehicleStatusServiceTests: XCTestCase {
         }
 
         let result = try await service.fetchStatus(
-            vin: "  ABC1234567890123  ",
-            session: SessionHeaders(accessToken: "AT", vin: "ABC1234567890123")
+            vin: "  ABC12345678901234  ",
+            session: SessionHeaders(accessToken: "AT", vin: "ABC12345678901234")
         )
 
         XCTAssertEqual(result.code, "000000")
@@ -94,8 +94,8 @@ final class VehicleStatusServiceTests: XCTestCase {
         }
 
         let result = try await service.fetchStatus(
-            vin: "ABC1234567890123",
-            session: SessionHeaders(accessToken: "AT", vin: "ABC1234567890123")
+            vin: "ABC12345678901234",
+            session: SessionHeaders(accessToken: "AT", vin: "ABC12345678901234")
         )
 
         XCTAssertNotNil(result.snapshot)
@@ -115,8 +115,8 @@ final class VehicleStatusServiceTests: XCTestCase {
 
         do {
             _ = try await service.fetchStatus(
-                vin: "ABC1234567890123",
-                session: SessionHeaders(accessToken: "AT", vin: "ABC1234567890123")
+                vin: "ABC12345678901234",
+                session: SessionHeaders(accessToken: "AT", vin: "ABC12345678901234")
             )
             XCTFail("a business rejection must surface as a failure")
         } catch let failure as VehicleStatusFailure {

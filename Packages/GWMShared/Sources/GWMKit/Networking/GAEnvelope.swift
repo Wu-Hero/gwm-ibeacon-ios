@@ -1,0 +1,100 @@
+import CommonCrypto
+import CryptoKit
+import Foundation
+
+public enum AccountCryptoError: Error, Sendable, Equatable {
+    case invalidEnvelope
+    case invalidBase64
+    case cipherFailed(Int32)
+    case invalidUTF8
+}
+
+/// `G_A(...)` envelope used by the account gateway: `"Salted__" + salt + AES-256-CBC`
+/// with an OpenSSL-style key/IV derivation (§5.1).
+public enum GAEnvelope {
+    static let prefix = "G_A("
+    private static let salted = Data("Salted__".utf8)
+
+    public static func encrypt(_ plaintext: String, password: String, salt: Data) throws -> String {
+        guard salt.count == 8 else { throw AccountCryptoError.invalidEnvelope }
+        let (key, iv) = keyAndIV(password: password, salt: salt)
+        let cipher = try aes(key: key, iv: iv, encrypt: true, data: Data(plaintext.utf8))
+        var payload = salted
+        payload.append(salt)
+        payload.append(cipher)
+        return "G_A(\(payload.base64EncodedString()),2)"
+    }
+
+    public static func decrypt(_ envelope: String, password: String) throws -> String {
+        guard let payload = decodedPayload(envelope) else {
+            throw AccountCryptoError.invalidEnvelope
+        }
+        guard payload.count > salted.count + 8, payload.prefix(salted.count) == salted else {
+            throw AccountCryptoError.invalidEnvelope
+        }
+        let salt = payload.subdata(in: salted.count..<(salted.count + 8))
+        let cipher = payload.subdata(in: (salted.count + 8)..<payload.count)
+        let (key, iv) = keyAndIV(password: password, salt: salt)
+        let plain = try aes(key: key, iv: iv, encrypt: false, data: cipher)
+        guard let text = String(data: plain, encoding: .utf8) else {
+            throw AccountCryptoError.invalidUTF8
+        }
+        return text
+    }
+
+    public static func isEnvelope(_ value: String) -> Bool {
+        value.hasPrefix(prefix) && value.hasSuffix(")")
+    }
+
+    /// OpenSSL `EVP_BytesToKey` with MD5: D1 = MD5(pw+salt), Dn = MD5(Dn-1+pw+salt),
+    /// truncated to 32-byte key + 16-byte IV.
+    static func keyAndIV(password: String, salt: Data) -> (Data, Data) {
+        let passwordBytes = Data(password.utf8)
+        var material = Data()
+        var previous = Data()
+        while material.count < 48 {
+            var block = previous
+            block.append(passwordBytes)
+            block.append(salt)
+            previous = Data(Insecure.MD5.hash(data: block))
+            material.append(previous)
+        }
+        return (material.prefix(32), material.subdata(in: 32..<48))
+    }
+
+    static func aes(key: Data, iv: Data, encrypt: Bool, data: Data) throws -> Data {
+        var output = Data(count: data.count + kCCBlockSizeAES128)
+        var written = 0
+        let status = output.withUnsafeMutableBytes { outputBuffer in
+            data.withUnsafeBytes { dataBuffer in
+                key.withUnsafeBytes { keyBuffer in
+                    iv.withUnsafeBytes { ivBuffer in
+                        CCCrypt(
+                            CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyBuffer.baseAddress,
+                            key.count,
+                            ivBuffer.baseAddress,
+                            dataBuffer.baseAddress,
+                            data.count,
+                            outputBuffer.baseAddress,
+                            output.count,
+                            &written
+                        )
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { throw AccountCryptoError.cipherFailed(status) }
+        output.removeSubrange(written..<output.count)
+        return output
+    }
+
+    private static func decodedPayload(_ envelope: String) -> Data? {
+        guard isEnvelope(envelope) else { return nil }
+        let inner = envelope.dropFirst(prefix.count).dropLast()
+        let base64 = inner.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+        return Data(base64Encoded: base64)
+    }
+}
