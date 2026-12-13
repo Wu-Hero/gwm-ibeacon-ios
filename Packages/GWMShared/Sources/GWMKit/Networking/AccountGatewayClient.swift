@@ -10,6 +10,13 @@ public enum AccountGatewayFailure: Error, Sendable, Equatable {
     case business(code: String, message: String?)
 }
 
+/// Some account-gateway endpoints (`query-vehicle-list`) send plain JSON while
+/// still using the account `Sign`.
+public enum BodyEncryption: Sendable, Equatable {
+    case envelope
+    case plaintext
+}
+
 /// Envelope that keeps `successful` (some account endpoints use it instead of a
 /// zero `code`).
 public struct AccountRawResponse: Sendable, Equatable {
@@ -65,9 +72,16 @@ public struct AccountGatewayClient: Sendable {
         path: String,
         json: Data,
         context: AccountRequestContext,
+        bodyEncryption: BodyEncryption = .envelope,
         timeout: TimeInterval? = nil
     ) async throws -> GatewayResponse {
-        let data = try await perform(path: path, json: json, context: context, timeout: timeout)
+        let data = try await perform(
+            path: path,
+            json: json,
+            context: context,
+            bodyEncryption: bodyEncryption,
+            timeout: timeout
+        )
         return try Self.decode(data)
     }
 
@@ -77,9 +91,16 @@ public struct AccountGatewayClient: Sendable {
         path: String,
         json: Data,
         context: AccountRequestContext,
+        bodyEncryption: BodyEncryption = .envelope,
         timeout: TimeInterval? = nil
     ) async throws -> AccountRawResponse {
-        let data = try await perform(path: path, json: json, context: context, timeout: timeout)
+        let data = try await perform(
+            path: path,
+            json: json,
+            context: context,
+            bodyEncryption: bodyEncryption,
+            timeout: timeout
+        )
         if let value = try? JSONValue.from(data: data), let object = value.objectValue {
             let successful: Bool?
             switch object["successful"] {
@@ -102,16 +123,22 @@ public struct AccountGatewayClient: Sendable {
         path: String,
         json: Data,
         context: AccountRequestContext,
+        bodyEncryption: BodyEncryption,
         timeout: TimeInterval?
     ) async throws -> Data {
         guard let plaintext = String(data: json, encoding: .utf8) else {
             throw AccountGatewayFailure.invalidEnvelope
         }
         let body: String
-        do {
-            body = try GAEnvelope.encrypt(plaintext, password: credentials.aesPassword, salt: salt())
-        } catch let error as AccountCryptoError {
-            throw AccountGatewayFailure.crypto(error)
+        switch bodyEncryption {
+        case .envelope:
+            do {
+                body = try GAEnvelope.encrypt(plaintext, password: credentials.aesPassword, salt: salt())
+            } catch let error as AccountCryptoError {
+                throw AccountGatewayFailure.crypto(error)
+            }
+        case .plaintext:
+            body = plaintext
         }
         let urlString = baseURL + path
         guard let url = URL(string: urlString) else {

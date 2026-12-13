@@ -135,9 +135,12 @@ public enum AccountSigner {
             + "timestamp:" + String(timestampMs)
     }
 
+    /// Matches the observed client: the window start is clamped into range, so a
+    /// 12-character `deviceId` still yields six characters instead of nothing.
     static func window(_ value: String, start: Int, length: Int) -> String {
         let characters = Array(value)
-        guard start >= 0, start + length <= characters.count else { return "" }
-        return String(characters[start..<(start + length)])
+        guard characters.count >= length else { return "" }
+        let safeStart = min(max(start, 0), characters.count - length)
+        return String(characters[safeStart..<(safeStart + length)])
     }
 }
