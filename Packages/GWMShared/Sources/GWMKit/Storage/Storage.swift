@@ -4,6 +4,8 @@ import Foundation
 public enum StorageError: Error, Sendable, Equatable {
     case cannotCreateDirectory
     case missingContainer
+    case protectedData
+    case migrationRequired
     case corruptedFile(String)
 }
 
@@ -72,11 +74,15 @@ public struct AtomicJSONStore: Sendable {
 
     public func load<T: Decodable>(_ type: T.Type, from name: String) throws -> T? {
         let url = layout.url(name)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        // fileExists can return false when protected files are unreadable.
         do {
             let data = try Data(contentsOf: url)
             guard !data.isEmpty else { throw StorageError.corruptedFile(name) }
             return try Self.decoder().decode(T.self, from: data)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        } catch CocoaError.fileReadNoPermission {
+            throw StorageError.protectedData
         } catch {
             throw StorageError.corruptedFile(name)
         }
@@ -102,8 +108,11 @@ public struct AtomicJSONStore: Sendable {
 
     public func remove(_ name: String) throws {
         let url = layout.url(name)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try FileManager.default.removeItem(at: url)
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch CocoaError.fileNoSuchFile {
+            return
+        }
     }
 }
 
@@ -125,7 +134,7 @@ public final class FileLock: @unchecked Sendable {
 
     public init(url: URL, nonBlocking: Bool = false) throws {
         descriptor = Darwin.open(url.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-        guard descriptor >= 0 else { throw POSIXError(.EIO) }
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var status: Int32
         repeat {
             status = flock(descriptor, LOCK_EX | (nonBlocking ? LOCK_NB : 0))

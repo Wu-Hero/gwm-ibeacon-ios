@@ -1,6 +1,13 @@
 # GWMShared 接入与验证
 
-App 与 Widget 各自创建一个 `VehicleService`，共用同一个 App Group 目录和设备标识。服务构造时显式注入传输、账号配置和业务配置。测试使用临时目录、`MockTransport` 和合成数据，示例见 `Tests/GWMKitTests/VehicleServiceTests.swift`。
+主 App 和 Widget 分别通过 `AppBootstrap.live(.app)` 和 `AppBootstrap.live(.widget)` 获得 `VehicleRuntime`。两端共用 App Group、安装标识和同一份车辆主状态。测试使用临时目录、模拟传输、可控时钟和合成数据。
+
+## 本地车况与迁移
+
+- 主 App 持锁读取 `command-ledger.json`，转换为 `vehicle-state.json` 并回读验证。v2 记录保留身份、时间和操作证据。无归属的 v1 记录隔离。迁移中断后相同副本可继续清理，内容冲突时保留两份文件并暂停控制。
+- `runtime.observations.current()` 读取当前会话、车型、实测数据和操作摘要，不发网络请求。`runtime.polling` 在车辆和车控页启动，结束一次读取后等待 1 秒，低电量至少 10 秒。连续失败三次或 HTTP 429 后逐步退避至 30 秒。手动刷新最多排队一次。
+- 车端采样时间和本机请求时间分开保存。状态超过 5 分钟标记过期。尾门、哨兵分别检查自己的采样时间。逆编码写入复查身份与成对坐标，位置改变时旧地址失效。
+- `runtime.widgetSnapshot(allowDueReadback: false)` 只读本地。真实时间线允许在确认到期时与前台共享一次受限读取。Apple 系统决定实际重绘时机。变更通知不携带车辆数据，前台收到后重新读取当前身份。
 
 ## 首次使用与恢复
 
@@ -43,14 +50,10 @@ func simulatedAction(_ service: VehicleService, identity: ProjectionIdentity) as
 | `ProjectionStore.load()` | 仅在本地读取当前身份的账本并恢复投影。读取时会处理过期操作。 |
 | `projection()`、`restore()` | 到达 `nextConfirmationAtMs` 时可领取一次只读回查。默认回执后 3 秒到期，单次请求超时上限 8 秒，受剩余窗口限制。多个入口共享领取记录。 |
 | `refresh()` | 正常刷新车况，可继续确认待处理操作。若系统没有在指定时间唤醒扩展，下次读取或恢复再处理。 |
-| `doorControl`、`trunkControl` | 分别显示门锁和尾门的阶段。`displayLocked()`、`displayTrunkOpen()` 提供临时显示值。实测值用 `locked`、`trunkOpen` 和各自的采集时间。 |
+| `doorControl`、`trunkControl`、`sentinelControl` | 临时目标与资源实测值分离。到期或出现更新的相反采样时以实测为准。 |
 
-门锁、尾门在发送后有 60 秒确认窗口。只有同一身份下晚于发送和基线、未超出当前时间且字段明确的采样才能确认已观测到目标。相反的新实测值优先显示。窗口到期仍无证据时显示未确认。寻车、启停仅报告网关结果。进程恢复只读车况，禁止重放历史操作。
+界面通过 `runtime.perform(_:for:)` 或经本机认证的 `performWidget` 提交。Widget 不传 VIN 或凭证，按按钮 ID 和当前车辆的状态核对方向。操作预算从点击开始共 60 秒，包含续期和排队。两端共用 3 秒发送间隔，门锁、尾门和哨兵分别占用资源。只有同一身份且采样晚于发送与基线的匹配实测才能确认。寻车和发动机启停只报告网关结果。
 
-## 验证范围
+## 验证
 
-本次 Windows 静态检查以 `ca8ecef` 为基线。51 个 Swift 文件通过语法解析，`git diff --check` 通过。七种指令的报文构造和网关代码与基线一致。基线的 72 个测试方法中，71 个保留原名，1 个调整为验证网关受理后仍待车况确认，新增 40 个，共 112 个。当前环境缺少 Swift 和 Xcode，尚未进行类型检查、执行 XCTest 或归档 IPA。
-
-在装有 Apple 工具链的 macOS 环境从仓库根目录运行 `swift test --package-path Packages/GWMShared`。重点核对 `SharedSessionTests`、`VehicleServiceTests`、`CommandConcurrencyTests`、`CommandReconcilerTests` 和 `StorageTests`。这些测试使用同进程的独立服务实例共享临时目录，覆盖续期竞争、退出、写入故障、延迟确认、缓存重建及脱敏诊断。
-
-后续接入时需在 `project.yml` 为 Widget 添加共享模块依赖，替换 App 和 Widget 占位入口，并利用 `nextConfirmationAtMs` 和到期时间安排后续读取。真实双进程、扩展退出和主 App 未启动场景需在签名后的 Apple 环境单独验证。归档与未签名 IPA 结构检查沿用仓库现有的 `build-ios.yml` 工作流。
+在 Mac 的仓库根目录运行 `swift test --package-path Packages/GWMShared`。入口测试在 Xcode 的 `GwmIbeacon` 方案中选 iOS 26 模拟器执行。CI 通过 `tools/verify_tests.py` 核对源码声明和逐项通过记录。独立服务实例共享隔离目录的测试覆盖迁移、竞态、延迟回查、时间预算和重复投递。真实扩展挂起、认证和进程隔离见[真机清单](../../README.md)。

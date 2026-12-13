@@ -38,6 +38,9 @@ public struct TireReadings: Codable, Sendable, Equatable {
 /// they are never coerced to zero.
 public struct VehicleSnapshot: Codable, Sendable, Equatable {
     public var capturedAtMs: Int64?
+    public var mileageKm: Int?
+    /// Vehicle sample time for each retained reading, never the HTTP completion time.
+    public var sampleTimesMs: [String: Int64]?
     public var evRangeKm: Int?
     public var fuelLiters: Double?
     public var batteryPercent: Int?
@@ -53,6 +56,7 @@ public struct VehicleSnapshot: Codable, Sendable, Equatable {
 
     public init(
         capturedAtMs: Int64? = nil,
+        mileageKm: Int? = nil,
         evRangeKm: Int? = nil,
         fuelLiters: Double? = nil,
         batteryPercent: Int? = nil,
@@ -67,6 +71,7 @@ public struct VehicleSnapshot: Codable, Sendable, Equatable {
         longitude: Double? = nil
     ) {
         self.capturedAtMs = capturedAtMs
+        self.mileageKm = mileageKm
         self.evRangeKm = evRangeKm
         self.fuelLiters = fuelLiters
         self.batteryPercent = batteryPercent

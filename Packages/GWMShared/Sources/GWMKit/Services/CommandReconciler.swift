@@ -35,9 +35,13 @@ struct CommandReconciler: Sendable {
         }
     }
 
-    func observe(_ sample: VehicleSnapshot, identity: ProjectionIdentity) throws -> WidgetProjection {
+    func observe(_ sample: VehicleSnapshot, identity: ProjectionIdentity, lease: StatusReadLease? = nil) throws -> WidgetProjection {
         let now = clock().gwmMilliseconds
         let (_, projection) = try ledger.updateAndProject(identity: identity, nowMs: now) { state, _ in
+            if let lease {
+                guard state.lastRead == lease, now <= lease.expiresAtMs else { throw SessionIdentityFailure.stale }
+                state.lastRead = nil
+            }
             ProjectionBuilder.merge(sample, into: &state, identity: identity, nowMs: now)
             guard let measured = state.observed, !measured.stale,
                   let captured = sample.capturedAtMs, captured <= now, captured == measured.sampleAtMs else { return }
@@ -53,7 +57,11 @@ struct CommandReconciler: Sendable {
                     guard let open = sample.trunkOpen, open == target.trunkOpen, open == measured.trunkOpen,
                           sample.capturedAtMs == measured.trunkSampleAtMs,
                           entry.hasNewEvidence(at: measured.trunkSampleAtMs) else { continue }
-                case .stateless, .sentinelOn: continue
+                case .sentinelOn:
+                    guard let on = sample.sentinelOn, on == target.sentinelOn, on == measured.sentinelOn,
+                          sample.capturedAtMs == measured.sentinelSampleAtMs,
+                          entry.hasNewEvidence(at: measured.sentinelSampleAtMs) else { continue }
+                case .stateless: continue
                 }
                 entry.phase = .confirmed
                 entry.settledAtMs = now
@@ -66,20 +74,33 @@ struct CommandReconciler: Sendable {
     }
 
     private struct Readback {
+        let lease: StatusReadLease
         let headers: SessionHeaders
         let vin: String
         let entries: [CommandLedgerEntry]
         let timeout: TimeInterval
     }
 
-    /// Consume all due markers in one commit before doing one bounded GET. If
-    /// interrupted, subsequent normal status reads can still settle the records.
-    func read(identity: ProjectionIdentity) async throws -> WidgetProjection? {
+    private enum Admission {
+        case cached
+        case join(StatusReadLease)
+        case owner(Readback)
+    }
+
+    /// Normal refresh and due confirmations share one in-flight GET across both processes.
+    func read(identity: ProjectionIdentity, foreground: Bool = false) async throws -> WidgetProjection? {
         try Task.checkCancellation()
         let instant = clock()
         let now = instant.gwmMilliseconds
-        let (claim, cached) = try ledger.updateAndProject(identity: identity, nowMs: now) { state, session -> Readback? in
-            guard let vin = identity.vin, (session.accessTokenRemaining(now: instant) ?? 0) > 0 else { return nil }
+        let (claim, cached) = try ledger.updateAndProject(identity: identity, nowMs: now) { state, session -> Admission in
+            guard let vin = identity.vin, (session.accessTokenRemaining(now: instant) ?? 0) > 0 else {
+                if foreground { throw VehicleServiceFailure.credentialUnavailable }
+                return .cached
+            }
+            if let other = state.lastRead, other.expiresAtMs > now,
+               other.expiresAtMs <= now + Self.requestTimeoutMs {
+                return foreground ? .join(other) : .cached
+            }
             var due: [CommandLedgerEntry] = []
             var budget = Self.requestTimeoutMs
             for index in state.entries.indices {
@@ -91,32 +112,62 @@ struct CommandReconciler: Sendable {
                 due.append(entry)
                 budget = min(budget, deadline - now)
             }
-            guard !due.isEmpty else { return nil }
-            return Readback(
-                headers: SessionHeaders(accessToken: session.accessToken, vin: vin), vin: vin,
-                entries: due, timeout: TimeInterval(budget) / 1000
-            )
+            guard foreground || !due.isEmpty else { return .cached }
+            let lease = StatusReadLease(id: UUID(), expiresAtMs: now + budget)
+            state.lastRead = lease
+            return .owner(Readback(lease: lease, headers: SessionHeaders(accessToken: session.accessToken, vin: vin),
+                                   vin: vin, entries: due, timeout: TimeInterval(budget) / 1000))
         }
-        guard let claim else { return cached }
-        for entry in claim.entries { ledger.log(entry, event: .readStarted, nowMs: now) }
-        let service = VehicleStatusService(gateway: gateway, policy: .init(maxAttempts: 1))
-        let sample: VehicleSnapshot?
-        do {
-            let result = try await service.fetchStatus(vin: claim.vin, session: claim.headers, timeout: claim.timeout)
-            sample = result.snapshot
-        } catch is VehicleStatusFailure {
-            sample = nil
-        }
-        for entry in claim.entries {
-            ledger.log(entry, event: sample == nil ? .readFailed : .readReturned, nowMs: clock().gwmMilliseconds)
-        }
-        // Preserve evidence that arrived during cancellation, even if this caller goes away.
-        if let sample {
-            let projection = try observe(sample, identity: identity)
+        switch claim {
+        case .cached: return cached
+        case let .join(lease): return try await joinedResult(for: lease, identity: identity)
+        case let .owner(read):
+            for entry in read.entries { ledger.log(entry, event: .readStarted, nowMs: now) }
+            let service = VehicleStatusService(gateway: gateway, policy: .init(maxAttempts: 1))
+            let sample: VehicleSnapshot
+            do {
+                let result = try await service.fetchStatus(vin: read.vin, session: read.headers, timeout: read.timeout)
+                guard let snapshot = result.snapshot, let stamp = snapshot.capturedAtMs,
+                      stamp > 0, stamp <= clock().gwmMilliseconds else { throw VehicleServiceFailure.invalidStatus }
+                sample = snapshot
+            } catch {
+                let failure = error
+                let end = clock().gwmMilliseconds
+                let (_, fallback) = try ledger.updateAndProject(identity: identity, nowMs: end) { state, _ in
+                    guard state.lastRead == read.lease else { return }
+                    state.lastRead = nil
+                    if !Task.isCancelled { state.refreshFailed = true }
+                }
+                for entry in read.entries { ledger.log(entry, event: .readFailed, nowMs: end) }
+                try Task.checkCancellation()
+                if foreground { throw failure }
+                return fallback
+            }
+            for entry in read.entries { ledger.log(entry, event: .readReturned, nowMs: clock().gwmMilliseconds) }
+            // Persist returned evidence even if the system cancelled the extension meanwhile.
+            let projection = try observe(sample, identity: identity, lease: read.lease)
             try Task.checkCancellation()
             return projection
         }
-        try Task.checkCancellation()
-        return try ledger.projection(identity: identity, nowMs: clock().gwmMilliseconds)
     }
+
+    private func joinedResult(for lease: StatusReadLease, identity: ProjectionIdentity) async throws -> WidgetProjection? {
+        let limit = ContinuousClock.now + .seconds(8)
+        while ContinuousClock.now < limit && clock().gwmMilliseconds < lease.expiresAtMs {
+            try Task.checkCancellation()
+            let state = try ledger.load()
+            guard state.identity == identity else { throw SessionIdentityFailure.stale }
+            if state.lastRead != lease {
+                guard state.refreshFailed != true else { throw VehicleServiceFailure.invalidStatus }
+                return ProjectionBuilder.build(state, nowMs: clock().gwmMilliseconds)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw VehicleServiceFailure.invalidStatus
+    }
+}
+
+struct StatusReadLease: Codable, Equatable, Sendable {
+    let id: UUID
+    let expiresAtMs: Int64
 }

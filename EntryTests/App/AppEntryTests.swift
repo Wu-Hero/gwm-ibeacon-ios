@@ -1,0 +1,174 @@
+import Foundation
+import GWMCore
+import GWMKit
+import XCTest
+@testable import GwmIbeacon
+
+final class AppEntryTests: XCTestCase {
+    func testLoginValidationAndCooldown() {
+        let phone = "1" + String(repeating: "0", count: 10)
+        XCTAssertNil(LoginField.invalid(phone: phone, code: "000001"))
+        XCTAssertEqual(LoginField.invalid(phone: "123"), .phone)
+        XCTAssertEqual(LoginField.invalid(phone: phone, code: "１２３４５６"), .code)
+        XCTAssertEqual(LoginField.invalid(phone: phone, code: "12345a"), .code)
+
+        let start = Date(timeIntervalSince1970: 100)
+        var cooldown = CodeCooldown()
+        cooldown.start(at: start)
+        XCTAssertEqual(cooldown.secondsLeft(at: start), 60)
+        XCTAssertEqual(cooldown.secondsLeft(at: start.addingTimeInterval(59.5)), 1)
+        XCTAssertEqual(cooldown.secondsLeft(at: start.addingTimeInterval(60)), 0)
+    }
+
+    func testOnlyVehicleURLNavigates() throws {
+        let valid = try XCTUnwrap(URL(string: "gwmibeacon://vehicle"))
+        XCTAssertEqual(AppTab(url: valid), .vehicle)
+        for raw in ["gwmibeacon://unlock", "gwmibeacon://vehicle/lock",
+                    "gwmibeacon://vehicle?cmd=find", "gwmibeacon://user@vehicle",
+                    "gwmibeacon://vehicle#find", "https://vehicle"] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertNil(AppTab(url: url))
+        }
+    }
+
+    func testUnknownStateAndExplicitDirections() {
+        let owner = ProjectionIdentity(vin: nil, ssoId: nil)
+        var value = WidgetProjection(version: 1, generatedAtMs: 1, identity: owner)
+        XCTAssertNil(ControlRequest.trunk(value))
+        XCTAssertNil(ControlRequest.sentinel(value))
+        XCTAssertEqual(VehicleText.decimal(nil), "—")
+        XCTAssertEqual(VehicleText.time(nil), "—")
+        value.trunkOpen = true
+        value.sentinelOn = false
+        XCTAssertEqual(ControlRequest.trunk(value), .closeTrunk)
+        XCTAssertEqual(ControlRequest.sentinel(value), .enableSentinel)
+        value.trunkOpen = false
+        value.sentinelOn = true
+        XCTAssertEqual(ControlRequest.trunk(value), .openTrunk)
+        XCTAssertEqual(ControlRequest.sentinel(value), .disableSentinel)
+    }
+
+    @MainActor
+    func testRestorePollingAndOldCallbacks() async throws {
+        let stub = EntryStub()
+        let model = stub.launch()
+        model.setForeground(true)
+        await waitForEntry { stub.handlers.count == 1 }
+        XCTAssertEqual(stub.reads, 1)
+        XCTAssertEqual(model.screen, stub.local)
+        let old = try XCTUnwrap(stub.handlers.first)
+        model.selectTab(.control)
+        XCTAssertEqual(stub.handlers.count, 1)
+        old(.updated(stub.screen(revision: 5)))
+        old(.updated(stub.screen(revision: 2)))
+        XCTAssertEqual(model.screen?.revision, 5)
+        model.selectTab(.settings)
+        await waitForEntry { stub.stops == 1 }
+        old(.failed("旧错误"))
+        XCTAssertNil(model.refreshError)
+        stub.local = stub.screen(revision: 7)
+        stub.notify?.yield(())
+        await waitForEntry { model.screen?.revision == 7 }
+        model.setForeground(false)
+        stub.owner.identityEpoch = "second"
+        stub.local = stub.screen()
+        model.setForeground(true)
+        await waitForEntry { model.available }
+        old(.failed("旧身份"))
+        XCTAssertNil(model.refreshError)
+        XCTAssertEqual(model.identity, stub.owner)
+        XCTAssertEqual(stub.commands, 0)
+        model.setForeground(false)
+    }
+
+    @MainActor
+    func testSignOutRequiresCommit() async {
+        let stub = EntryStub()
+        let model = stub.launch()
+        await waitForEntry { model.available }
+        model.selectTab(.settings)
+        stub.failSignOut = true
+        model.signOut()
+        await waitForEntry { model.available }
+        XCTAssertEqual(model.screen, stub.local)
+        XCTAssertNotNil(model.accountError)
+        stub.failSignOut = false
+        model.signOut()
+        await waitForEntry { model.available }
+        XCTAssertEqual(model.session, .signedOut)
+        XCTAssertNil(model.screen)
+        XCTAssertEqual(model.tab, .vehicle)
+        model.setForeground(false)
+        XCTAssertEqual(stub.reloads, 1)
+    }
+}
+
+@MainActor
+private func waitForEntry(_ predicate: @MainActor () -> Bool) async {
+    for _ in 0..<1000 {
+        if predicate() { return }
+        await Task.yield()
+    }
+    XCTFail("Expected app transition did not complete")
+}
+
+@MainActor
+private final class EntryStub {
+    var owner = ProjectionIdentity(
+        vin: String(repeating: "A", count: 17),
+        ssoId: "test", identityEpoch: "first"
+    )
+    lazy var local = screen()
+    var reads = 0
+    var stops = 0
+    var commands = 0
+    var reloads = 0
+    var failSignOut = false
+    var handlers: [AppServices.PollHandler] = []
+    var notify: AsyncStream<Void>.Continuation?
+
+    func screen(revision: Int = 1) -> VehicleScreen {
+        VehicleScreen(
+            session: .ready(owner), phone: nil, summary: nil,
+            snapshot: nil, projection: nil, recent: [],
+            revision: revision, diagnosticCount: 0
+        )
+    }
+
+    func launch() -> AppModel {
+        let services = AppServices(
+            canLogin: true, canControl: true,
+            current: {
+                self.reads += 1
+                return self.local
+            },
+            requestCode: { _ in XCTFail("Unexpected SMS") },
+            login: { _, _ in throw LoginFailure.invalidResponse },
+            loadVehicles: { throw VehicleListFailure.invalidResponse },
+            select: { _, _ in throw SessionIdentityFailure.stale },
+            signOut: {
+                if self.failSignOut { throw CocoaError(.fileWriteNoPermission) }
+            },
+            perform: { _, _ in
+                self.commands += 1
+                return CommandOutcome(status: .rejected)
+            },
+            changes: {
+                let pair = AsyncStream<Void>.makeStream()
+                self.notify = pair.continuation
+                return pair.stream
+            },
+            startPolling: { _, receive in self.handlers.append(receive) },
+            stopPolling: { self.stops += 1 },
+            manualRefresh: { XCTFail("Unexpected refresh") },
+            geocode: { _ in throw CancellationError() },
+            saveAddress: { _, _ in XCTFail("Unexpected address") }
+        )
+        let model = AppModel(
+            bootstrap: { services },
+            widgets: WidgetUpdates { self.reloads += 1 }
+        )
+        model.setForeground(true)
+        return model
+    }
+}

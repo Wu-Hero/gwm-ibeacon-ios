@@ -1,9 +1,15 @@
 import Foundation
 import GWMCore
 
-/// Only measured fields live in the ledger's observation. Presentation is derived
-/// afresh, so losing a cache write cannot turn a target into vehicle evidence.
+/// Only measured values go into the observation. Targets are rebuilt from the ledger.
 enum ProjectionBuilder {
+    static let freshnessMs: Int64 = 300_000
+
+    static func fresh(_ stamp: Int64?, at now: Int64) -> Bool {
+        guard let stamp, stamp > 0, stamp <= now else { return false }
+        return now - stamp < freshnessMs
+    }
+
     static func merge(
         _ sample: VehicleSnapshot, into ledger: inout CommandLedger, identity: ProjectionIdentity, nowMs: Int64
     ) {
@@ -13,43 +19,103 @@ enum ProjectionBuilder {
         value.lastFetchAtMs = max(value.lastFetchAtMs ?? 0, nowMs)
         guard let captured = sample.capturedAtMs, captured > 0, captured <= nowMs,
               captured >= (value.sampleAtMs ?? 0) else {
-            // An invalid or older response cannot invalidate a newer, trusted observation.
-            if value.sampleAtMs == nil { value.stale = true }
             ledger.observed = value
             return
         }
-        value.sampleAtMs = captured
-        value.stale = false
+        var full = ledger.snapshot ?? VehicleSnapshot(
+            capturedAtMs: value.sampleAtMs, evRangeKm: value.evRangeKm, fuelLiters: value.fuelLiters,
+            batteryPercent: value.batteryPercent, locked: value.locked, trunkOpen: value.trunkOpen,
+            sentinelOn: value.sentinelOn, windowsClosed: value.windowsClosed
+        )
+        var times = full.sampleTimesMs ?? [:]
+        func mergeReading<T>(_ key: String, _ path: WritableKeyPath<VehicleSnapshot, T?>) {
+            guard let reading = sample[keyPath: path], captured > (times[key] ?? 0) else { return }
+            full[keyPath: path] = reading
+            times[key] = captured
+        }
+        mergeReading("mileage", \.mileageKm)
+        mergeReading("range", \.evRangeKm)
+        mergeReading("fuel", \.fuelLiters)
+        mergeReading("charge", \.batteryPercent)
+        mergeReading("cabin", \.cabinTemperatureC)
+        mergeReading("speed", \.speedKmh)
+        mergeReading("windows", \.windowsClosed)
+        if let tires = sample.tires {
+            var readings = full.tires ?? TireReadings()
+            func mergeWheel<T>(_ key: String, _ path: WritableKeyPath<TireReadings, T?>) {
+                guard let reading = tires[keyPath: path], captured > (times[key] ?? 0) else { return }
+                readings[keyPath: path] = reading
+                times[key] = captured
+            }
+            mergeWheel("lfKPa", \.leftFrontKPa)
+            mergeWheel("rfKPa", \.rightFrontKPa)
+            mergeWheel("lrKPa", \.leftRearKPa)
+            mergeWheel("rrKPa", \.rightRearKPa)
+            mergeWheel("lfC", \.leftFrontC)
+            mergeWheel("rfC", \.rightFrontC)
+            mergeWheel("lrC", \.leftRearC)
+            mergeWheel("rrC", \.rightRearC)
+            if captured > (times["tireStatus"] ?? 0) {
+                readings.allNormal = tires.allNormal
+                times["tireStatus"] = captured
+            }
+            full.tires = readings
+            value.tireNormal = readings.allNormal
+        }
+        if let lat = sample.latitude, let lon = sample.longitude,
+           (-90...90).contains(lat), (-180...180).contains(lon), lat != 0 || lon != 0,
+           captured > (times["position"] ?? 0) {
+            if lat != full.latitude || lon != full.longitude { value.address = nil }
+            full.latitude = lat
+            full.longitude = lon
+            times["position"] = captured
+        }
         if let locked = sample.locked, captured > (value.lockSampleAtMs ?? 0) {
             value.locked = locked
             value.lockSampleAtMs = captured
         }
-        if let trunkOpen = sample.trunkOpen, captured > (value.trunkSampleAtMs ?? 0) {
-            value.trunkOpen = trunkOpen
+        if let open = sample.trunkOpen, captured > (value.trunkSampleAtMs ?? 0) {
+            if open != value.trunkOpen { times["trunkChange"] = captured }
+            value.trunkOpen = open
             value.trunkSampleAtMs = captured
         }
-        value.sentinelOn = sample.sentinelOn ?? value.sentinelOn
-        value.evRangeKm = sample.evRangeKm ?? value.evRangeKm
-        value.fuelLiters = sample.fuelLiters ?? value.fuelLiters
-        value.batteryPercent = sample.batteryPercent ?? value.batteryPercent
-        value.tireNormal = sample.tires?.allNormal ?? value.tireNormal
-        value.windowsClosed = sample.windowsClosed ?? value.windowsClosed
+        if let on = sample.sentinelOn, captured > (value.sentinelSampleAtMs ?? 0) {
+            if on != value.sentinelOn { times["sentinelChange"] = captured }
+            value.sentinelOn = on
+            value.sentinelSampleAtMs = captured
+        }
+        full.capturedAtMs = captured
+        full.locked = value.locked
+        full.trunkOpen = value.trunkOpen
+        full.sentinelOn = value.sentinelOn
+        full.sampleTimesMs = times
+        ledger.snapshot = full
+        value.sampleAtMs = captured
+        value.stale = false
+        value.evRangeKm = full.evRangeKm
+        value.fuelLiters = full.fuelLiters
+        value.batteryPercent = full.batteryPercent
+        value.windowsClosed = full.windowsClosed
         ledger.observed = value
+        ledger.refreshFailed = nil
     }
 
     static func build(_ ledger: CommandLedger, nowMs: Int64) -> WidgetProjection? {
         guard let identity = ledger.identity else { return nil }
         let door = ledger.entries.last { $0.resource == .locked }
         let trunk = ledger.entries.last { $0.resource == .trunkOpen }
-        guard ledger.observed != nil || door != nil || trunk != nil else { return nil }
+        let sentinel = ledger.entries.last { $0.resource == .sentinelOn }
+        guard ledger.observed != nil || door != nil || trunk != nil || sentinel != nil else { return nil }
         var value = ledger.observed ?? WidgetProjection(
             version: 0, generatedAtMs: nowMs, identity: identity, stale: true
         )
         value.version = ledger.version
         value.generatedAtMs = nowMs
+        value.stale = value.stale || ledger.refreshFailed == true || !fresh(value.sampleAtMs, at: nowMs)
         value.nextConfirmationAtMs = ledger.entries.filter(\.isOpen).compactMap(\.confirmDueAtMs).min()
         value.doorControl = control(door, target: door?.target?.locked, observationMs: value.lockSampleAtMs)
         value.trunkControl = control(trunk, target: trunk?.target?.trunkOpen, observationMs: value.trunkSampleAtMs)
+        value.sentinelControl = control(sentinel, target: sentinel?.target?.sentinelOn, observationMs: value.sentinelSampleAtMs)
         return value
     }
 

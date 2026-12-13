@@ -14,67 +14,146 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Show toolchain
+      - name: Record source and select Xcode 26
         run: |
           set -euo pipefail
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
-          python3 - "$SDK" <<'PY'
-          import sys
-          version = tuple(int(x) for x in sys.argv[1].split("."))
-          if version < (26, 0):
-              raise SystemExit(f"iOS 26 SDK required, runner has {sys.argv[1]}")
-          print("iOS SDK OK:", sys.argv[1])
+          mkdir -p build/delivery/evidence
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --quiet HEAD --
+          git rev-parse 'HEAD^{tree}' | tee build/delivery/evidence/SOURCE_TREE.txt
+          python3 - <<'PY'
+          import os, plistlib, re
+          from pathlib import Path
+
+          candidates = []
+          for info_file in Path('/Applications').glob('Xcode*.app/Contents/Info.plist'):
+              info = plistlib.loads(info_file.read_bytes())
+              version = info['CFBundleShortVersionString']
+              if re.fullmatch(r'26(?:\.\d+)*', version):
+                  candidates.append((tuple(map(int, version.split('.'))), info_file.parent / 'Developer'))
+          if not candidates:
+              raise SystemExit('No installed Xcode 26')
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print(f'DEVELOPER_DIR={max(candidates)[1]}', file=env)
           PY
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Test GWMShared
-        run: swift test --package-path Packages/GWMShared
-
-      - name: Build unsigned archive
+      - name: Verify toolchain and select an available iOS 26+ iPhone
         run: |
           set -euo pipefail
-          mkdir -p build
-          xcodebuild \
-            -project GwmIbeacon.xcodeproj \
-            -scheme GwmIbeacon \
-            -configuration Release \
-            -sdk iphoneos \
-            -archivePath build/GwmIbeacon.xcarchive \
-            archive \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tail -n 80
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            xcodebuild -version
+            xcrun swift --version 2>&1
+            for sdk in iphoneos iphonesimulator; do
+              version=$(xcrun --sdk "$sdk" --show-sdk-version)
+              echo "$sdk=$version"
+              test "${version%%.*}" -ge 26
+            done
+          } | tee build/delivery/evidence/build.txt
+          grep -Eq '^Xcode 26(\.|$)' build/delivery/evidence/build.txt
+          grep -Eq 'Swift version 6\.' build/delivery/evidence/build.txt
+          python3 - <<'PY' | tee -a build/delivery/evidence/build.txt
+          import json, os, re, subprocess
 
-      - name: Package unsigned IPA
+          devices = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j']))['devices']
+          phones = []
+          for runtime, entries in devices.items():
+              match = re.search(r'\.iOS-(\d+(?:-\d+)*)$', runtime)
+              if not match:
+                  continue
+              version = tuple(map(int, match[1].split('-')))
+              for device in entries:
+                  if version >= (26,) and device['isAvailable'] and device['name'].startswith('iPhone'):
+                      phones.append((version, device['name'], device['udid']))
+          if not phones:
+              raise SystemExit('No available iPhone simulator running iOS 26 or later')
+          version, name, udid = max(phones, key=lambda phone: (phone[0][0] == 26, phone[0]))
+          print('Simulator:', name, 'iOS', '.'.join(map(str, version)), udid)
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print(f'SIMULATOR_ID={udid}', file=env)
+          PY
+
+      - name: Generate project and verify both public configurations
         run: |
           set -euo pipefail
-          rm -rf build/Payload
+          xcodegen generate
+          python3 tools/verify_ipa.py --project | tee build/delivery/evidence/verification.txt
+
+      - name: Test GWMShared and compare XCTest names
+        run: |
+          set -euo pipefail
+          status=0
+          xcrun swift test --package-path Packages/GWMShared --scratch-path "$PWD/build/swiftpm" \
+            --no-parallel --disable-swift-testing 2>&1 | tee build/shared.log || status=$?
+          python3 tools/verify_tests.py shared build/shared.log build/delivery/evidence \
+            | tee -a build/delivery/evidence/verification.txt
+          exit "$status"
+
+      - name: Test EntryTests on iPhone and compare XCTest names
+        run: |
+          set -euo pipefail
+          status=0
+          xcodebuild test -project GwmIbeacon.xcodeproj -scheme GwmIbeacon \
+            -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath build/DerivedData -parallel-testing-enabled NO \
+            -only-testing:EntryTests 2>&1 | tee build/entry.log || status=$?
+          python3 tools/verify_tests.py entry build/entry.log build/delivery/evidence \
+            | tee -a build/delivery/evidence/verification.txt
+          exit "$status"
+
+      - name: Archive unsigned Release and verify IPA
+        run: |
+          set -euo pipefail
+          xcodebuild archive -project GwmIbeacon.xcodeproj -scheme GwmIbeacon \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData -archivePath build/GwmIbeacon.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" PROVISIONING_PROFILE_SPECIFIER=""
           mkdir -p build/Payload
           cp -R build/GwmIbeacon.xcarchive/Products/Applications/GwmIbeacon.app build/Payload/
-          (cd build && zip -qry GwmIbeacon-unsigned.ipa Payload)
-          shasum -a 256 build/GwmIbeacon-unsigned.ipa | tee build/SHA256SUMS.txt
+          (cd build && zip -qry delivery/GwmIbeacon-unsigned.ipa Payload)
+          python3 tools/verify_ipa.py build/delivery/GwmIbeacon-unsigned.ipa \
+            | tee -a build/delivery/evidence/verification.txt
+          git diff --quiet HEAD --
+          (cd build/delivery && shasum -a 256 GwmIbeacon-unsigned.ipa evidence/* | tee SHA256SUMS.txt)
 
-      - name: Verify IPA structure
-        run: python3 tools/verify_ipa.py build/GwmIbeacon-unsigned.ipa
+      - name: Preserve available evidence on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gwm-ibeacon-ios-diagnostics
+          path: build/delivery/evidence/
+          retention-days: 7
 
-      - name: Upload unsigned IPA
+      - name: Upload unsigned IPA and evidence
         uses: actions/upload-artifact@v4
         with:
           name: gwm-ibeacon-ios-unsigned
-          path: |
-            build/GwmIbeacon-unsigned.ipa
-            build/SHA256SUMS.txt
+          path: build/delivery/
+          if-no-files-found: error
           retention-days: 7
+
+      - name: Download this run's artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: gwm-ibeacon-ios-unsigned
+          path: build/download
+
+      - name: Verify downloaded checksums and source tree
+        run: |
+          set -euo pipefail
+          cmp build/delivery/SHA256SUMS.txt build/download/SHA256SUMS.txt
+          (cd build/download && shasum -a 256 -c SHA256SUMS.txt)
+          test "$(cat build/download/evidence/SOURCE_TREE.txt)" = "$(git rev-parse "${GITHUB_SHA}^{tree}")"

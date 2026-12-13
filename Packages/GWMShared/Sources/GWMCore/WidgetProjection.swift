@@ -44,8 +44,10 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
 
     public var doorControl: Control?
     public var trunkControl: Control?
+    public var sentinelControl: Control?
     public var lockSampleAtMs: Int64?
     public var trunkSampleAtMs: Int64?
+    public var sentinelSampleAtMs: Int64?
     /// Earliest pending read-only check. A timeline may wake later than this date.
     public var nextConfirmationAtMs: Int64?
 
@@ -133,6 +135,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     }
 
     public func displaySentinelOn() -> Bool? {
+        if let sentinelControl { return sentinelControl.optimisticValue ?? sentinelOn }
         if phase == .pending || phase == .accepted, let targetSentinel = target?.sentinelOn {
             return targetSentinel
         }

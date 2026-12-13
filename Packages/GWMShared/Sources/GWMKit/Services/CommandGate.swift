@@ -35,6 +35,7 @@ struct CommandGate: Sendable {
             guard !ledger.entries.contains(where: { $0.id == id }) else { return .busy }
             if command.deduplicatesWhilePending,
                ledger.active(resource: command.ledgerResource, nowMs: now.gwmMilliseconds) != nil { return .busy }
+            guard VehicleActionPolicy.matches(operation, in: ledger, at: now) else { return .cancelled }
             _ = try session.controlHeaders(at: now)
             var entry = CommandLedgerEntry(
                 id: id, resource: command.ledgerResource, command: command.rawValue,
@@ -43,7 +44,7 @@ struct CommandGate: Sendable {
             entry.identity = operation.identity
             entry.source = operation.source
             entry.baselineAtMs = ledger.observed?.sampleAtMs
-            entry.deadlineMs = operation.createdAtMs + VehicleOperation.lifetimeMs
+            entry.deadlineMs = operation.deadlineMs
             ledger.entries.append(entry)
             return nil
         }
@@ -61,7 +62,8 @@ struct CommandGate: Sendable {
                   ledger.entries[index].command == operation.command.rawValue,
                   ledger.entries[index].createdAtMs == operation.createdAtMs,
                   let deadline = ledger.entries[index].deadlineMs, deadline > now.gwmMilliseconds,
-                  !Task.isCancelled, operation.isCurrent(at: now) else { return .cancelled }
+                  !Task.isCancelled, operation.isCurrent(at: now),
+                  VehicleActionPolicy.matches(operation, in: ledger, at: now) else { return .cancelled }
             if let last = ledger.lastStartMs {
                 guard last >= 0, last <= now.gwmMilliseconds else { return .cancelled }
                 let elapsed = now.gwmMilliseconds - last
@@ -76,7 +78,6 @@ struct CommandGate: Sendable {
             entry.phase = .sending
             entry.sentAtMs = now.gwmMilliseconds
             entry.baselineAtMs = ledger.observed?.sampleAtMs ?? entry.baselineAtMs
-            entry.deadlineMs = now.gwmMilliseconds + VehicleOperation.lifetimeMs
             if entry.target != nil {
                 entry.confirmDueAtMs = now.gwmMilliseconds + CommandReconciler.requestTimeoutMs + CommandReconciler.delayMs
             }

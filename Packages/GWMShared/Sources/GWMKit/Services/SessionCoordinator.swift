@@ -25,12 +25,12 @@ struct AccessGrant: Sendable {
 
     static func exchange(
         gateway: GatewayClient, deviceId: String, phone: String, ssoId: String,
-        ssoToken: String, ptToken: String?, headers: SessionHeaders, now: Date
+        ssoToken: String, ptToken: String?, headers: SessionHeaders, now: Date, timeout: TimeInterval? = nil
     ) async throws -> AccessGrant {
         let request = try SessionEndpoints.accessToken(
             deviceId: deviceId, phone: phone, ssoId: ssoId, ssoToken: ssoToken
         )
-        let response = try await gateway.send(request, session: headers)
+        let response = try await gateway.send(request, session: headers, timeout: timeout)
         let data = response.decodedData?.objectValue
         guard let token = data?["accessToken"]?.stringValue, !token.isEmpty else {
             throw GatewayFailure.invalidEnvelope
@@ -86,13 +86,13 @@ public actor SessionCoordinator {
     public func currentSession() throws -> SessionFile? { try store.load() }
 
     public func refreshSecurityTokenIfNeeded(
-        securityPwd: String, expectedEpoch: String? = nil
+        securityPwd: String, expectedEpoch: String? = nil, deadlineMs: Int64? = nil
     ) async throws -> SessionRefreshOutcome {
-        try await renew(.security, password: securityPwd, expectedEpoch: expectedEpoch)
+        try await renew(.security, password: securityPwd, expectedEpoch: expectedEpoch, deadlineMs: deadlineMs)
     }
 
-    public func refreshAccessTokenIfNeeded(expectedEpoch: String? = nil) async throws -> SessionRefreshOutcome {
-        try await renew(.access, password: nil, expectedEpoch: expectedEpoch)
+    public func refreshAccessTokenIfNeeded(expectedEpoch: String? = nil, deadlineMs: Int64? = nil) async throws -> SessionRefreshOutcome {
+        try await renew(.access, password: nil, expectedEpoch: expectedEpoch, deadlineMs: deadlineMs)
     }
 
     private enum Admission {
@@ -109,12 +109,20 @@ public actor SessionCoordinator {
 
     /// A lease is per epoch and token kind. Both another actor and another process
     /// must re-read the committed result before they can claim the next request.
-    private func renew(_ kind: RenewalKind, password: String?, expectedEpoch: String?) async throws -> SessionRefreshOutcome {
+    private func remaining(_ deadlineMs: Int64?) throws -> TimeInterval? {
+        guard let deadlineMs else { return nil }
+        let now = clock().gwmMilliseconds
+        guard deadlineMs > now else { throw CancellationError() }
+        return min(8, Double(deadlineMs - now) / 1_000)
+    }
+
+    private func renew(_ kind: RenewalKind, password: String?, expectedEpoch: String?, deadlineMs: Int64?) async throws -> SessionRefreshOutcome {
         guard let initial = try store.load(), initial.status == .active else { throw SessionRefreshFailure.notSignedIn }
         let epoch = expectedEpoch ?? initial.identityEpoch
         guard !epoch.isEmpty, initial.identityEpoch == epoch else { return .stale }
         for _ in 0..<640 {
             try Task.checkCancellation()
+            _ = try remaining(deadlineMs)
             let admission: Admission = try store.db.transaction { files in
                 guard let session = try files.session(), session.status == .active,
                       session.identityEpoch == epoch else { return .done(.stale) }
@@ -131,10 +139,12 @@ public actor SessionCoordinator {
             }
             switch admission {
             case let .done(result): return result
-            case .wait: try await Task.sleep(nanoseconds: 50_000_000)
+            case .wait:
+                let pause = min(0.05, try remaining(deadlineMs) ?? 0.05)
+                try await Task.sleep(for: .seconds(pause))
             case let .owner(session, lease):
                 defer { release(kind, lease) }
-                return try await perform(kind, session: session, lease: lease, password: password)
+                return try await perform(kind, session: session, lease: lease, password: password, deadlineMs: deadlineMs)
             }
         }
         throw SessionRefreshFailure.renewalBusy
@@ -147,7 +157,7 @@ public actor SessionCoordinator {
     }
 
     private func perform(
-        _ kind: RenewalKind, session: SessionFile, lease: RenewalLease, password: String?
+        _ kind: RenewalKind, session: SessionFile, lease: RenewalLease, password: String?, deadlineMs: Int64?
     ) async throws -> SessionRefreshOutcome {
         let headers = SessionHeaders(accessToken: session.accessToken.isEmpty ? nil : session.accessToken, vin: session.vin)
         let change: Change
@@ -157,7 +167,7 @@ public actor SessionCoordinator {
             case .security:
                 guard let password, !password.isEmpty else { throw SessionRefreshFailure.missingCredential("securityPwd") }
                 let request = try SessionEndpoints.securityToken(securityPwd: password)
-                let response = try await gateway.send(request, session: headers)
+                let response = try await gateway.send(request, session: headers, timeout: remaining(deadlineMs))
                 guard let token = response.data?.stringValue, !token.isEmpty else { throw GatewayFailure.invalidEnvelope }
                 let now = clock()
                 let expiry = JWT.expiration(token) ?? now.addingTimeInterval(30 * 24 * 3600)
@@ -170,11 +180,12 @@ public actor SessionCoordinator {
                 guard !session.deviceId.isEmpty else { throw SessionRefreshFailure.missingCredential("deviceId") }
                 change = .access(try await AccessGrant.exchange(
                     gateway: gateway, deviceId: session.deviceId, phone: phone, ssoId: id,
-                    ssoToken: sso, ptToken: session.ptToken, headers: headers, now: clock()
+                    ssoToken: sso, ptToken: session.ptToken, headers: headers, now: clock(), timeout: remaining(deadlineMs)
                 ))
             }
         } catch let failure as GatewayFailure {
             if failure == .transport(.cancelled) || Task.isCancelled { throw CancellationError() }
+            _ = try remaining(deadlineMs)
             let until = clock().gwmMilliseconds + Self.failureBackoffMs
             guard try commit(.backoff(until), kind: kind, lease: lease, base: session) != nil else { return .stale }
             if case let .business(code, message) = failure,
@@ -184,6 +195,7 @@ public actor SessionCoordinator {
             }
             throw SessionRefreshFailure.retryable(backoffUntilMs: until, reason: failure.diagnosticName)
         }
+        _ = try remaining(deadlineMs)
         guard let revision = try commit(change, kind: kind, lease: lease, base: session) else { return .stale }
         return .refreshed(revision: revision)
     }

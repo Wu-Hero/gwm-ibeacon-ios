@@ -1,0 +1,11 @@
+// Both targets build with empty values in public CI. Local overrides are ignored by Git.
+GWM_GROUP_ID = group.com.gwm.ibeacon
+GWM_APP_KEY =
+GWM_AUTH_SECRET =
+GWM_ACCOUNT_SECRET32 =
+GWM_ACCOUNT_SECRET36 =
+GWM_ACCOUNT_PASSWORD =
+GWM_DEVICE_TOKEN =
+GWM_CONTROL_CREDENTIAL =
+#include? "Shared.local.xcconfig"
+#include? "Secrets.local.xcconfig"

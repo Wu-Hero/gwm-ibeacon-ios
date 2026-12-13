@@ -3,12 +3,17 @@ import GWMCore
 
 /// The shared source of truth. Projection files are replaceable caches.
 public struct CommandLedger: Codable, Sendable, Equatable {
-    public var schemaVersion = 2
+    public var schemaVersion = 3
     public var identity: ProjectionIdentity?
     public var version = 0
     public var lastStartMs: Int64?
     public var entries: [CommandLedgerEntry] = []
     var observed: WidgetProjection?
+    var snapshot: VehicleSnapshot?
+    var summary: VehicleSummary?
+    var refreshFailed: Bool?
+    var lastRead: StatusReadLease?
+    var lastWidgetActions: [String: String]?
 
     init(identity: ProjectionIdentity? = nil, lastStartMs: Int64? = nil) {
         self.identity = identity
@@ -17,22 +22,31 @@ public struct CommandLedger: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, identity, version, lastStartMs, entries, observed
+        case snapshot, summary, refreshFailed, lastRead, lastWidgetActions
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let schema = try values.decode(Int.self, forKey: .schemaVersion)
-        guard schema == 1 || schema == 2 else { throw StorageError.corruptedFile(CommandLedgerStore.fileName) }
+        guard (1...3).contains(schema) else { throw StorageError.corruptedFile(CommandLedgerStore.fileName) }
         // v1 had neither a verified owner nor a dispatch clock.
-        guard schema == 2 else { return }
+        guard schema >= 2 else { return }
         version = try values.decode(Int.self, forKey: .version)
         identity = try values.decodeIfPresent(ProjectionIdentity.self, forKey: .identity)
         lastStartMs = try values.decodeIfPresent(Int64.self, forKey: .lastStartMs)
         entries = try values.decode([CommandLedgerEntry].self, forKey: .entries)
         observed = try values.decodeIfPresent(WidgetProjection.self, forKey: .observed)
+        snapshot = try values.decodeIfPresent(VehicleSnapshot.self, forKey: .snapshot)
+        summary = try values.decodeIfPresent(VehicleSummary.self, forKey: .summary)
+        refreshFailed = try values.decodeIfPresent(Bool.self, forKey: .refreshFailed)
+        lastRead = try values.decodeIfPresent(StatusReadLease.self, forKey: .lastRead)
+        lastWidgetActions = try values.decodeIfPresent([String: String].self, forKey: .lastWidgetActions)
         // After logout the only retained value may be the global send time.
         guard version >= 0, version < Int.max, (lastStartMs ?? 0) >= 0,
-              identity != nil || (entries.isEmpty && observed == nil) else {
+              identity != nil || (entries.isEmpty && observed == nil && snapshot == nil && summary == nil
+                  && lastRead == nil && lastWidgetActions == nil),
+              summary == nil || summary?.vin == identity?.vin,
+              observed == nil || observed?.identity == identity else {
             throw StorageError.corruptedFile(CommandLedgerStore.fileName)
         }
     }
@@ -53,6 +67,9 @@ public struct CommandLedger: Codable, Sendable, Equatable {
 
 extension AtomicJSONStore {
     func ledger(for identity: ProjectionIdentity) throws -> CommandLedger {
+        if try load(CommandLedger.self, from: CommandLedgerStore.legacyName) != nil {
+            throw StorageError.migrationRequired
+        }
         let saved = try load(CommandLedger.self, from: CommandLedgerStore.fileName)
         guard var current = saved, current.identity?.matches(identity) == true else {
             return CommandLedger(identity: identity, lastStartMs: saved?.lastStartMs)
@@ -64,7 +81,8 @@ extension AtomicJSONStore {
 }
 
 public struct CommandLedgerStore: Sendable {
-    public static let fileName = "command-ledger.json"
+    public static let fileName = "vehicle-state.json"
+    static let legacyName = "command-ledger.json"
     let db: AtomicJSONStore
 
     init(db: AtomicJSONStore) { self.db = db }

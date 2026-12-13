@@ -11,6 +11,8 @@ public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
     case find
     case startEngine
     case stopEngine
+    case enableSentinel
+    case disableSentinel
 
     /// Every command is recorded for send evidence; only stateful resources are
     /// de-duplicated while unsettled.
@@ -18,6 +20,7 @@ public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
         switch self {
         case .unlock, .lock: .locked
         case .openTrunk, .closeTrunk: .trunkOpen
+        case .enableSentinel, .disableSentinel: .sentinelOn
         case .find, .startEngine, .stopEngine: .stateless
         }
     }
@@ -30,6 +33,7 @@ public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
         switch self {
         case .lock, .unlock: .init(locked: self == .lock)
         case .openTrunk, .closeTrunk: .init(trunkOpen: self == .openTrunk)
+        case .enableSentinel, .disableSentinel: .init(sentinelOn: self == .enableSentinel)
         case .find, .startEngine, .stopEngine: nil
         }
     }
@@ -44,6 +48,10 @@ public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
             .object(["0x09": .object(["trunk": .object(["operationTime": .string("0"), "switchOrder": .string("1")])])])
         case .closeTrunk:
             .object(["0x09": .object(["trunk": .object(["operationTime": .string("0"), "switchOrder": .string("2")])])])
+        case .enableSentinel, .disableSentinel:
+            .object(["0x20": .object(["sentinelMode": .object([
+                "operationType": .string(self == .enableSentinel ? "1" : "2")
+            ])])])
         case .find:
             .object(["0x06": .object(["search": .object(["flashing": .string("1"), "whistle": .string("1")])])])
         case .startEngine:
@@ -110,9 +118,13 @@ public struct VehicleOperation: Codable, Sendable, Equatable {
     public let identity: ProjectionIdentity
     public let source: CommandLedgerEntry.Source
     public let createdAtMs: Int64
+    let observationBinding: String?
+    var deadlineMs: Int64 { createdAtMs + Self.lifetimeMs }
 
-    init(command: VehicleCommand, identity: ProjectionIdentity, source: CommandLedgerEntry.Source, createdAt: Date) {
-        self.id = UUID()
+    init(command: VehicleCommand, identity: ProjectionIdentity, source: CommandLedgerEntry.Source,
+         createdAt: Date, id: UUID = UUID(), observationBinding: String? = nil) {
+        self.id = id
+        self.observationBinding = observationBinding
         self.command = command
         self.identity = identity
         self.source = source

@@ -1,10 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-/// One local package holding the three production targets frozen in the
-/// architecture document: `GWMCore` (domain values and pure rules),
-/// `GWMKit` (shared services and infrastructure) and `GWMDesign` (SwiftUI
-/// tokens and glass components, added when the first screen lands).
+/// Shared domain rules, service implementations and presentation-only components.
 let package = Package(
     name: "GWMShared",
     platforms: [
@@ -14,10 +11,12 @@ let package = Package(
     products: [
         .library(name: "GWMCore", targets: ["GWMCore"]),
         .library(name: "GWMKit", targets: ["GWMKit"]),
+        .library(name: "GWMDesign", targets: ["GWMDesign"]),
     ],
     targets: [
         .target(name: "GWMCore"),
         .target(name: "GWMKit", dependencies: ["GWMCore"]),
+        .target(name: "GWMDesign"),
         .testTarget(name: "GWMCoreTests", dependencies: ["GWMCore"]),
         .testTarget(name: "GWMKitTests", dependencies: ["GWMKit", "GWMCore"]),
     ]

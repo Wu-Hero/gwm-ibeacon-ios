@@ -1,39 +1,35 @@
-# GWM iOS 26 原生重构
+# GWM iOS 26 原生应用与桌面小组件
 
-iOS 26+ SwiftUI 主 App + WidgetKit 扩展，用于替换原 Flutter 界面。
+SwiftUI 主 App 支持短信登录、选车、车辆地图与车况、手动操作、切车及退出。中号 Widget 展示同一辆车的续航、能源、胎压、车窗、地址和采样时间，提供解锁、闭锁、寻车、后备箱和哨兵五项操作。卡片链接仅打开车辆页。发动机启动和熄火只在主 App 内确认。
 
-当前为 **P0 工程骨架**：App 三个 Tab 占位、Widget 扩展与原地 AppIntent 占位、App Group entitlements、GitHub Actions 未签名 IPA 构建。
+## 公开构建与个人配置
 
-## 构建
+公开构建使用空配置。启动时显示配置提示，无法登录和操作车辆。测试和预览使用合成数据。只有获得授权的个人构建才应连接车辆服务。
 
-仓库为公开仓库，构建在 GitHub Actions 的 macOS runner 上完成：
+1. 在装有 iOS 26 SDK 和 XcodeGen 的 Mac 上检出仓库。在项目根目录将 [配置模板](Config/Secrets.example.xcconfig) 复制为已忽略的 `Config/Secrets.local.xcconfig`。不要将任何私有值写入已跟踪文件。
+2. 查询使用业务配置。短信登录及选车还需要账号配置，短信登录需要设备参数。控制凭证留空时，已配置的查询仍可使用。配置会嵌入应用和相关扩展，含个人配置的构建不可公开分发。
+3. 运行 `xcodegen generate`，打开 `GwmIbeacon.xcodeproj`。使用有 App Group 能力的开发者团队，为两个目标配置签名和相同的共享容器。默认标识如下。
 
-1. 推送 `main` 或在 Actions 中手动运行 `Build iOS IPA`。
-2. 工作流会校验 runner 具备 iOS 26 SDK、安装 XcodeGen、生成工程并归档未签名 IPA。
-3. 产物 `gwm-ibeacon-ios-unsigned`（含 `SHA256SUMS.txt`）从 Actions Artifacts 下载。
+| 项目 | 标识 |
+| --- | --- |
+| 主 App | `com.gwm.ibeacon` |
+| Widget | `com.gwm.ibeacon.CarKeyWidget` |
+| App Group | `group.com.gwm.ibeacon` |
 
-## 自签名
+首次安装或升级后先打开主 App。主 App 负责创建安装标识和迁移旧账本，Widget 只使用已经准备好的共享空间。若提示数据冲突，请保留原件排查，避免清空未确认的操作记录。
 
-本仓库不提供企业证书签名包。使用者需要：
+## 构建与测试
 
-1. 自备 Apple Developer 账号（App Group 与 Widget 扩展需要付费账号能力）。
-2. 在各自 Team 下注册：
+在 GitHub Actions 选择 [Build iOS IPA](.github/workflows/build-ios.yml)，手动指定要验证的分支。工作流运行共享包 XCTest、iOS 模拟器入口测试、Swift 6 Release 归档和未签名 IPA 检查，核对每个测试名称。共享层接入示例见 [GWMShared](Packages/GWMShared/README.md)。
 
-   - App ID `com.gwm.ibeacon`
-   - Widget App ID `com.gwm.ibeacon.CarKeyWidget`
-   - App Group `group.com.gwm.ibeacon`
+下载 `gwm-ibeacon-ios-unsigned` 后，在解压目录用 `shasum -a 256 -c SHA256SUMS.txt` 核对哈希。在仓库根目录运行 `python3 tools/verify_ipa.py <IPA路径>` 核对结构、配置与 AppIntent 元数据。未签名 IPA 需要用自己的证书和对应的描述文件给扩展及主 App 签名后才能安装。仅重新签名不会补齐空配置。
 
-3. 用自己的证书与 provisioning profile 对未签名 IPA 或源码构建重新签名后安装。
+## 签名真机验收清单
 
-## 说明
+使用隔离账号和模拟服务，按实际请求次数核对操作。模拟器测试无法证明以下系统行为。
 
-- 仓库不含任何账号令牌、`securityPwd` 密文、`APP_KEY`、`AUTH_SECRET` 或 `deviceToken`。
-- P0 仅验证工程、Widget 扩展与 CI 出包链路；业务页面、登录、TAP/TSP 接口、App Group 数据流在后续阶段接入。
-- 详细设计见内部文档（不随本仓库分发）。
-
-## 构建验证
-
-- 2026-12-11：`Build iOS IPA` 运行 `48789074717` 成功。
-- 产物：`GwmIbeacon-unsigned.ipa`，23,475 字节。
-- SHA-256：`2eed45df9b53888876ef0fca847ac2e8a0358983b38c7b635f3037351ecd13a5`。
-- 已验证 App 与 Widget 均为 arm64、最低 iOS 26.0、含 AppIntents 元数据且未签名；签名安装与真机行为尚未验证。
+- [ ] 重启后首次解锁前显示保护提示。首次启动完成迁移并可恢复缓存，登录、切车和退出后两个入口保持一致。
+- [ ] 主 App 未运行时，已配置的中号卡片能读取缓存。锁屏操作要求本机认证，取消认证后零请求。
+- [ ] 旧卡片在切车、重新登录、尾门或哨兵状态变化后不能向新车或按旧方向发令。卡片链接和恢复页面不触发操作。
+- [ ] 两个进程并发点击、系统挂起、扩展终止及回执丢失时没有重发。回查只读且只领取一次，系统延迟调度时按当前时间撤下已过期的目标。
+- [ ] 断网、低电量、前后台切换和地址解析失败时保留可信采样及时间。检查小屏、深浅色、大字体、VoiceOver 和锁屏隐私遮蔽。

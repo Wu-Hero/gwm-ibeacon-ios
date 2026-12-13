@@ -1,37 +1,65 @@
 import GWMCore
+import GWMKit
 import SwiftUI
 
 struct RootView: View {
-    var body: some View {
-        TabView {
-            PlaceholderPage(title: "车辆", symbol: "car.fill")
-                .tabItem { Label("车辆", systemImage: "car.fill") }
-
-            PlaceholderPage(title: "车控", symbol: "slider.horizontal.3")
-                .tabItem { Label("车控", systemImage: "slider.horizontal.3") }
-
-            PlaceholderPage(title: "设置", symbol: "gearshape.fill")
-                .tabItem { Label("设置", systemImage: "gearshape.fill") }
-        }
-    }
-}
-
-private struct PlaceholderPage: View {
-    let title: String
-    let symbol: String
+    let model: AppModel
 
     var body: some View {
-        NavigationStack {
-            ContentUnavailableView(
-                title,
-                systemImage: symbol,
-                description: Text("P0 工程骨架 · GWMShared schema v\(GWMCoreInfo.schemaVersion)")
-            )
-            .navigationTitle(title)
+        if let message = model.startupFailure {
+            ScrollView {
+                ContentUnavailableView {
+                    Label("暂时无法打开", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(message)
+                } actions: {
+                    Button("重新读取", action: model.restore).buttonStyle(.borderedProminent)
+                }
+                .padding(.top, 64)
+            }
+        } else if !model.prepared {
+            ProgressView("正在读取本机数据…")
+        } else {
+            switch model.session {
+            case .signedOut:
+                LoginView(model: model)
+            case .needsVehicle:
+                VehiclePicker(model: model)
+            case let .ready(identity):
+                if let screen = model.screen {
+                    tabs(for: identity, screen: screen)
+                        .id(identity.identityEpoch)
+                        .sheet(isPresented: Binding(
+                            get: { model.choosingVehicle },
+                            set: { if !$0 { model.closePicker() } }
+                        )) {
+                            VehiclePicker(model: model)
+                                .presentationDetents([.medium, .large])
+                                .presentationDragIndicator(.visible)
+                                .interactiveDismissDisabled(model.activity != nil)
+                        }
+                }
+            }
         }
     }
-}
 
-#Preview {
-    RootView()
+    private func tabs(for identity: ProjectionIdentity, screen: VehicleScreen) -> some View {
+        TabView(selection: Binding(get: { model.tab }, set: { model.selectTab($0) })) {
+            Tab("车辆", systemImage: "car.fill", value: AppTab.vehicle) {
+                NavigationStack {
+                    VehicleView(model: model, screen: screen, identity: identity)
+                }
+            }
+            Tab("车控", systemImage: "slider.horizontal.3", value: AppTab.control) {
+                NavigationStack {
+                    ControlView(model: model, screen: screen, identity: identity)
+                }
+            }
+            Tab("设置", systemImage: "gearshape.fill", value: AppTab.settings) {
+                NavigationStack {
+                    SettingsView(model: model, screen: screen)
+                }
+            }
+        }
+    }
 }

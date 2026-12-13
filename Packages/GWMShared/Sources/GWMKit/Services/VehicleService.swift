@@ -32,16 +32,16 @@ public struct VehicleService: Sendable {
     private let store: SessionStore
     private let lifecycle: SessionIdentityService
     private let coordinator: SessionCoordinator
-    private let loginFlow: LoginFlow
-    private let list: VehicleListService
-    private let status: VehicleStatusService
+    private let loginFlow: LoginFlow?
+    private let list: VehicleListService?
+    private let deviceId: String
     private let executor: CommandExecutor
     private let reconciler: CommandReconciler
     private let securityCredential: SecurityCredential
     private let clock: @Sendable () -> Date
 
     public init(
-        layout: StorageLayout, transport: any HTTPTransporting, account: AccountCredentials,
+        layout: StorageLayout, transport: any HTTPTransporting, account: AccountCredentials?,
         signing: SigningCredentials, deviceId: String,
         securityCredential: @escaping SecurityCredential = { _ in nil },
         clock: @escaping @Sendable () -> Date = { Date() }
@@ -52,24 +52,26 @@ public struct VehicleService: Sendable {
         guard !signing.appKey.isEmpty, !signing.authSecret.isEmpty else {
             throw VehicleServiceFailure.missingConfiguration("business")
         }
-        guard !account.appId.isEmpty, !account.noteId.isEmpty, !account.secret32.isEmpty,
-              !account.secret36.isEmpty, !account.aesPassword.isEmpty else {
+        if let account, account.appId.isEmpty || account.noteId.isEmpty || account.secret32.isEmpty
+            || account.secret36.isEmpty || account.aesPassword.isEmpty {
             throw VehicleServiceFailure.missingConfiguration("account")
         }
         let store = SessionStore(layout: layout)
         let lifecycle = SessionIdentityService(store: store, clock: clock)
         let gateway = GatewayClient(transport: transport, credentials: signing, clock: clock)
-        let client = AccountGatewayClient(transport: transport, credentials: account, deviceId: { deviceId }, clock: clock)
+        let client = account.map {
+            AccountGatewayClient(transport: transport, credentials: $0, deviceId: { deviceId }, clock: clock)
+        }
         let ledger = CommandLedgerStore(layout: layout)
         self.store = store
         self.lifecycle = lifecycle
         self.coordinator = SessionCoordinator(store: store, gateway: gateway, clock: clock)
-        self.loginFlow = LoginFlow(
-            service: LoginService(client: client), gateway: gateway, store: store,
-            identity: lifecycle, deviceId: deviceId, clock: clock
-        )
-        self.list = VehicleListService(client: client)
-        self.status = VehicleStatusService(gateway: gateway)
+        self.deviceId = deviceId
+        self.loginFlow = client.map { client in
+            LoginFlow(service: LoginService(client: client), gateway: gateway, store: store,
+                      identity: lifecycle, deviceId: deviceId, clock: clock)
+        }
+        self.list = client.map { VehicleListService(client: $0) }
         self.executor = CommandExecutor(gateway: gateway, gate: CommandGate(), ledgerStore: ledger, clock: clock)
         self.reconciler = CommandReconciler(ledger: ledger, gateway: gateway, clock: clock)
         self.securityCredential = securityCredential
@@ -77,13 +79,20 @@ public struct VehicleService: Sendable {
     }
 
     public func requestCode(phone: String) async throws {
+        guard let loginFlow else { throw VehicleServiceFailure.missingConfiguration("account") }
         guard !phone.isEmpty else { throw LoginFailure.invalidCredential("phone") }
         try await loginFlow.service.requestCode(phone: phone)
     }
 
     public func login(phone: String, code: String, deviceToken: String) async throws -> VehicleChoices {
+        guard let loginFlow else { throw VehicleServiceFailure.missingConfiguration("account") }
         let session = try await loginFlow.login(phone: phone, code: code, deviceToken: deviceToken)
         return try await loadVehicles(epoch: session.identityEpoch)
+    }
+
+    func prepareApp() async throws {
+        let restored = try await lifecycle.restore()
+        if let restored { try validateAccount(restored) }
     }
 
     public func restore() async throws -> VehicleSession {
@@ -103,6 +112,7 @@ public struct VehicleService: Sendable {
     }
 
     private func loadVehicles(epoch: String) async throws -> VehicleChoices {
+        guard let list else { throw VehicleServiceFailure.missingConfiguration("account") }
         let current = try await authorized(epoch: epoch)
         let vehicles = try await list.fetch(context: AccountRequestContext(
             authorization: current.accessToken, ssoId: current.ssoId ?? "",
@@ -118,6 +128,7 @@ public struct VehicleService: Sendable {
             choice = defaults.count == 1 ? defaults.first?.vin : nil
         }
         let selected = try await lifecycle.switchActiveVIN(to: choice, expectedEpoch: epoch)
+        if let identity = selected.vehicleIdentity { try remember(identity, in: vehicles) }
         return VehicleChoices(vehicles: vehicles, selected: selected.vehicleIdentity, epoch: selected.identityEpoch)
     }
 
@@ -127,45 +138,76 @@ public struct VehicleService: Sendable {
         }
         let selected = try await lifecycle.switchActiveVIN(to: vin, expectedEpoch: choices.epoch)
         guard let identity = selected.vehicleIdentity else { throw VehicleServiceFailure.vehicleRequired }
+        try remember(identity, in: choices.vehicles)
         return identity
     }
 
+    private func remember(_ identity: ProjectionIdentity, in vehicles: [VehicleSummary]) throws {
+        guard var summary = vehicles.first(where: { $0.vin == identity.vin }) else { return }
+        summary.bleMacAddress = nil
+        try reconciler.ledger.update(identity: identity, nowMs: clock().gwmMilliseconds) { state, _ in
+            state.summary = summary
+        }
+    }
+
     public func refresh() async throws -> WidgetProjection {
-        let identity = try selectedIdentity()
-        let current = try await authorized(epoch: identity.identityEpoch)
-        guard let vin = identity.vin else { throw VehicleServiceFailure.vehicleRequired }
-        let result = try await status.fetchStatus(vin: vin, session: SessionHeaders(accessToken: current.accessToken, vin: vin))
-        try Task.checkCancellation()
-        guard let snapshot = result.snapshot else { throw VehicleServiceFailure.invalidStatus }
-        return try reconciler.observe(snapshot, identity: identity)
+        try await refresh(for: selectedIdentity())
+    }
+
+    func refresh(for identity: ProjectionIdentity) async throws -> WidgetProjection {
+        _ = try await authorized(epoch: identity.identityEpoch)
+        guard let value = try await reconciler.read(identity: identity, foreground: true) else {
+            throw VehicleServiceFailure.invalidStatus
+        }
+        return value
     }
 
     /// If confirmation is due this performs at most one bounded read. It never dispatches a command.
     public func projection() async throws -> WidgetProjection? {
-        try await reconciler.read(identity: selectedIdentity())
+        try await projection(for: selectedIdentity())
+    }
+
+    func projection(for identity: ProjectionIdentity) async throws -> WidgetProjection? {
+        guard try selectedIdentity().matches(identity) else { throw SessionIdentityFailure.stale }
+        return try await reconciler.read(identity: identity)
     }
 
     /// Create exactly once per user action. Both entry points must reuse this value on redelivery.
     public func operation(
         _ command: VehicleCommand, for identity: ProjectionIdentity, source: CommandLedgerEntry.Source
     ) throws -> VehicleOperation {
+        try operation(command, for: identity, source: source, started: clock(), id: UUID(), binding: nil)
+    }
+
+    func operation(_ command: VehicleCommand, for identity: ProjectionIdentity, source: CommandLedgerEntry.Source,
+                   started: Date, id: UUID, binding: String?) throws -> VehicleOperation {
         guard try selectedIdentity().matches(identity) else { throw SessionIdentityFailure.stale }
-        return VehicleOperation(command: command, identity: identity, source: source, createdAt: clock())
+        return VehicleOperation(command: command, identity: identity, source: source, createdAt: started,
+                                id: id, observationBinding: binding)
     }
 
     public func execute(_ operation: VehicleOperation) async throws -> CommandOutcome {
         guard try selectedIdentity().matches(operation.identity) else { throw SessionIdentityFailure.stale }
         guard operation.isCurrent(at: clock()), !Task.isCancelled else { return .init(status: .cancelled) }
-        let current = try await authorized(epoch: operation.identity.identityEpoch)
+        do {
+            try await prepareCredentials(for: operation)
+        } catch is CancellationError {
+            return .init(status: .cancelled)
+        }
+        guard operation.isCurrent(at: clock()), !Task.isCancelled else { return .init(status: .cancelled) }
+        return try await executor.execute(operation)
+    }
+
+    private func prepareCredentials(for operation: VehicleOperation) async throws {
+        let current = try await authorized(epoch: operation.identity.identityEpoch, deadlineMs: operation.deadlineMs)
         if RenewalKind.security.needs(current, at: clock()) {
             guard let value = securityCredential(operation.identity), !value.isEmpty else {
                 throw VehicleServiceFailure.missingConfiguration("securityCredential")
             }
             try validate(try await coordinator.refreshSecurityTokenIfNeeded(
-                securityPwd: value, expectedEpoch: current.identityEpoch
+                securityPwd: value, expectedEpoch: current.identityEpoch, deadlineMs: operation.deadlineMs
             ))
         }
-        return try await executor.execute(operation)
     }
 
     private func validate(_ outcome: SessionRefreshOutcome) throws {
@@ -178,7 +220,7 @@ public struct VehicleService: Sendable {
 
     private func validateAccount(_ session: SessionFile) throws {
         guard session.isActive, !session.identityEpoch.isEmpty, session.ssoId?.isEmpty == false,
-              session.deviceId == loginFlow.deviceId else { throw VehicleServiceFailure.credentialUnavailable }
+              session.deviceId == deviceId else { throw VehicleServiceFailure.credentialUnavailable }
     }
 
     private func requireSession() throws -> SessionFile {
@@ -192,9 +234,9 @@ public struct VehicleService: Sendable {
         return identity
     }
 
-    private func authorized(epoch: String?) async throws -> SessionFile {
+    private func authorized(epoch: String?, deadlineMs: Int64? = nil) async throws -> SessionFile {
         guard let epoch, try requireSession().identityEpoch == epoch else { throw SessionIdentityFailure.stale }
-        try validate(try await coordinator.refreshAccessTokenIfNeeded(expectedEpoch: epoch))
+        try validate(try await coordinator.refreshAccessTokenIfNeeded(expectedEpoch: epoch, deadlineMs: deadlineMs))
         try Task.checkCancellation()
         let session = try requireSession()
         guard session.identityEpoch == epoch else { throw SessionIdentityFailure.stale }

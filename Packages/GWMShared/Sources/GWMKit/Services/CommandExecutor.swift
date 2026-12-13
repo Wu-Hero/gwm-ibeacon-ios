@@ -48,6 +48,7 @@ struct CommandExecutor: Sendable {
         }
         let request: GatewayRequest
         let headers: SessionHeaders
+        let timeout: TimeInterval
         do {
             let sequence = CommandSequence.make(seed: id, digits: Int.random(in: 0..<10_000))
             request = try CommandEndpoint.sendCmd(vin: vin, command: operation.command, seqNo: sequence)
@@ -62,6 +63,9 @@ struct CommandExecutor: Sendable {
                 }
             }
             try Task.checkCancellation()
+            let instant = clock()
+            guard operation.isCurrent(at: instant) else { throw CancellationError() }
+            timeout = min(8, Double(operation.deadlineMs - instant.gwmMilliseconds) / 1_000)
         } catch {
             // A failed cleanup leaves a bounded reservation. Keep the original
             // pre-dispatch error and never allow another sender to take it over.
@@ -79,8 +83,12 @@ struct CommandExecutor: Sendable {
 
         let outcome: CommandOutcome
         do {
-            let response = try await gateway.send(request, session: headers, timeout: 8)
-            outcome = CommandOutcome(status: .accepted, code: response.code, message: response.message, entryId: id)
+            let response = try await gateway.send(request, session: headers, timeout: timeout)
+            if operation.isCurrent(at: clock()) {
+                outcome = CommandOutcome(status: .accepted, code: response.code, message: response.message, entryId: id)
+            } else {
+                outcome = CommandOutcome(status: .unknown, entryId: id)
+            }
         } catch let GatewayFailure.business(code, message) {
             outcome = CommandOutcome(status: .rejected, code: code, message: message, entryId: id)
         } catch {

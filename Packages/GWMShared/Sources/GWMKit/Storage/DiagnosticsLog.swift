@@ -70,6 +70,15 @@ public struct DiagnosticsLog: Sendable {
         return directory.appendingPathComponent(name, isDirectory: false)
     }
 
+    func count(for ids: Set<String>, on date: Date) -> Int {
+        guard !ids.isEmpty, let data = try? Data(contentsOf: fileURL(for: date)) else { return 0 }
+        let decoder = JSONDecoder()
+        return data.split(separator: 0x0A).reduce(into: 0) { count, line in
+            if let event = try? decoder.decode(DiagnosticEvent.self, from: Data(line)),
+               let id = event.operationID, ids.contains(id.uuidString) { count += 1 }
+        }
+    }
+
     public func append(_ event: DiagnosticEvent) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try withFileLock(directory.appendingPathComponent(".diagnostics.lock")) {

@@ -9,8 +9,13 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
     IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+configFiles:
+  Debug: Config/Shared.xcconfig
+  Release: Config/Shared.xcconfig
 
 packages:
   GWMShared:
@@ -28,6 +33,17 @@ targets:
         CFBundleDisplayName: WEY
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
+        GWMGroupID: "$(GWM_GROUP_ID)"
+        GWMBusinessKey: "$(GWM_APP_KEY)"
+        GWMBusinessSecret: "$(GWM_AUTH_SECRET)"
+        GWMControlCredential: "$(GWM_CONTROL_CREDENTIAL)"
+        GWMAccountSecret32: "$(GWM_ACCOUNT_SECRET32)"
+        GWMAccountSecret36: "$(GWM_ACCOUNT_SECRET36)"
+        GWMAccountPassword: "$(GWM_ACCOUNT_PASSWORD)"
+        GWMDeviceToken: "$(GWM_DEVICE_TOKEN)"
+        CFBundleURLTypes:
+          - CFBundleURLName: com.gwm.ibeacon.navigation
+            CFBundleURLSchemes: [gwmibeacon]
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:
@@ -36,7 +52,7 @@ targets:
       path: App/GwmIbeacon.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.com.gwm.ibeacon
+          - "$(GWM_GROUP_ID)"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gwm.ibeacon
@@ -44,11 +60,16 @@ targets:
         CODE_SIGN_ENTITLEMENTS: App/GwmIbeacon.entitlements
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
     dependencies:
       - package: GWMShared
         product: GWMCore
       - package: GWMShared
         product: GWMKit
+      - package: GWMShared
+        product: GWMDesign
       - target: CarKeyWidget
         embed: true
 
@@ -63,21 +84,60 @@ targets:
         CFBundleDisplayName: WEY 车况
         CFBundleShortVersionString: "0.1.0"
         CFBundleVersion: "1"
+        GWMGroupID: "$(GWM_GROUP_ID)"
+        GWMBusinessKey: "$(GWM_APP_KEY)"
+        GWMBusinessSecret: "$(GWM_AUTH_SECRET)"
+        GWMControlCredential: "$(GWM_CONTROL_CREDENTIAL)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
       path: Widget/CarKeyWidget.entitlements
       properties:
         com.apple.security.application-groups:
-          - group.com.gwm.ibeacon
+          - "$(GWM_GROUP_ID)"
     settings:
       base:
+        APPLICATION_EXTENSION_API_ONLY: YES
         PRODUCT_BUNDLE_IDENTIFIER: com.gwm.ibeacon.CarKeyWidget
         PRODUCT_NAME: CarKeyWidget
         CODE_SIGN_ENTITLEMENTS: Widget/CarKeyWidget.entitlements
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         TARGETED_DEVICE_FAMILY: "1"
+    dependencies:
+      - package: GWMShared
+        product: GWMCore
+      - package: GWMShared
+        product: GWMKit
+      - package: GWMShared
+        product: GWMDesign
+
+  EntryTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: EntryTests
+      - path: Widget
+        excludes:
+          - CarKeyWidget.swift
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gwm.ibeacon.EntryTests
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/GwmIbeacon.app/GwmIbeacon"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - package: GWMShared
+        product: GWMCore
+      - package: GWMShared
+        product: GWMKit
+      - package: GWMShared
+        product: GWMDesign
+      - target: GwmIbeacon
 
 schemes:
   GwmIbeacon:
@@ -85,6 +145,12 @@ schemes:
       targets:
         GwmIbeacon: all
         CarKeyWidget: all
+        EntryTests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: EntryTests
+          parallelizable: false
     run:
       config: Debug
     archive:

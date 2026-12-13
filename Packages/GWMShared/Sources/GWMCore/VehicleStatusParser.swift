@@ -50,6 +50,7 @@ public enum VehicleStatusParser {
 
         let snapshot = VehicleSnapshot(
             capturedAtMs: int64(payload["acquisitionTime"]),
+            mileageKm: UnitNumber.int(from: payload["mileage"]),
             evRangeKm: UnitNumber.int(from: payload["evContnsDistance"]),
             fuelLiters: UnitNumber.double(from: payload["remainOil"]),
             batteryPercent: UnitNumber.int(from: payload["powerBatteryPercent"]),
@@ -112,7 +113,8 @@ public enum VehicleStatusParser {
     }
 
     private static func sentinelState(_ value: JSONValue?) -> Bool? {
-        guard let number = UnitNumber.int(from: value) else { return nil }
+        guard let number = UnitNumber.double(from: value), number >= 0,
+              number.rounded() == number else { return nil }
         return number != 0
     }
 
@@ -138,7 +140,15 @@ public enum VehicleStatusParser {
         }
 
         let indicators = indicatorKeys.compactMap { UnitNumber.int(from: press($0)) }
-        let allNormal = indicators.isEmpty ? nil : indicators.allSatisfy { $0 == 0 }
+        let pressures = pressKeys.compactMap { UnitNumber.int(from: press($0)) }
+        let allNormal: Bool?
+        if indicators.contains(where: { $0 != 0 }) {
+            allNormal = false
+        } else if indicators.count == 4 || (pressures.count == 4 && !indicators.isEmpty) {
+            allNormal = pressures.allSatisfy { (220...280).contains($0) }
+        } else {
+            allNormal = nil
+        }
 
         return TireReadings(
             leftFrontKPa: UnitNumber.int(from: press("lfTirePressVal")),
