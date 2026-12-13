@@ -84,7 +84,7 @@ public actor SessionCoordinator {
             }
             var updated = session
             updated.securityToken = token
-            updated.securityTokenExpiresAt = Self.expiryMs(
+            updated.securityTokenExpiresAt = Self.expirySeconds(
                 token,
                 fallbackSeconds: 30 * 24 * 3600,
                 now: now
@@ -145,7 +145,7 @@ public actor SessionCoordinator {
             }
             var updated = session
             updated.accessToken = accessToken
-            updated.accessTokenExpiresAt = Self.expiryMs(
+            updated.accessTokenExpiresAt = Self.expirySeconds(
                 accessToken,
                 fallbackSeconds: 7 * 24 * 3600,
                 now: now
@@ -211,11 +211,14 @@ public actor SessionCoordinator {
         return value.decodedJSONValue?.stringValue
     }
 
-    private static func expiryMs(_ token: String, fallbackSeconds: TimeInterval, now: Date) -> Int64 {
+    /// Expiry is stored in **seconds**, matching the JWT `exp` claim it is
+    /// derived from; `updatedAtMs` stays in milliseconds (§7.6 requires explicit
+    /// units, and `SessionFile` documents them per field).
+    private static func expirySeconds(_ token: String, fallbackSeconds: TimeInterval, now: Date) -> Int64 {
         if let expiration = JWT.expiration(token) {
-            return milliseconds(expiration)
+            return Int64(expiration.timeIntervalSince1970.rounded())
         }
-        return milliseconds(now.addingTimeInterval(fallbackSeconds))
+        return Int64(now.addingTimeInterval(fallbackSeconds).timeIntervalSince1970.rounded())
     }
 
     private static func milliseconds(_ date: Date) -> Int64 {

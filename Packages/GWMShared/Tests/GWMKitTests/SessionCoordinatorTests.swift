@@ -49,6 +49,10 @@ final class SessionCoordinatorTests: XCTestCase {
         Int64((date.timeIntervalSince1970 * 1000).rounded())
     }
 
+    private func seconds(_ date: Date) -> Int64 {
+        Int64(date.timeIntervalSince1970.rounded())
+    }
+
     private func makeStore() -> SessionStore {
         SessionStore(layout: StorageLayout(root: root))
     }
@@ -60,9 +64,9 @@ final class SessionCoordinatorTests: XCTestCase {
             ssoId: "SSO-1",
             phone: "13800000000",
             accessToken: "AT-1",
-            accessTokenExpiresAt: milliseconds(now.addingTimeInterval(24 * 3600)),
+            accessTokenExpiresAt: seconds(now.addingTimeInterval(24 * 3600)),
             securityToken: "SEC-OLD",
-            securityTokenExpiresAt: milliseconds(now.addingTimeInterval(securityRemaining)),
+            securityTokenExpiresAt: seconds(now.addingTimeInterval(securityRemaining)),
             ssoToken: "SSO-TOKEN-1",
             ptToken: "PT-1",
             deviceId: "device-id",
@@ -95,7 +99,7 @@ final class SessionCoordinatorTests: XCTestCase {
         let loaded = try XCTUnwrap(try store.load())
         XCTAssertEqual(loaded.securityToken, "SEC-NEW")
         XCTAssertEqual(loaded.sessionRevision, 1)
-        XCTAssertEqual(loaded.securityTokenExpiresAt, milliseconds(now.addingTimeInterval(30 * 24 * 3600)))
+        XCTAssertEqual(loaded.securityTokenExpiresAt, seconds(now.addingTimeInterval(30 * 24 * 3600)))
         XCTAssertNil(loaded.securityRefreshBlockedUntilMs)
         XCTAssertEqual(loaded.identityEpoch, "EPOCH-1")
     }
@@ -128,7 +132,7 @@ final class SessionCoordinatorTests: XCTestCase {
                 sessionRevision: 1,
                 accessToken: "",
                 securityToken: "THEIRS",
-                securityTokenExpiresAt: Int64((staleNow.timeIntervalSince1970 + 30 * 24 * 3600) * 1000),
+                securityTokenExpiresAt: Int64(staleNow.timeIntervalSince1970 + 30 * 24 * 3600),
                 deviceId: "device-id",
                 updatedAtMs: Int64(staleNow.timeIntervalSince1970 * 1000)
             )
@@ -198,7 +202,7 @@ final class SessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(loaded.accessToken, "AT-2")
         XCTAssertEqual(loaded.ssoToken, "SSO-TOKEN-2")
         XCTAssertEqual(loaded.ptToken, "PT-2")
-        XCTAssertEqual(loaded.accessTokenExpiresAt, milliseconds(now.addingTimeInterval(7 * 24 * 3600)))
+        XCTAssertEqual(loaded.accessTokenExpiresAt, seconds(now.addingTimeInterval(7 * 24 * 3600)))
         XCTAssertNil(loaded.accessRefreshBlockedUntilMs)
     }
 

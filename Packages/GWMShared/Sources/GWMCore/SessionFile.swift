@@ -21,8 +21,10 @@ public struct SessionFile: Codable, Sendable, Equatable {
     /// user typing the number again.
     public var phone: String?
     public var accessToken: String
+    /// Seconds since the epoch, taken from the JWT `exp` claim.
     public var accessTokenExpiresAt: Int64?
     public var securityToken: String
+    /// Seconds since the epoch, taken from the JWT `exp` claim.
     public var securityTokenExpiresAt: Int64?
     public var ssoToken: String?
     public var ptToken: String?
