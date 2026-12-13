@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import plistlib
-import subprocess
 import re
+import subprocess
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 
 APP = "GwmIbeacon"
@@ -29,6 +31,8 @@ CONFIG = {
         "GWMDeviceToken": "GWM_DEVICE_TOKEN",
     },
 }
+# Only the two account fields have a fixed length in RuntimeConfiguration.
+ACCOUNT_LENGTHS = {"GWM_ACCOUNT_SECRET32": 32, "GWM_ACCOUNT_SECRET36": 36}
 
 
 def check_config(target: str, info: dict, *, source: bool, public: bool = True) -> None:
@@ -44,17 +48,31 @@ def check_config(target: str, info: dict, *, source: bool, public: bool = True) 
 def service_gaps(infos: dict[str, dict]) -> list[str]:
     gaps = []
     for target, fields in CONFIG.items():
-        for key in fields:
+        for key, setting in fields.items():
             raw = infos[target].get(key)
             value = raw.strip() if isinstance(raw, str) else ""
-            if (not value or value.startswith(("$(", "$" + "{", "<"))
+            if (not value or raw != value or not value.isprintable() or value.startswith("<")
+                    or "$(" in value or "${" in value
                     or re.fullmatch(r"(?i)(test|fixture|synthetic|demo|placeholder|changeme)", value)
-                    or (key == "GWMAccountSecret32" and len(value) != 32)
-                    or (key == "GWMAccountSecret36" and len(value) != 36)):
+                    or (setting in ACCOUNT_LENGTHS and len(value) != ACCOUNT_LENGTHS[setting])):
                 gaps.append(f"{target}.{key}")
     if any(infos[APP].get(key) != infos[WIDGET].get(key) for key in SHARED):
         gaps.append("inconsistent shared configuration")
     return gaps
+
+
+def write_release_config(path: Path, environment: Mapping[str, str]) -> None:
+    """Create a runner-only override. Never log the values or replace a local file."""
+    values = {name: environment.get(name, "") for name in CONFIG[APP].values()}
+    infos = {target: {key: values[name] for key, name in fields.items()} for target, fields in CONFIG.items()}
+    missing = [name for name, value in values.items() if not value.strip()]
+    if missing:
+        raise SystemExit("Missing repository Actions Secrets: " + ", ".join(missing))
+    if service_gaps(infos) or any('"' in v or "\\" in v or "//" in v for v in values.values()):
+        raise SystemExit("Invalid or unsafe service configuration. Check the seven Actions Secrets.")
+    with path.open("x", encoding="utf-8", newline="\n") as out:
+        for name, value in values.items():
+            out.write(f"{name} = {value}\n")
 
 
 def check_members(names: list[str]) -> None:
@@ -104,7 +122,8 @@ def check_project() -> None:
             print(f"OK {configuration} {target} Swift 6, App Group {GROUP}, public configuration")
 
 
-def check_ipa(ipa: Path, *, require_services: bool = False, public: bool = True) -> None:
+def check_ipa(ipa: Path, *, require_services: bool = False, public: bool = True,
+              expected: Mapping[str, str] | None = None) -> None:
     if not ipa.is_file() or ipa.stat().st_size == 0:
         raise SystemExit("IPA missing or empty")
     with zipfile.ZipFile(ipa) as archive:
@@ -154,6 +173,9 @@ def check_ipa(ipa: Path, *, require_services: bool = False, public: bool = True)
             raise SystemExit("App and widget versions must agree")
     print(f"OK unsigned IPA ({ipa.stat().st_size} bytes), app + widget, App Group {GROUP}, CarActionIntent")
     gaps = service_gaps(configs)
+    if expected is not None and any(configs[target].get(key) != expected.get(name)
+                                    for target, fields in CONFIG.items() for key, name in fields.items()):
+        gaps.append("archived configuration differs from supplied settings")
     if gaps:
         print("SERVICE_CHECK=INCOMPLETE " + ", ".join(gaps))
         if require_services:
@@ -164,14 +186,18 @@ def check_ipa(ipa: Path, *, require_services: bool = False, public: bool = True)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--match-environment", action="store_true", help="compare both release plists to CI inputs")
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--project", action="store_true")
     choice.add_argument("--release", type=Path, help="strict service-readiness check on a local unsigned IPA")
     choice.add_argument("ipa", type=Path, nargs="?", help="verify a public CI archive")
     args = parser.parse_args()
+    if args.match_environment and not args.release:
+        parser.error("--match-environment requires --release")
     if args.project:
         check_project()
     elif args.release:
-        check_ipa(args.release, require_services=True, public=False)
+        check_ipa(args.release, require_services=True, public=False,
+                  expected=os.environ if args.match_environment else None)
     else:
         check_ipa(args.ipa)

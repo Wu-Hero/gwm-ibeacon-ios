@@ -51,6 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          if [ ! -x "$(brew --prefix openssl@3)/bin/openssl" ]; then brew install openssl@3; fi
           {
             echo "commit=$GITHUB_SHA"
             echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
@@ -120,28 +121,57 @@ jobs:
           xcrun xcresulttool export attachments --path build/Entry.xcresult --output-path build/screens
           python3 tools/collect_screens.py build/screens build/delivery/evidence
 
-      - name: Archive unsigned Release and verify IPA
+      - name: Require release settings, archive unsigned IPA and encrypt for delivery
+        id: archive
+        if: github.ref == 'refs/heads/main'
+        env:
+          GWM_APP_KEY: ${{ secrets.GWM_APP_KEY }}
+          GWM_AUTH_SECRET: ${{ secrets.GWM_AUTH_SECRET }}
+          GWM_ACCOUNT_SECRET32: ${{ secrets.GWM_ACCOUNT_SECRET32 }}
+          GWM_ACCOUNT_SECRET36: ${{ secrets.GWM_ACCOUNT_SECRET36 }}
+          GWM_ACCOUNT_PASSWORD: ${{ secrets.GWM_ACCOUNT_PASSWORD }}
+          GWM_DEVICE_TOKEN: ${{ secrets.GWM_DEVICE_TOKEN }}
+          GWM_CONTROL_CREDENTIAL: ${{ secrets.GWM_CONTROL_CREDENTIAL }}
+          IPA_RECIPIENT_CERT: ${{ vars.IPA_RECIPIENT_CERT }}
         run: |
           set -euo pipefail
+          umask 077
+          test ! -e Config/Secrets.local.xcconfig
+          git check-ignore -q Config/Secrets.local.xcconfig
+          trap 'rm -f Config/Secrets.local.xcconfig build/archive.log build/GwmIbeacon-unsigned.ipa' EXIT
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from tools.verify_ipa import write_release_config
+          write_release_config(Path('Config/Secrets.local.xcconfig'), os.environ)
+          PY
+          : "${IPA_RECIPIENT_CERT:?Missing repository variable IPA_RECIPIENT_CERT}"
+          printf '%s\n' "$IPA_RECIPIENT_CERT" > build/recipient.crt
+          openssl_bin="$(brew --prefix openssl@3)/bin/openssl"
+          "$openssl_bin" x509 -in build/recipient.crt -noout -checkend 0
+          # Xcode diagnostics may include expanded build settings. Keep the log off the artifact and console.
           xcodebuild archive -project GwmIbeacon.xcodeproj -scheme GwmIbeacon \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData -archivePath build/GwmIbeacon.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" PROVISIONING_PROFILE_SPECIFIER=""
+            CODE_SIGN_IDENTITY="" PROVISIONING_PROFILE_SPECIFIER="" > build/archive.log 2>&1 || {
+              echo '::error::Release archive failed. Private build settings suppressed.'
+              exit 1
+            }
           mkdir -p build/Payload
           cp -R build/GwmIbeacon.xcarchive/Products/Applications/GwmIbeacon.app build/Payload/
-          (cd build && zip -qry delivery/GwmIbeacon-unsigned.ipa Payload)
-          python3 tools/verify_ipa.py build/delivery/GwmIbeacon-unsigned.ipa \
-            | tee -a build/delivery/evidence/verification.txt
-          if python3 tools/verify_ipa.py --release build/delivery/GwmIbeacon-unsigned.ipa > build/release-check.txt 2>&1; then
-            echo 'Runtime configuration present. Device checks pending.' >> "$GITHUB_STEP_SUMMARY"
-          else
-            grep -q '^SERVICE_CHECK=INCOMPLETE' build/release-check.txt || { cat build/release-check.txt; exit 1; }
-            echo 'Unsigned build for verification. Online login and vehicle service parameters missing.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          cp build/release-check.txt build/delivery/evidence/
+          (cd build && zip -qry GwmIbeacon-unsigned.ipa Payload)
+          python3 tools/verify_ipa.py --release build/GwmIbeacon-unsigned.ipa --match-environment \
+            | tee build/delivery/evidence/release-check.txt | tee -a build/delivery/evidence/verification.txt
+          grep -q '^SERVICE_CHECK=PRESENT ' build/delivery/evidence/release-check.txt
           git diff --quiet HEAD --
-          (cd build/delivery && shasum -a 256 GwmIbeacon-unsigned.ipa evidence/* | tee SHA256SUMS.txt)
+          # Anyone with read access to this repository can download artifacts. Only upload ciphertext.
+          "$openssl_bin" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in build/GwmIbeacon-unsigned.ipa -out build/delivery/GwmIbeacon-unsigned.ipa.cms \
+            -recip build/recipient.crt -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          (cd build && shasum -a 256 GwmIbeacon-unsigned.ipa > delivery/evidence/IPA-SHA256.txt)
+          (cd build/delivery && shasum -a 256 GwmIbeacon-unsigned.ipa.cms evidence/* | tee SHA256SUMS.txt)
+          echo 'Configuration present and matched. Device checks pending.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Collect compilation and assertion errors
         if: failure()
@@ -158,23 +188,31 @@ jobs:
           path: build/delivery/evidence/
           retention-days: 7
 
-      - name: Upload unsigned IPA and evidence
+      - name: Upload encrypted unsigned IPA and evidence
+        if: steps.archive.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: gwm-ibeacon-ios-unsigned
-          path: build/delivery/
+          path: |
+            build/delivery/GwmIbeacon-unsigned.ipa.cms
+            build/delivery/SHA256SUMS.txt
+            build/delivery/evidence/
           if-no-files-found: error
           retention-days: 7
 
       - name: Download this run's artifact
+        if: steps.archive.outcome == 'success'
         uses: actions/download-artifact@v4
         with:
           name: gwm-ibeacon-ios-unsigned
           path: build/download
 
       - name: Verify downloaded checksums and source tree
+        if: steps.archive.outcome == 'success'
         run: |
           set -euo pipefail
           cmp build/delivery/SHA256SUMS.txt build/download/SHA256SUMS.txt
           (cd build/download && shasum -a 256 -c SHA256SUMS.txt)
+          grep -q '^SERVICE_CHECK=PRESENT ' build/download/evidence/release-check.txt
+          grep -Fxq "commit=$GITHUB_SHA" build/download/evidence/build.txt
           test "$(cat build/download/evidence/SOURCE_TREE.txt)" = "$(git rev-parse "${GITHUB_SHA}^{tree}")"

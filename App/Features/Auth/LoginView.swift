@@ -11,18 +11,30 @@ struct LoginView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("WEY").font(.system(.largeTitle, design: .rounded, weight: .black))
-                        .tracking(7).accessibilityLabel("魏牌")
-                    Text("短信登录").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 12) {
+                    Text("W")
+                        .font(.system(size: 29, weight: .medium, design: .rounded)).tracking(-4).padding(.trailing, 3)
+                        .frame(width: 48, height: 52)
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .background(Color.primary, in: .rect(cornerRadius: 14))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("WEY").font(.headline.weight(.bold)).tracking(3)
+                        Text("车联智控").font(.caption).tracking(1).foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityElement(children: .combine).accessibilityLabel("WEY 车联智控")
+                .padding(.top, 22)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("欢迎回来").font(.title.bold()).accessibilityAddTraits(.isHeader)
                     Text("使用绑定车辆的手机号登录，查看车况与停车位置。")
                         .font(.subheadline).foregroundStyle(.secondary)
-                }.padding(.top, 44)
+                }
 
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 14) {
                         Image(systemName: "iphone").frame(width: 22).foregroundStyle(.secondary).accessibilityHidden(true)
-                        TextField("手机号", text: $phone)
+                        TextField("11 位手机号", text: $phone)
                             .textContentType(.telephoneNumber).keyboardType(.numberPad)
                             .focused($focus, equals: .phone).privacySensitive()
                             .frame(minHeight: 44).accessibilityIdentifier("login-phone")
@@ -73,7 +85,7 @@ struct LoginView: View {
                         else { Text("登录").font(.headline) }
                     }.frame(maxWidth: .infinity, minHeight: 32)
                 }
-                .controlSize(.large).buttonStyle(.borderedProminent)
+                .controlSize(.large).buttonStyle(.borderedProminent).buttonBorderShape(.roundedRectangle(radius: 15))
                 .disabled(!model.canLogin || !model.available).accessibilityIdentifier("login-submit")
                 if model.isStandalone {
                     Label("独立模式 · 主 App 使用本机存储。启用桌面小组件需为两端签入同一 App Group。",
@@ -81,6 +93,7 @@ struct LoginView: View {
                 }
             }.frame(maxWidth: 490).padding(.horizontal, 24).padding(.bottom, 30)
         }
+        .defaultScrollAnchor(.center, for: .alignment)
         .scrollDismissesKeyboard(.interactively)
         .background {
             Color(uiColor: .systemGroupedBackground).ignoresSafeArea()

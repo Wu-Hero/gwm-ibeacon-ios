@@ -12,6 +12,44 @@ private struct OfflineScreenTransport: HTTPTransporting {
     }
 }
 
+/// Only the transport is replaced. The app still restores, logs in, selects a vehicle and polls normally.
+private actor FirstLaunchTransport: HTTPTransporting {
+    private(set) var requests: [String] = []
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try XCTUnwrap(request.url)
+        let route = url.lastPathComponent
+        requests.append(route)
+        let body: String
+        switch route {
+        case "send":
+            body = #"{"code":0}"#
+        case "sms-login":
+            let account = #"{"userId":"screen-test","ssoToken":"fixture","beanId":"sample","gToken":"sample"}"#
+            let response = try GAEnvelope.encrypt(account, password: "fixture", salt: Data(repeating: 1, count: 8))
+            body = #"{"code":0,"data":"\#(response)"}"#
+        case "loginSSOAccount":
+            body = #"{"code":0,"data":{"accessToken":"fixture-access"}}"#
+        case "query-vehicle-list":
+            body = """
+            {"code":0,"data":{"acquireVehiclesList":[
+              {"vin":"ABC12345678901234","commonModelName":"WEY 蓝山","licenseNumber":"示例 · 2026"},
+              {"vin":"XYZ12345678905678","commonModelName":"WEY 高山","licenseNumber":"示例 · 2025"}]}}
+            """
+        case "getLastStatus":
+            let stamp = Int64(Date().timeIntervalSince1970 * 1_000)
+            body = #"{"code":0,"data":{"acquisitionTime":\#(stamp),"powerBatteryPercent":71,"mainDrveDoorLockSts":0}}"#
+        case "parkingInfoV2":
+            body = #"{"code":0,"data":{"parkingLot":"B1-32","images":[]}}"#
+        default:
+            XCTFail("Unexpected request during read-only screen tests")
+            throw CancellationError()
+        }
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        return (Data(body.utf8), response)
+    }
+}
+
 final class ScreenTests: XCTestCase {
     @MainActor
     func testUnconfiguredLoginUsesApplicationBootstrap() async throws {
@@ -33,6 +71,81 @@ final class ScreenTests: XCTestCase {
         XCTAssertFalse(model.canLogin)
         XCTAssertNotNil(model.loginIssue)
         try await capture(RootView(model: model), "login-unconfigured")
+    }
+
+    @MainActor
+    func testFirstLoginSelectRefreshAndSignOutWithIsolatedServices() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let layout = StorageLayout(root: root, isStandalone: true)
+        try layout.ensureDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = FirstLaunchTransport()
+        let config = try RuntimeConfiguration([
+            "GWMGroupID": "group.test", "GWMBusinessKey": "fixture", "GWMBusinessSecret": "fixture",
+            "GWMAccountSecret32": String(repeating: "a", count: 32),
+            "GWMAccountSecret36": String(repeating: "b", count: 36), "GWMAccountPassword": "fixture",
+            "GWMDeviceToken": "fixture", "GWMControlCredential": "fixture"
+        ])
+        let access = try await AppBootstrap.application(config: config, db: AtomicJSONStore(layout: layout),
+                                                        transport: transport)
+        let model = AppModel(bootstrap: { AppServices.connected(access) },
+                             widgets: WidgetUpdates { XCTFail("Standalone mode must not reload widgets") })
+        model.setForeground(true)
+        defer { model.setForeground(false) }
+        try await waitForScreen { model.available }
+        XCTAssertEqual(model.session, .signedOut)
+        XCTAssertTrue(model.canRequestCode && model.canLogin && model.canControl)
+        XCTAssertNil(model.loginIssue)
+        let initialRequests = await transport.requests
+        XCTAssertTrue(initialRequests.isEmpty)
+        model.requestCode(phone: "13800000000")
+        try await waitForScreen { model.available }
+        XCTAssertNil(model.accountError)
+        model.login(phone: "13800000000", code: "123456")
+        try await waitForScreen { model.available }
+        XCTAssertNil(model.accountError)
+        XCTAssertEqual(model.session, .needsVehicle)
+        let list = try XCTUnwrap(model.choices)
+        XCTAssertEqual(list.vehicles.count, 2)
+        XCTAssertNil(list.selected)
+        try await capture(RootView(model: model), "vehicle-picker")
+        let car = try XCTUnwrap(list.vehicles.first)
+        model.choose(car, from: list)
+        try await waitForScreen { model.available && model.screen?.snapshot?.batteryPercent == 71 }
+        let owner = try XCTUnwrap(model.identity)
+        XCTAssertEqual(owner.vin, car.vin)
+        XCTAssertEqual(model.screen?.summary, car)
+        XCTAssertEqual(model.tab, .vehicle)
+        XCTAssertEqual(model.screen?.projection?.locked, true)
+        let beforeParking = await transport.requests
+        XCTAssertFalse(beforeParking.contains("parkingInfoV2"))
+        try await capture(ParkingPhotosView(model: model, identity: owner), "parking")
+        model.selectTab(.settings)
+        try await capture(RootView(model: model), "settings-connected")
+        try await capture(NavigationStack { ArtworkSettingsView(model: model, identity: owner) }, "artwork")
+        try await capture(NavigationStack { HistoryView(model: model, identity: owner) }, "history")
+        try await capture(NavigationStack { DiagnosticsView(model: model, identity: owner) }, "diagnostics")
+        model.signOut()
+        try await waitForScreen { model.available }
+        XCTAssertEqual(model.session, .signedOut)
+        XCTAssertNil(model.screen)
+        XCTAssertNil(model.choices)
+        let restored = try await access.observations.current()
+        XCTAssertEqual(restored.session, .signedOut)
+        let requests = await transport.requests
+        for route in ["send", "sms-login", "loginSSOAccount", "query-vehicle-list", "parkingInfoV2"] {
+            XCTAssertEqual(requests.filter { $0 == route }.count, 1, route)
+        }
+        XCTAssertTrue(requests.contains("getLastStatus"))
+    }
+
+    @MainActor
+    private func waitForScreen(_ ready: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !ready() {
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     @MainActor
@@ -66,6 +179,12 @@ final class ScreenTests: XCTestCase {
         model.restore()
         await waitForEntry { model.available && model.identity == owner }
         try await capture(RootView(model: model), "vehicle")
+        var positioned = sample
+        positioned.latitude = 25
+        positioned.longitude = 40
+        positioned.sampleTimesMs = ["position": stamp - 60_000]
+        let located = VehicleScreen(session: .ready(owner), summary: summary, snapshot: positioned, projection: card)
+        try await capture(VehicleLocationDetailsView(screen: located, identity: owner), "location", height: 530)
         model.selectTab(.control)
         try await capture(RootView(model: model), "control")
         try await capture(NavigationStack {

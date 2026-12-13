@@ -53,6 +53,29 @@ final class VehicleMapTests: XCTestCase {
         }
     }
 
+    func testLocationDetailsUsePositionSampleAndRespectIdentityAndAge() {
+        let now: Int64 = 1_760_000_000_000
+        var snapshot = VehicleSnapshot(capturedAtMs: now, latitude: 25, longitude: 40)
+        snapshot.sampleTimesMs = ["position": now - 299_999]
+        let card = WidgetProjection(version: 1, generatedAtMs: now, identity: owner, address: " 示例公园 ")
+        let screen = VehicleScreen(session: .ready(owner), snapshot: snapshot, projection: card)
+        XCTAssertEqual(VehicleLocationDetailsView.address(screen, identity: owner), "示例公园")
+        XCTAssertEqual(VehicleLocationDetailsView.status(screen, identity: owner, nowMs: now), "最近上报")
+        XCTAssertEqual(VehicleLocationDetailsView.status(screen, identity: owner, nowMs: now + 1), "位置已过期")
+        var mismatch = owner
+        mismatch.identityEpoch = "other"
+        XCTAssertEqual(VehicleLocationDetailsView.status(screen, identity: mismatch, nowMs: now), "暂不可用")
+        XCTAssertEqual(VehicleLocationDetailsView.address(screen, identity: mismatch), "暂无车辆位置")
+        var future = snapshot
+        future.sampleTimesMs = ["position": now + 1]
+        XCTAssertEqual(VehicleLocationDetailsView.status(
+            VehicleScreen(session: .ready(owner), snapshot: future), identity: owner, nowMs: now
+        ), "等待车辆更新")
+        let absent = VehicleScreen(session: .ready(owner), snapshot: VehicleSnapshot(capturedAtMs: now), projection: card)
+        XCTAssertEqual(VehicleLocationDetailsView.address(absent, identity: owner), "暂无车辆位置")
+        XCTAssertEqual(VehicleLocationDetailsView.status(absent, identity: owner, nowMs: now), "暂不可用")
+    }
+
     @MainActor
     func testParkingDecoderRejectsGarbageAndBoundsDecodedPixels() async throws {
         let invalid = await ParkingImageDecoder.shared.decode(Data("invalid".utf8))

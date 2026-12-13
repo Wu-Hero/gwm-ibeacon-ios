@@ -6,7 +6,11 @@ struct VehicleView: View {
     let model: AppModel
     let screen: VehicleScreen
     let identity: ProjectionIdentity
-    @State private var showingParking = false
+    private enum Panel: String, Identifiable {
+        case location, parking
+        var id: String { rawValue }
+    }
+    @State private var panel: Panel?
     @State private var retry = 0
     @ScaledMetric(relativeTo: .body) private var stageHeight = 168.0
     @Environment(\.colorScheme) private var scheme
@@ -20,7 +24,7 @@ struct VehicleView: View {
                     Color.clear
                         .frame(minHeight: stageHeight, maxHeight: .infinity)
                         .anchorPreference(key: VehicleStage.self, value: .bounds) { $0 }
-                    Button { showingParking = true } label: {
+                    Button { panel = .parking } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "parkingsign.square.fill").font(.title3).foregroundStyle(.blue)
                             Text("停车照片").font(.subheadline.weight(.semibold))
@@ -59,11 +63,20 @@ struct VehicleView: View {
                                    startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea())
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showingParking) {
-            ParkingPhotosView(model: model, identity: identity)
-                .presentationDragIndicator(.visible)
+        .sheet(item: $panel) { selected in
+            if model.foreground, model.tab == .vehicle, model.identity == identity {
+                switch selected {
+                case .parking:
+                    ParkingPhotosView(model: model, identity: identity)
+                        .presentationDragIndicator(.visible)
+                case .location:
+                    VehicleLocationDetailsView(screen: screen, identity: identity)
+                }
+            }
         }
-        .onChange(of: identity) { showingParking = false }
+        .onChange(of: model.foreground) { _, active in if !active { panel = nil } }
+        .onChange(of: model.tab) { _, tab in if tab != .vehicle { panel = nil } }
+        .onChange(of: identity) { panel = nil }
     }
 
     // The scrollable content ends above the tab bar. Reserve the entire native attribution strip.
@@ -73,18 +86,26 @@ struct VehicleView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Label(VehicleText.value(screen.projection?.address), systemImage: "mappin.and.ellipse")
-                        .font(.subheadline.weight(.semibold)).privacySensitive()
-                        .accessibilityLabel("车辆地址 \(VehicleText.value(screen.projection?.address))")
-                        .fixedSize(horizontal: false, vertical: true)
-                    let captured = screen.snapshot?.capturedAtMs ?? screen.projection?.sampleAtMs
-                    Text("采样 \(VehicleText.time(captured))")
-                    if let position = VehiclePlace.sampleTime(in: screen), position != captured {
-                        Text("位置 \(VehicleText.time(position))")
+                Button { panel = .location } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "mappin.and.ellipse").foregroundStyle(.blue)
+                            Text(VehicleLocationDetailsView.address(screen, identity: identity))
+                                .font(.subheadline.weight(.semibold)).lineLimit(2)
+                            Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
+                        }
+                        let captured = screen.snapshot?.capturedAtMs ?? screen.projection?.sampleAtMs
+                        Text("采样 \(VehicleText.time(captured))")
+                        if VehiclePlace(screen) != nil, let position = VehiclePlace.sampleTime(in: screen), position != captured {
+                            Text("位置 \(VehicleText.time(position))")
+                        }
                     }
+                    .font(.caption).monospacedDigit()
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }
-                .font(.caption).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.plain).privacySensitive().disabled(!model.available)
+                .accessibilityHint("查看车辆位置、上报时间与车锁状态")
+                .accessibilityIdentifier("vehicle.location")
                 Button {
                     retry += 1
                     model.refresh()

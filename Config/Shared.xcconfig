@@ -1,4 +1,6 @@
-// Both targets build with empty values in public CI. Local overrides are ignored by Git.
+// Both targets share the App Group. Keep all service defaults empty in Git.
+// Local builds and the CI archive read the ignored Secrets.local.xcconfig.
+// Values embedded in an IPA are readable by anyone with the file.
 GWM_GROUP_ID = group.com.gwm.ibeacon
 GWM_APP_KEY =
 GWM_AUTH_SECRET =
