@@ -64,6 +64,7 @@ public enum GAEnvelope {
 
     static func aes(key: Data, iv: Data, encrypt: Bool, data: Data) throws -> Data {
         var output = Data(count: data.count + kCCBlockSizeAES128)
+        let capacity = output.count
         var written = 0
         let status = output.withUnsafeMutableBytes { outputBuffer in
             data.withUnsafeBytes { dataBuffer in
@@ -79,7 +80,7 @@ public enum GAEnvelope {
                             dataBuffer.baseAddress,
                             data.count,
                             outputBuffer.baseAddress,
-                            output.count,
+                            capacity,
                             &written
                         )
                     }
