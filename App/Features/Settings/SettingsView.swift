@@ -69,6 +69,9 @@ struct SettingsView: View {
             SignOutSection(model: model)
         }
         .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .listSectionSpacing(14)
+        .contentMargins(.bottom, 14, for: .scrollContent)
     }
 
     private func row(_ title: String, _ subtitle: String, _ symbol: String, _ tint: Color) -> some View {

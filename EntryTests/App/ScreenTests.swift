@@ -1,11 +1,40 @@
 import GWMCore
-import GWMKit
+@testable import GWMKit
 import SwiftUI
 import UIKit
 import XCTest
 @testable import GwmIbeacon
 
+private struct OfflineScreenTransport: HTTPTransporting {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        XCTFail("Unconfigured startup must not use the network")
+        throw CancellationError()
+    }
+}
+
 final class ScreenTests: XCTestCase {
+    @MainActor
+    func testUnconfiguredLoginUsesApplicationBootstrap() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let layout = StorageLayout(root: root, isStandalone: true)
+        try layout.ensureDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = try RuntimeConfiguration(["GWMGroupID": "group.test"])
+        let access = try await AppBootstrap.application(config: config, db: AtomicJSONStore(layout: layout),
+                                                        transport: OfflineScreenTransport())
+        let model = AppModel(bootstrap: { AppServices.connected(access) },
+                             widgets: WidgetUpdates { XCTFail("Standalone startup must not reload widgets") })
+        model.setForeground(true)
+        defer { model.setForeground(false) }
+        await waitForEntry { model.available }
+        XCTAssertEqual(model.session, .signedOut)
+        XCTAssertTrue(model.isStandalone)
+        XCTAssertFalse(model.canRequestCode)
+        XCTAssertFalse(model.canLogin)
+        XCTAssertNotNil(model.loginIssue)
+        try await capture(RootView(model: model), "login-unconfigured")
+    }
+
     @MainActor
     func testLocalScreensRenderWithoutCommands() async throws {
         let stub = EntryStub()
@@ -50,19 +79,20 @@ final class ScreenTests: XCTestCase {
         try await capture(NavigationStack {
             WidgetSettingsView(model: model, screen: screen, identity: owner)
         }, "widget-settings")
-        try await capture(CarKeyWidgetView(entry: .preview(at: .now)), "widget", width: 348, height: 166)
+        try await capture(CarKeyWidgetView(entry: .preview(at: .now)), "widget", width: 348, height: 166, widget: true)
         XCTAssertEqual(stub.commands, 0)
         XCTAssertEqual(stub.sms, 0)
     }
 
     @MainActor
     private func capture<V: View>(_ view: V, _ name: String, width: CGFloat = 393, height: CGFloat = 852,
-                                  dark: Bool = false) async throws {
+                                  dark: Bool = false, widget: Bool = false) async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let frame = CGRect(x: 0, y: 0, width: width, height: height)
         let host = UIHostingController(rootView: view.environment(\.locale, Locale(identifier: "zh_CN"))
-            .environment(\.colorScheme, dark ? .dark : .light).frame(width: width, height: height))
+            .environment(\.colorScheme, dark ? .dark : .light))
+        if widget { host.safeAreaRegions = [] }
         let container = UIViewController()
         window.rootViewController = container
         window.overrideUserInterfaceStyle = dark ? .dark : .light

@@ -13,7 +13,7 @@ struct SeatPanel: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             HStack {
                 Text("座椅舒适").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
@@ -26,9 +26,9 @@ struct SeatPanel: View {
                 .accessibilityIdentifier("seats.layout")
             }
             let count = size >= .xxLarge ? 1 : 2
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: count), spacing: 7) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: count), spacing: 5) {
                 ForEach(Self.corners(frontOnly: frontOnly), id: \.self) { corner in
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text(corner.seatName).font(.subheadline.bold())
                             Spacer(minLength: 0)
@@ -37,7 +37,7 @@ struct SeatPanel: View {
                         levelRow(corner, .heat)
                         levelRow(corner, .ventilate)
                     }
-                    .padding(.horizontal, 7).padding(.vertical, 6)
+                    .padding(.horizontal, 7).padding(.vertical, 4)
                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
                     .accessibilityIdentifier("seat.\(corner.rawValue)")
                 }
@@ -91,7 +91,7 @@ struct WindowPanel: View {
     var body: some View {
         let layout = size >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             : AnyLayout(HStackLayout(spacing: 7))
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             layout {
                 Text("车窗").font(.headline).accessibilityAddTraits(.isHeader)
                 HStack(spacing: 6) {
@@ -120,7 +120,7 @@ struct WindowPanel: View {
                 windowButton(vent, "通风")
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 6)
+        .padding(.horizontal, 8).padding(.vertical, 4)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
     }
 

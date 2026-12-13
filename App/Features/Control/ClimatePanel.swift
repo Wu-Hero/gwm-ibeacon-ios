@@ -29,7 +29,7 @@ struct ClimatePanel: View {
     private var duration: ClimateDuration { draft.duration }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             header
             slider
             tools
@@ -42,8 +42,12 @@ struct ClimatePanel: View {
             }
         }
         .font(.caption)
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.horizontal, 10).padding(.vertical, 5)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+    }
+
+    private func durationLabel(_ option: ClimateDuration) -> String {
+        option == .vehicleDefault ? "默认" : "\(option.rawValue) 分钟"
     }
 
     private var header: some View {
@@ -53,12 +57,22 @@ struct ClimatePanel: View {
         return layout {
             HStack(spacing: 4) {
                 Text("空调").font(.headline).accessibilityAddTraits(.isHeader)
-                Picker("运行时长", selection: $draft.duration) {
-                    ForEach(ClimateDuration.allCases, id: \.self) { option in
-                        Text(option == .vehicleDefault ? "默认" : "\(option.rawValue) 分钟").tag(option)
+                Menu {
+                    Picker("运行时长", selection: $draft.duration) {
+                        ForEach(ClimateDuration.allCases, id: \.self) { option in
+                            Text(durationLabel(option)).tag(option)
+                        }
+                    }.pickerStyle(.inline)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(durationLabel(duration)).monospacedDigit()
+                        Image(systemName: "chevron.down").font(.caption2.bold())
                     }
+                    .font(.subheadline).fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 6).frame(minHeight: 36).contentShape(Rectangle())
                 }
-                .pickerStyle(.menu).labelsHidden().accessibilityIdentifier("climate.duration")
+                .accessibilityLabel("运行时长").accessibilityValue(durationLabel(duration))
+                .accessibilityIdentifier("climate.duration")
             }
             HStack(spacing: 6) {
                 Spacer(minLength: 0)

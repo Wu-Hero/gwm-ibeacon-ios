@@ -48,7 +48,7 @@ private struct ControlPage: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(spacing: 7) {
+                VStack(spacing: 5) {
                     surround.id("surround")
                     if !model.canControl {
                         Text("当前缺少控制配置，仅可查看车况。")
@@ -64,7 +64,7 @@ private struct ControlPage: View {
                     TimelineView(.periodic(from: .now, by: 5)) { _ in
                         let readings = VehicleActionPolicy.measuredComfort(in: screen.projection)
                         let controls = ComfortControls(model: model, identity: identity, measured: readings)
-                        VStack(spacing: 7) {
+                        VStack(spacing: 5) {
                             ClimatePanel(controls: controls, draft: $draft)
                             SeatPanel(controls: controls, duration: draft.duration, frontOnly: $frontOnly)
                             WindowPanel(controls: controls)
@@ -73,10 +73,10 @@ private struct ControlPage: View {
                 }
                 .font(.footnote)
                 .frame(maxWidth: 740)
-                .padding(.horizontal, 12).padding(.vertical, 6)
+                .padding(.horizontal, 12).padding(.top, 2).padding(.bottom, 14)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .scrollIndicators(expanded ? .automatic : .hidden)
+            .scrollIndicators(.automatic)
             .onChange(of: expanded) { _, _ in proxy.scrollTo("surround", anchor: .top) }
             .onKeyPress(.escape) {
                 guard expanded else { return .ignored }
@@ -139,7 +139,7 @@ private struct ControlPage: View {
             }
             .frame(minHeight: 32)
         }
-        .padding(.horizontal, 12).padding(.vertical, 4)
+        .padding(.horizontal, 12).padding(.vertical, 2)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
         .accessibilityIdentifier("control.surround")
     }
@@ -164,7 +164,7 @@ private struct ControlPage: View {
             Label(title, systemImage: icon).font(.caption.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 34)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.bordered).controlSize(.small)
         .disabled(request.map { model.allowed($0) } != true)
         .accessibilityHint(request?.needsConfirmation == true ? "需要再次确认" : "根据哨兵实测状态操作")
     }
