@@ -87,7 +87,7 @@ public struct AccountGatewayClient: Sendable {
             default: successful = nil
             }
             return AccountRawResponse(
-                code: codeString(object["code"]) ?? codeString(object["status"]),
+                code: Self.codeString(object["code"]) ?? Self.codeString(object["status"]),
                 message: object["message"]?.stringValue
                     ?? object["msg"]?.stringValue
                     ?? object["description"]?.stringValue,

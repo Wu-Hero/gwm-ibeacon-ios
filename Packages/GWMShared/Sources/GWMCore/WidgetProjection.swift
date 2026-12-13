@@ -116,6 +116,9 @@ public struct CommandLedgerEntry: Codable, Sendable, Equatable {
         case locked
         case trunkOpen
         case sentinelOn
+        /// Commands without a Widget state (find, engine). They are recorded for
+        /// send evidence but never block another command.
+        case stateless
     }
 
     public var id: String

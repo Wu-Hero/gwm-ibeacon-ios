@@ -1,0 +1,94 @@
+import CryptoKit
+import Foundation
+import GWMCore
+
+/// The commands this app sends. Instruction payloads follow §8.3 verbatim.
+public enum VehicleCommand: String, Sendable, Equatable, CaseIterable {
+    case unlock
+    case lock
+    case openTrunk
+    case closeTrunk
+    case find
+    case startEngine
+    case stopEngine
+
+    /// Every command is recorded for send evidence; only stateful resources are
+    /// de-duplicated while unsettled.
+    public var ledgerResource: CommandLedgerEntry.Resource {
+        switch self {
+        case .unlock, .lock: .locked
+        case .openTrunk, .closeTrunk: .trunkOpen
+        case .find, .startEngine, .stopEngine: .stateless
+        }
+    }
+
+    public var deduplicatesWhilePending: Bool {
+        ledgerResource != .stateless
+    }
+
+    var instructions: JSONValue {
+        switch self {
+        case .unlock:
+            .object(["0x05": .object(["doorLatch": .object(["operationTime": .string("0"), "switchOrder": .string("1")])])])
+        case .lock:
+            .object(["0x05": .object(["doorLatch": .object(["operationTime": .string("0"), "switchOrder": .string("2")])])])
+        case .openTrunk:
+            .object(["0x09": .object(["trunk": .object(["operationTime": .string("0"), "switchOrder": .string("1")])])])
+        case .closeTrunk:
+            .object(["0x09": .object(["trunk": .object(["operationTime": .string("0"), "switchOrder": .string("2")])])])
+        case .find:
+            .object(["0x06": .object(["search": .object(["flashing": .string("1"), "whistle": .string("1")])])])
+        case .startEngine:
+            .object(["0x03": .object(["startEngine": .object([
+                "operationTime": .string("0"),
+                "switchOrder": .string("1"),
+                "runtime": .number(30),
+            ])])])
+        case .stopEngine:
+            .object(["0x03": .object(["startEngine": .object([
+                "operationTime": .string("0"),
+                "switchOrder": .string("2"),
+            ])])])
+        }
+    }
+}
+
+enum CommandEndpoint {
+    private struct SendCmdBody: Encodable {
+        let deviceType: Int
+        let instructions: JSONValue
+        let seqNo: String
+        let vin: String
+    }
+
+    static func sendCmd(
+        vin: String,
+        command: VehicleCommand,
+        seqNo: String
+    ) throws -> GatewayRequest {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let body = try encoder.encode(
+            SendCmdBody(deviceType: 1, instructions: command.instructions, seqNo: seqNo, vin: vin)
+        )
+        return GatewayRequest(
+            host: .vehicleTSP,
+            method: "POST",
+            path: "/mabdm/app-bff-vehicle/app-api/api/v1.0/vehicle/T5/sendCmd",
+            body: body,
+            gateway: .vehicle,
+            requiresSecurityToken: true
+        )
+    }
+}
+
+/// `seqNo` = 32 lowercase MD5 hex + 4 digits (§8.3). The source of randomness
+/// is injected so tests can pin it.
+public enum CommandSequence {
+    public static func make(seed: String, digits: Int) -> String {
+        let digest = Insecure.MD5.hash(data: Data(seed.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let suffix = String(digits % 10_000)
+        return hex + String(repeating: "0", count: max(0, 4 - suffix.count)) + suffix
+    }
+}
