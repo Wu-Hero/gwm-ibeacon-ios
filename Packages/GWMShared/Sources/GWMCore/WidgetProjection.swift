@@ -8,6 +8,8 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         case pending
         case accepted
         case unknown
+        /// The gateway answered with a business rejection: the vehicle did not act.
+        case rejected
     }
 
     public struct Target: Codable, Sendable, Equatable {
