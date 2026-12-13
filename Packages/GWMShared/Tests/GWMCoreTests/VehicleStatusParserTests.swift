@@ -128,6 +128,14 @@ final class VehicleStatusParserTests: XCTestCase {
         XCTAssertTrue(session.shouldRefreshSecurityToken(now: issued.addingTimeInterval(26 * 24 * 3600)))
     }
 
+    func testVINNormalization() {
+        XCTAssertEqual(VehicleIdentity.normalizedVIN("  ABC1234567890123 "), "ABC1234567890123")
+        XCTAssertEqual(VehicleIdentity.normalizedVIN("ABC-1234567890123"), "ABC1234567890123")
+        XCTAssertNil(VehicleIdentity.normalizedVIN("ABC123456789012"))
+        XCTAssertNil(VehicleIdentity.normalizedVIN("ABC 123456789012"))
+        XCTAssertNil(VehicleIdentity.normalizedVIN(""))
+    }
+
     func testProjectionDisplaysTargetWhilePending() {
         let projection = WidgetProjection(
             version: 1,

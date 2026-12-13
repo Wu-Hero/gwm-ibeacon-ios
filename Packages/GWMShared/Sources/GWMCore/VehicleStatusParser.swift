@@ -20,9 +20,12 @@ public enum VehicleStatusParser {
         guard let root = try? JSONValue.from(data: data), let object = root.objectValue else {
             return VehicleStatusParseResult(code: nil, snapshot: nil, issue: "invalid-json")
         }
+        return parse(payload: object["data"], code: codeString(object["code"]))
+    }
 
-        let code = codeString(object["code"])
-        guard var payload = object["data"]?.decodedJSONValue?.objectValue else {
+    /// Entry point for callers that already decoded the gateway envelope.
+    public static func parse(payload: JSONValue?, code: String?) -> VehicleStatusParseResult {
+        guard var payload = payload?.decodedJSONValue?.objectValue else {
             return VehicleStatusParseResult(code: code, snapshot: nil, issue: "missing-data")
         }
 
