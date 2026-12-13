@@ -25,6 +25,7 @@ final class StorageSelectionTests: ServiceTestCase {
         XCTAssertTrue(access.isStandalone)
         XCTAssertEqual(screen.session, .signedOut)
         XCTAssertNil(access.runtime)
+        XCTAssertFalse(access.canRequestCode)
         XCTAssertNotNil(access.loginIssue)
         let id = try XCTUnwrap(local.load(String.self, from: StorageSelection.installation))
         XCTAssertEqual(id.count, 32)
@@ -105,6 +106,57 @@ final class StorageSelectionTests: ServiceTestCase {
         XCTAssertEqual(try Data(contentsOf: privateLayout.url(SessionStore.fileName)), data)
     }
 
+    func testOnlyAccountConfigurationCanRequestCodeWithPersistentInstallationID() async throws {
+        let config = try RuntimeConfiguration([
+            "GWMGroupID": "fixture", "GWMAccountSecret32": Fixture.account.secret32,
+            "GWMAccountSecret36": Fixture.account.secret36, "GWMAccountPassword": Fixture.account.aesPassword
+        ])
+        let initial = try await AppBootstrap.application(config: empty, db: local, transport: MockTransport { _ in
+            XCTFail("Cold start must not send a request"); throw CancellationError()
+        })
+        XCTAssertFalse(initial.canRequestCode)
+        let id = try XCTUnwrap(local.load(String.self, from: StorageSelection.installation))
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.url?.path, LoginService.sendCodePath)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "DeviceId"), id)
+            let encrypted = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+            let body = try GAEnvelope.decrypt(encrypted, password: Fixture.account.aesPassword)
+            XCTAssertEqual(body, #"{"flag":"LOGIN","phone":"13800000000"}"#)
+            return (200, #"{"code":0}"#)
+        }
+        let access = try await AppBootstrap.application(config: config, db: local, transport: mock)
+        XCTAssertTrue(access.canRequestCode)
+        XCTAssertNil(access.runtime)
+        XCTAssertNotNil(access.loginIssue)
+        do {
+            try await access.requestCode(phone: "")
+            XCTFail("Expected empty phone rejection")
+        } catch LoginFailure.invalidCredential("phone") {}
+        try await access.requestCode(phone: "13800000000")
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 1)
+        XCTAssertNil(try local.session())
+    }
+
+    func testEachMissingAccountParameterPreventsSMSWithoutSending() async throws {
+        let mock = MockTransport { _ in XCTFail("Unexpected request"); throw CancellationError() }
+        for missing in ["GWMAccountSecret32", "GWMAccountSecret36", "GWMAccountPassword"] {
+            var values = ["GWMGroupID": "fixture", "GWMBusinessKey": "test", "GWMBusinessSecret": "test",
+                          "GWMAccountSecret32": Fixture.account.secret32, "GWMAccountSecret36": Fixture.account.secret36,
+                          "GWMAccountPassword": Fixture.account.aesPassword, "GWMDeviceToken": "synthetic"]
+            values[missing] = nil
+            let access = try await AppBootstrap.application(config: RuntimeConfiguration(values), db: local, transport: mock)
+            XCTAssertFalse(access.canRequestCode, missing)
+            XCTAssertEqual(access.runtime?.canLogin, false, missing)
+            do {
+                try await access.requestCode(phone: "13800000000")
+                XCTFail("Unexpected SMS delivery")
+            } catch BootstrapFailure.configuration {}
+        }
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 0)
+    }
+
     func testLoginReadAndControlCapabilitiesAreIndependent() async throws {
         var values = ["GWMGroupID": "fixture", "GWMBusinessKey": "test", "GWMBusinessSecret": "test",
                       "GWMAccountSecret32": Fixture.account.secret32, "GWMAccountSecret36": Fixture.account.secret36,
@@ -114,12 +166,22 @@ final class StorageSelectionTests: ServiceTestCase {
         let runtime = try XCTUnwrap(access.runtime)
         XCTAssertTrue(runtime.canLogin)
         XCTAssertFalse(runtime.canControl)
-        try await runtime.service.requestCode(phone: "13800000000")
+        XCTAssertTrue(access.canRequestCode)
+        try await access.requestCode(phone: "13800000000")
         values["GWMDeviceToken"] = "<DEVICE_TOKEN>"
-        let queryOnly = try await AppBootstrap.application(config: RuntimeConfiguration(values), db: local, transport: mock)
-        XCTAssertEqual(queryOnly.runtime?.canLogin, false)
-        XCTAssertNotNil(queryOnly.loginIssue)
+        let noToken = try await AppBootstrap.application(config: RuntimeConfiguration(values), db: local, transport: mock)
+        let limited = try XCTUnwrap(noToken.runtime)
+        XCTAssertFalse(limited.canLogin)
+        XCTAssertNotNil(noToken.loginIssue)
+        XCTAssertTrue(noToken.canRequestCode)
+        try await noToken.requestCode(phone: "13800000000")
+        do {
+            _ = try await limited.login(phone: "13800000000", code: "000001")
+            XCTFail("Missing device token must block login")
+        } catch BootstrapFailure.configuration {}
         let calls = await mock.count()
-        XCTAssertEqual(calls, 1)
+        let sms = await mock.count(LoginService.sendCodePath)
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(sms, 2)
     }
 }

@@ -51,7 +51,7 @@ struct LoginView: View {
                                         .monospacedDigit().font(.subheadline.weight(.semibold))
                                 }
                             }
-                            .buttonStyle(.bordered).disabled(!model.canLogin || seconds > 0)
+                            .buttonStyle(.bordered).disabled(!model.canRequestCode || seconds > 0)
                             .accessibilityIdentifier("login-sms").layoutPriority(1)
                         }
                     }

@@ -49,6 +49,7 @@ final class AppModel {
         guard case let .ready(identity) = session else { return nil }
         return identity
     }
+    var canRequestCode: Bool { services?.canRequestCode == true }
     var canLogin: Bool { services?.canLogin == true }
     var canControl: Bool { services?.canControl == true }
     var runtime: VehicleRuntime? { services?.runtime }
@@ -122,7 +123,7 @@ final class AppModel {
 
     func requestCode(phone: String) {
         guard available, session == .signedOut, cooldown.secondsLeft(at: now()) == 0 else { return }
-        guard canLogin else { accountError = loginIssue ?? BootstrapFailure.configuration.localizedDescription; return }
+        guard canRequestCode else { accountError = loginIssue ?? BootstrapFailure.configuration.localizedDescription; return }
         if let invalid = LoginField.invalid(phone: phone) { accountError = invalid.message; return }
         run(.requestingCode) { [weak self] services in
             try await services.requestCode(phone)

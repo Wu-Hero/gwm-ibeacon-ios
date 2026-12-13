@@ -2,6 +2,22 @@
 
 主 App 通过 `AppBootstrap.application(protectedDataAvailable:)` 取得本地观测、登录诊断和可用的联网运行时。Widget 使用 `AppBootstrap.live(.widget)`。没有业务参数时主 App 仍可读取本机状态和退出，禁止创建带虚假凭证的网络客户端。测试使用临时目录、模拟传输、可控时钟和合成数据。
 
+## 七项运行参数与首次安装
+
+对照 Flutter 参考项目 `gwmble@76902e2` 的标准 iOS 构建，五项应用级参数来自编译时常量，设备令牌和安防密文有内置默认值。该构建排除 `dev_creds.json`。早期文档中随包分发该文件的做法已不适用于此版本。这里仅记录用途和生命周期，不包含任何实际凭证。
+
+| Swift 配置 | 参考项目中的来源与用途 | Swift 缺少该项时的影响 |
+| --- | --- | --- |
+| `GWM_ACCOUNT_SECRET32` | 账号网关的第一项固定签名参数 | 不能发码、短信登录或拉取车辆列表 |
+| `GWM_ACCOUNT_SECRET36` | 账号网关的第二项固定签名参数 | 同上 |
+| `GWM_ACCOUNT_PASSWORD` | 账号服务的固定报文加解密参数，独立于用户密码 | 账号客户端不可用 |
+| `GWM_DEVICE_TOKEN` | 提交验证码时携带的设备令牌，优先复用已有值，新安装有默认值 | 可单独发码，不能提交登录 |
+| `GWM_APP_KEY` | 业务网关固定应用标识，用于登录换票、车况和控制请求 | 无法完成登录换票或使用车辆服务 |
+| `GWM_AUTH_SECRET` | 业务网关固定签名参数 | 同上 |
+| `GWM_CONTROL_CREDENTIAL` | 安防密文有内置默认值，用于申请或更新车控授权 | 手动车控不可用，登录和查询独立判断 |
+
+Swift 首次安装在本机创建并保存 `deviceId`，它不占上述七项，也无法代替 `deviceToken`。参考项目发码时无需传递 `deviceToken`，验证短信登录时会传递。尚未验证服务端是否接受空令牌。用户登录后才建立个人会话并同步车辆，登录响应中可能出现的 `securityToken` 与长期安防密文是两个不同字段。Swift 在确认当前车辆身份后按需取得车控授权。
+
 ## 本地车况与迁移
 
 - 主 App 在设备保护允许后才选择存储。系统未提供 App Group 时使用应用私有的 Application Support/VehicleStore。扩展不会进入私有模式。文件、权限或内容异常会终止当前恢复流程。
@@ -31,7 +47,7 @@ func choose(_ service: VehicleService, from choices: VehicleChoices, vin: String
 }
 ```
 
-- 获取短信码使用 `requestCode(phone:)`。账号交换成功后才建立新会话，初始 VIN 为空。只有一辆有效车或唯一默认车时自动选车。已有有效选择时，刷新列表保留该选择。
+- 主 App 先检查 `ApplicationAccess.canRequestCode`，用户点击后调用 `ApplicationAccess.requestCode(phone:)`。`runtime.canLogin` 另行检查完成登录所需的配置。账号换票成功后才建立新会话，初始 VIN 为空。只有一辆有效车或唯一默认车时自动选车。已有有效选择时，刷新列表保留该选择。
 - `vehicles.isEmpty` 表示明确的空列表。有多个候选且 `selected == nil` 时展示选择器。请求失败或列表格式错误会抛错。若已完成登录，可用 `loadVehicles()` 重查。切车后旧列表失效。
 - 冷启动调用 `restore()` 获取 `.signedOut`、`.needsVehicle` 或 `.ready(identity)`。`ready` 表示已有车辆身份，后续网络操作仍会校验凭证。退出时等待 `signOut()` 正常返回再报告成功。
 

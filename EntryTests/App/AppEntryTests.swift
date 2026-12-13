@@ -112,6 +112,7 @@ final class AppEntryTests: XCTestCase {
         XCTAssertTrue(model.prepared)
         XCTAssertEqual(model.session, .signedOut)
         XCTAssertTrue(model.isStandalone)
+        XCTAssertFalse(model.canRequestCode)
         XCTAssertFalse(model.canLogin)
         model.requestCode(phone: "13800000000")
         XCTAssertEqual(model.accountError, model.loginIssue)
@@ -119,6 +120,29 @@ final class AppEntryTests: XCTestCase {
         XCTAssertEqual(stub.commands, 0)
         XCTAssertTrue(stub.handlers.isEmpty)
         model.setForeground(false)
+    }
+
+    @MainActor
+    func testSMSOnlyConfigurationKeepsLoginDisabledAndRespectsCooldown() async {
+        let stub = EntryStub()
+        stub.local = VehicleScreen(session: .signedOut)
+        let model = stub.launch(configured: false, smsOnly: true)
+        defer { model.setForeground(false) }
+        await waitForEntry { model.available }
+        XCTAssertTrue(model.canRequestCode)
+        XCTAssertFalse(model.canLogin)
+        XCTAssertNotNil(model.loginIssue)
+        model.requestCode(phone: "123")
+        XCTAssertEqual(stub.sms, 0)
+        model.requestCode(phone: "13800000000")
+        await waitForEntry { model.available }
+        model.requestCode(phone: "13800000000")
+        XCTAssertEqual(stub.sms, 1)
+        model.login(phone: "13800000000", code: "000001")
+        XCTAssertNil(model.activity)
+        XCTAssertEqual(model.accountError, model.loginIssue)
+        XCTAssertEqual(model.session, .signedOut)
+        XCTAssertEqual(stub.commands, 0)
     }
 
     @MainActor
@@ -173,9 +197,10 @@ final class EntryStub {
         )
     }
 
-    func launch(configured: Bool = true, standalone: Bool = false) -> AppModel {
+    func launch(configured: Bool = true, standalone: Bool = false, smsOnly: Bool = false) -> AppModel {
+        let issue = smsOnly ? "缺少设备令牌，无法完成登录。" : "此安装包缺少短信服务参数，暂时无法获取验证码。"
         let services = AppServices(
-            canLogin: configured, canControl: configured,
+            canRequestCode: configured || smsOnly, canLogin: configured, canControl: configured,
             current: {
                 self.reads += 1
                 return self.local
@@ -201,7 +226,7 @@ final class EntryStub {
             manualRefresh: { XCTFail("Unexpected refresh") },
             geocode: { _ in throw CancellationError() },
             saveAddress: { _, _ in XCTFail("Unexpected address") },
-            loginIssue: configured ? nil : "未配置短信服务", isStandalone: standalone, canQuery: configured
+            loginIssue: configured ? nil : issue, isStandalone: standalone, canQuery: configured
         )
         let model = AppModel(
             bootstrap: { services },

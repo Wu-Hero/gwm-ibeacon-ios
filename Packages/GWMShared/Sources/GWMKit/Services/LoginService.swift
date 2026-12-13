@@ -64,6 +64,7 @@ public struct LoginService: Sendable {
         phone: String,
         context: AccountRequestContext = AccountRequestContext()
     ) async throws {
+        guard !phone.isEmpty else { throw LoginFailure.invalidCredential("phone") }
         let body = try Self.encode(CodeBody(flag: "LOGIN", phone: phone))
         let response = try await send(path: Self.sendCodePath, body: body, context: context)
         guard response.isAccepted else {

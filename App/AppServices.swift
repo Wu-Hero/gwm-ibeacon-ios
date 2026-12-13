@@ -9,6 +9,7 @@ import UIKit
 struct AppServices {
     typealias PollHandler = @MainActor @Sendable (PollEvent) -> Void
 
+    let canRequestCode: Bool
     let canLogin: Bool
     let canControl: Bool
     var current: @MainActor () async throws -> VehicleScreen
@@ -41,10 +42,11 @@ struct AppServices {
             return runtime
         }
         return Self(
+            canRequestCode: access.canRequestCode,
             canLogin: runtime?.canLogin == true,
             canControl: runtime?.canControl == true,
             current: { try await access.observations.current() },
-            requestCode: { try await online().service.requestCode(phone: $0) },
+            requestCode: { try await access.requestCode(phone: $0) },
             login: { try await online().login(phone: $0, code: $1) },
             loadVehicles: { try await online().service.loadVehicles() },
             select: { try await online().service.select(vin: $0, from: $1) },

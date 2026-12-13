@@ -80,10 +80,11 @@ public struct VehicleService: Sendable {
         self.clock = clock
     }
 
+    var loginService: LoginService? { loginFlow?.service }
+
     public func requestCode(phone: String) async throws {
-        guard let loginFlow else { throw VehicleServiceFailure.missingConfiguration("account") }
-        guard !phone.isEmpty else { throw LoginFailure.invalidCredential("phone") }
-        try await loginFlow.service.requestCode(phone: phone)
+        guard let loginService else { throw VehicleServiceFailure.missingConfiguration("account") }
+        try await loginService.requestCode(phone: phone)
     }
 
     public func login(phone: String, code: String, deviceToken: String) async throws -> VehicleChoices {

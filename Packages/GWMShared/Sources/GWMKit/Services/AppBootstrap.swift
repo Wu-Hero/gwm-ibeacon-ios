@@ -63,8 +63,8 @@ struct RuntimeConfiguration: Sendable {
 
     var loginIssue: String? {
         if account == nil { return "此安装包缺少短信服务参数，暂时无法获取验证码。" }
-        if signing == nil { return "此安装包缺少车辆查询服务参数，暂时无法完成登录。" }
-        if deviceToken == nil { return "此安装包缺少登录所需的设备参数。" }
+        if signing == nil { return "此安装包缺少车辆查询服务参数，收到验证码后也无法完成登录。" }
+        if deviceToken == nil { return "此安装包缺少设备令牌，收到验证码后也无法完成登录。" }
         return nil
     }
 }
@@ -74,7 +74,14 @@ public struct ApplicationAccess: Sendable {
     public let runtime: VehicleRuntime?
     public let observations: VehicleObservationService
     public let loginIssue: String?
+    fileprivate let sms: LoginService?
+    public var canRequestCode: Bool { sms != nil }
     public var isStandalone: Bool { observations.store.db.layout.isStandalone }
+
+    public func requestCode(phone: String) async throws {
+        guard let sms else { throw BootstrapFailure.configuration }
+        try await sms.requestCode(phone: phone)
+    }
 
     public func signOut() async throws {
         let store = SessionStore(layout: observations.store.db.layout)
@@ -96,14 +103,21 @@ public enum AppBootstrap {
     static func application(config: RuntimeConfiguration, db: AtomicJSONStore,
                             transport: any HTTPTransporting) async throws -> ApplicationAccess {
         if config.signing == nil {
-            _ = try install(.app, db: db)
+            let device = try install(.app, db: db)
             let lifecycle = SessionIdentityService(store: SessionStore(layout: db.layout))
             _ = try await lifecycle.restore()
+            // SMS delivery uses only the account gateway and this installation's identity.
+            let sms = config.account.map { credentials in
+                let traced = DiagnosticTransport(base: transport, layout: db.layout, clock: { Date() })
+                return LoginService(client: AccountGatewayClient(transport: traced, credentials: credentials,
+                                                                deviceId: { device }))
+            }
             return ApplicationAccess(runtime: nil, observations: VehicleObservationService(layout: db.layout),
-                                     loginIssue: config.loginIssue)
+                                     loginIssue: config.loginIssue, sms: sms)
         }
         let runtime = try await prepare(.app, config: config, db: db, transport: transport)
-        return ApplicationAccess(runtime: runtime, observations: runtime.observations, loginIssue: config.loginIssue)
+        return ApplicationAccess(runtime: runtime, observations: runtime.observations,
+                                 loginIssue: config.loginIssue, sms: runtime.service.loginService)
     }
 
     private static func configuration() throws -> RuntimeConfiguration {
@@ -167,7 +181,7 @@ public enum AppBootstrap {
             let observations = VehicleObservationService(layout: db.layout, clock: clock)
             return VehicleRuntime(
                 service: service, role: role,
-                canLogin: role == .app && config.account != nil && config.deviceToken != nil,
+                canLogin: role == .app && config.loginIssue == nil,
                 canControl: config.control != nil, observations: observations,
                 polling: PollingCoordinator(service: service, observations: observations),
                 deviceToken: role == .app ? config.deviceToken : nil, clock: clock
