@@ -28,11 +28,11 @@ struct SettingsView: View {
                 }
                 .disabled(!model.available)
             }
-            Section {
+            Section("外观与组件") {
                 NavigationLink {
                     WidgetSettingsView(model: model, screen: screen, identity: identity)
                 } label: {
-                    row("桌面小组件", model.isStandalone ? "独立模式 · 共享不可用" : widgetStatus,
+                    row("桌面小组件", model.isStandalone ? "独立模式 · 共享需启用 App Group" : widgetStatus,
                         "rectangle.grid.2x2.fill", .purple)
                 }
                 NavigationLink {
@@ -40,12 +40,6 @@ struct SettingsView: View {
                 } label: {
                     row("车辆图片与定位图标", "自定义车辆外观和地图标记", "photo.fill", .blue)
                 }.disabled(model.runtime == nil)
-            } header: {
-                Text("外观与组件")
-            } footer: {
-                if model.isStandalone {
-                    Text("当前为独立模式。小组件需要主 App 与扩展使用相同的 App Group。")
-                }
             }
             Section("记录与支持") {
                 NavigationLink {
@@ -70,7 +64,7 @@ struct SettingsView: View {
         }
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
-        .listSectionSpacing(14)
+        .listSectionSpacing(8)
         .contentMargins(.bottom, 14, for: .scrollContent)
     }
 
