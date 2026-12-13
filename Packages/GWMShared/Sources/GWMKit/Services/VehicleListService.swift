@@ -39,6 +39,7 @@ public struct VehicleListService: Sendable {
     public func fetch(context: AccountRequestContext) async throws -> [VehicleSummary] {
         var attempt = 0
         while true {
+            try Task.checkCancellation()
             attempt += 1
             let response: AccountRawResponse
             do {
@@ -73,24 +74,28 @@ public struct VehicleListService: Sendable {
               let array = object["acquireVehiclesList"]?.arrayValue else {
             throw VehicleListFailure.invalidResponse
         }
-        return array.compactMap { element in
+        var vehicles: [VehicleSummary] = []
+        for element in array {
             guard let row = element.objectValue,
-                  let vin = row["vin"]?.stringValue?
-                      .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !vin.isEmpty else {
-                return nil
-            }
+                  let raw = row["vin"]?.stringValue,
+                  let vin = VehicleIdentity.normalizedVIN(raw) else { continue }
             var isDefault = false
             if case let .bool(flag) = row["defaultVehicle"] {
                 isDefault = flag
             }
-            return VehicleSummary(
+            if let index = vehicles.firstIndex(where: { $0.vin == vin }) {
+                vehicles[index].isDefault = vehicles[index].isDefault || isDefault
+                continue
+            }
+            vehicles.append(VehicleSummary(
                 vin: vin,
                 isDefault: isDefault,
                 licenseNumber: row["licenseNumber"]?.stringValue,
                 modelName: row["commonModelName"]?.stringValue,
                 bleMacAddress: row["bleMacAddress"]?.stringValue
-            )
+            ))
         }
+        guard array.isEmpty || !vehicles.isEmpty else { throw VehicleListFailure.invalidResponse }
+        return vehicles
     }
 }

@@ -39,20 +39,18 @@ final class SessionIdentityServiceTests: XCTestCase {
 
     private func makeService(
         epochs: [String],
-        store: SessionStore,
-        projectionStore: ProjectionStore? = nil
+        store: SessionStore
     ) -> SessionIdentityService {
         let sequence = EpochSequence(epochs)
         let fixedNow = now
         return SessionIdentityService(
             store: store,
-            projectionStore: projectionStore,
             clock: { fixedNow },
             epochGenerator: { sequence.next() }
         )
     }
 
-    private func draft(accessToken: String = "AT-1", vin: String? = "VIN1") -> SessionDraft {
+    private func draft(accessToken: String = "AT-1", vin: String? = Fixture.vin) -> SessionDraft {
         SessionDraft(
             ssoId: "SSO-1",
             phone: "13800000000",
@@ -67,7 +65,8 @@ final class SessionIdentityServiceTests: XCTestCase {
 
     func testFirstLoginCreatesGenerationAndRevisionOne() async throws {
         let store = makeStore()
-        let session = try await makeService(epochs: ["EPOCH-A"], store: store).establish(draft())
+        let service = makeService(epochs: ["EPOCH-A"], store: store)
+        let session = try await service.establish(draft(), attempt: store.beginLogin())
 
         XCTAssertEqual(session.identityEpoch, "EPOCH-A")
         XCTAssertEqual(session.sessionRevision, 1)
@@ -80,9 +79,9 @@ final class SessionIdentityServiceTests: XCTestCase {
 
     func testRepeatedLoginMintsANewGenerationAndKeepsDeviceId() async throws {
         let store = makeStore()
-        _ = try await makeService(epochs: ["EPOCH-A"], store: store).establish(draft())
+        _ = try await makeService(epochs: ["EPOCH-A"], store: store).establish(draft(), attempt: store.beginLogin())
         let second = try await makeService(epochs: ["EPOCH-B"], store: store)
-            .establish(SessionDraft(accessToken: "AT-2", deviceId: ""))
+            .establish(SessionDraft(accessToken: "AT-2", deviceId: ""), attempt: store.beginLogin())
 
         XCTAssertEqual(second.identityEpoch, "EPOCH-B")
         XCTAssertEqual(second.sessionRevision, 2)
@@ -93,36 +92,51 @@ final class SessionIdentityServiceTests: XCTestCase {
     func testSwitchActiveVINMintsNewGenerationAndClearsProjection() async throws {
         let store = makeStore()
         let projectionStore = ProjectionStore(layout: StorageLayout(root: root))
-        let service = makeService(epochs: ["EPOCH-A", "EPOCH-B"], store: store, projectionStore: projectionStore)
-        try await service.establish(draft())
+        let service = makeService(epochs: ["EPOCH-A", "EPOCH-B", "EPOCH-C"], store: store)
+        let first = try await service.establish(draft(), attempt: store.beginLogin())
+        let identity = try XCTUnwrap(first.vehicleIdentity)
+        var withSecurity = first
+        withSecurity.securityToken = "old-car"
+        withSecurity.securityTokenExpiresAt = 2_000_000_000
+        try store.seed(withSecurity)
+        let ledger = CommandLedgerStore(layout: StorageLayout(root: root))
+        try ledger.update(identity: identity, nowMs: now.gwmMilliseconds) { state, _ in
+            state.observed = WidgetProjection(version: 0, generatedAtMs: 1, identity: identity, locked: true)
+        }
+        XCTAssertEqual(try projectionStore.load()?.locked, true)
 
-        let identity = ProjectionIdentity(vin: "VIN1", ssoId: "SSO-1")
-        XCTAssertTrue(try projectionStore.save(
-            WidgetProjection(version: 1, generatedAtMs: 1, identity: identity, locked: true),
-            expectedIdentity: identity
-        ))
-
-        let switched = try await service.switchActiveVIN(to: "VIN2")
+        let switched = try await service.switchActiveVIN(to: Fixture.otherVIN, expectedEpoch: first.identityEpoch)
+        XCTAssertTrue(switched.securityToken.isEmpty)
+        XCTAssertNil(switched.securityTokenExpiresAt)
         XCTAssertEqual(switched.identityEpoch, "EPOCH-B")
         XCTAssertEqual(switched.sessionRevision, 2)
-        XCTAssertEqual(switched.vin, "VIN2")
+        XCTAssertEqual(switched.vin, Fixture.otherVIN)
         XCTAssertNil(try projectionStore.load())
 
-        let unchanged = try await service.switchActiveVIN(to: "VIN2")
+        let unchanged = try await service.switchActiveVIN(to: Fixture.otherVIN + "  ", expectedEpoch: switched.identityEpoch)
         XCTAssertEqual(unchanged.identityEpoch, "EPOCH-B")
         XCTAssertEqual(unchanged.sessionRevision, 2)
+        let back = try await service.switchActiveVIN(to: Fixture.vin, expectedEpoch: switched.identityEpoch)
+        XCTAssertEqual(back.identityEpoch, "EPOCH-C")
+        let stale = WidgetProjection(version: 99, generatedAtMs: 1, identity: identity, locked: true)
+        XCTAssertThrowsError(try ledger.update(identity: identity, nowMs: now.gwmMilliseconds) { state, _ in
+            state.observed = stale
+        })
+        try store.db.save(stale, to: ProjectionStore.fileName)
+        XCTAssertNil(try projectionStore.load())
     }
 
     func testSignOutWritesCredentialFreeBarrier() async throws {
         let store = makeStore()
         let projectionStore = ProjectionStore(layout: StorageLayout(root: root))
-        let service = makeService(epochs: ["EPOCH-A", "EPOCH-OUT"], store: store, projectionStore: projectionStore)
-        try await service.establish(draft())
-        let identity = ProjectionIdentity(vin: "VIN1", ssoId: "SSO-1")
-        try projectionStore.save(
-            WidgetProjection(version: 1, generatedAtMs: 1, identity: identity, locked: true),
-            expectedIdentity: identity
-        )
+        let service = makeService(epochs: ["EPOCH-A", "EPOCH-OUT"], store: store)
+        let session = try await service.establish(draft(), attempt: store.beginLogin())
+        let identity = try XCTUnwrap(session.vehicleIdentity)
+        let ledger = CommandLedgerStore(layout: StorageLayout(root: root))
+        try ledger.update(identity: identity, nowMs: now.gwmMilliseconds) { state, _ in
+            state.observed = WidgetProjection(version: 0, generatedAtMs: 1, identity: identity, locked: true)
+        }
+        XCTAssertEqual(try projectionStore.load()?.locked, true)
 
         let barrier = try await service.signOut()
 
@@ -155,8 +169,9 @@ final class SessionIdentityServiceTests: XCTestCase {
     func testEstablishedSessionRejectsInvalidDraft() async throws {
         let store = makeStore()
         do {
-            _ = try await makeService(epochs: ["EPOCH-A"], store: store)
-                .establish(SessionDraft(accessToken: "", deviceId: "device-id"))
+            try await makeService(epochs: ["EPOCH-A"], store: store).establish(
+                draft(accessToken: ""), attempt: store.beginLogin()
+            )
             XCTFail("an empty access token must be rejected")
         } catch let failure as SessionIdentityFailure {
             XCTAssertEqual(failure, .invalidDraft("accessToken"))
@@ -167,7 +182,7 @@ final class SessionIdentityServiceTests: XCTestCase {
     func testCoordinatorRefusesToRefreshAfterSignOut() async throws {
         let store = makeStore()
         let identity = makeService(epochs: ["EPOCH-A", "EPOCH-OUT"], store: store)
-        try await identity.establish(draft())
+        try await identity.establish(draft(), attempt: store.beginLogin())
         try await identity.signOut()
 
         let transport = ScriptedTransportForIdentityTests()

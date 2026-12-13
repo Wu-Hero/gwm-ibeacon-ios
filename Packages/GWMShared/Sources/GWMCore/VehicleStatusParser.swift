@@ -24,12 +24,20 @@ public enum VehicleStatusParser {
     }
 
     /// Entry point for callers that already decoded the gateway envelope.
-    public static func parse(payload: JSONValue?, code: String?) -> VehicleStatusParseResult {
+    public static func parse(payload: JSONValue?, code: String?, expectedVIN: String? = nil) -> VehicleStatusParseResult {
         guard var payload = payload?.decodedJSONValue?.objectValue else {
             return VehicleStatusParseResult(code: code, snapshot: nil, issue: "missing-data")
         }
 
-        if let nested = payload["vehicleStatusInfo"]?.decodedJSONValue?.objectValue {
+        let nested = payload["vehicleStatusInfo"]?.decodedJSONValue?.objectValue
+        if let expectedVIN {
+            for field in [payload["vin"], nested?["vin"]].compactMap({ $0 }) {
+                guard let vin = field.stringValue, VehicleIdentity.normalizedVIN(vin) == expectedVIN else {
+                    return VehicleStatusParseResult(code: code, snapshot: nil, issue: "vehicle-mismatch")
+                }
+            }
+        }
+        if let nested {
             // Root-level location/acquisition fields stay alongside status.
             var merged = payload
             merged.removeValue(forKey: "vehicleStatusInfo")
@@ -74,7 +82,7 @@ public enum VehicleStatusParser {
         case let .string(text):
             return text
         case let .number(number):
-            return String(Int(number))
+            return Int(exactly: number).map { String($0) }
         default:
             return nil
         }
@@ -82,11 +90,11 @@ public enum VehicleStatusParser {
 
     private static func int64(_ value: JSONValue?) -> Int64? {
         guard let number = UnitNumber.double(from: value) else { return nil }
-        return Int64(number)
+        return Int64(exactly: number)
     }
 
     private static func lockState(_ value: JSONValue?) -> Bool? {
-        guard let number = UnitNumber.int(from: value) else { return nil }
+        guard let number = UnitNumber.double(from: value) else { return nil }
         switch number {
         case 0: return true
         case 1: return false
@@ -95,7 +103,7 @@ public enum VehicleStatusParser {
     }
 
     private static func onOff(_ value: JSONValue?) -> Bool? {
-        guard let number = UnitNumber.int(from: value) else { return nil }
+        guard let number = UnitNumber.double(from: value) else { return nil }
         switch number {
         case 0: return false
         case 1: return true

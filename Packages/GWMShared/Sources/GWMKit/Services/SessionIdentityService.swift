@@ -1,30 +1,24 @@
 import Foundation
 import GWMCore
 
-/// The account-level facts a login produces. Vehicle-scoped state is not part
-/// of it: `securityToken` is fetched on demand by `SessionCoordinator`.
 public struct SessionDraft: Sendable, Equatable {
     public var ssoId: String?
     public var phone: String?
     public var accessToken: String
-    /// Seconds since the epoch; derived from the JWT `exp` when omitted.
     public var accessTokenExpiresAt: Int64?
     public var ssoToken: String?
     public var ptToken: String?
     public var vin: String?
     public var deviceId: String
     public var deviceToken: String?
+    public var gToken: String?
+    public var beanId: String?
 
     public init(
-        ssoId: String? = nil,
-        phone: String? = nil,
-        accessToken: String,
-        accessTokenExpiresAt: Int64? = nil,
-        ssoToken: String? = nil,
-        ptToken: String? = nil,
-        vin: String? = nil,
-        deviceId: String,
-        deviceToken: String? = nil
+        ssoId: String? = nil, phone: String? = nil, accessToken: String,
+        accessTokenExpiresAt: Int64? = nil, ssoToken: String? = nil, ptToken: String? = nil,
+        vin: String? = nil, deviceId: String, deviceToken: String? = nil,
+        gToken: String? = nil, beanId: String? = nil
     ) {
         self.ssoId = ssoId
         self.phone = phone
@@ -35,127 +29,113 @@ public struct SessionDraft: Sendable, Equatable {
         self.vin = vin
         self.deviceId = deviceId
         self.deviceToken = deviceToken
+        self.gToken = gToken
+        self.beanId = beanId
     }
 }
 
 public enum SessionIdentityFailure: Error, Sendable, Equatable {
     case notSignedIn
     case invalidDraft(String)
+    case stale
 }
 
-/// Owns the identity lifecycle: login, active-VIN change and the logout
-/// barrier. Every transition mints a new `identityEpoch`, so a late writer from
-/// the previous generation is always rejected (§5.3).
 public actor SessionIdentityService {
     private let store: SessionStore
-    private let projectionStore: ProjectionStore?
     private let clock: @Sendable () -> Date
     private let newEpoch: @Sendable () -> String
 
     public init(
         store: SessionStore,
-        projectionStore: ProjectionStore? = nil,
         clock: @escaping @Sendable () -> Date = { Date() },
         epochGenerator: @escaping @Sendable () -> String = { UUID().uuidString }
     ) {
         self.store = store
-        self.projectionStore = projectionStore
         self.clock = clock
         self.newEpoch = epochGenerator
     }
 
-    /// A login always starts a new generation, including a repeat login of the
-    /// same account and an A → B → A switch.
     @discardableResult
-    public func establish(_ draft: SessionDraft) throws -> SessionFile {
-        guard !draft.accessToken.isEmpty else {
-            throw SessionIdentityFailure.invalidDraft("accessToken")
+    func establish(_ draft: SessionDraft, attempt: LoginAttempt) throws -> SessionFile {
+        guard !draft.accessToken.isEmpty else { throw SessionIdentityFailure.invalidDraft("accessToken") }
+        return try store.db.transaction { files in
+            let previous = try files.session()
+            guard try files.load(LoginAttempt.self, from: LoginAttempt.file) == attempt,
+                  previous?.identityEpoch == attempt.epoch, previous?.sessionRevision == attempt.revision else {
+                throw SessionIdentityFailure.stale
+            }
+            let device = draft.deviceId.isEmpty ? previous?.deviceId ?? "" : draft.deviceId
+            guard !device.isEmpty else { throw SessionIdentityFailure.invalidDraft("deviceId") }
+            let vin = draft.vin.flatMap(VehicleIdentity.normalizedVIN)
+            if draft.vin != nil && vin == nil { throw SessionIdentityFailure.invalidDraft("vin") }
+            let session = SessionFile(
+                identityEpoch: newEpoch(), sessionRevision: (previous?.sessionRevision ?? 0) + 1,
+                ssoId: draft.ssoId, phone: draft.phone, accessToken: draft.accessToken,
+                accessTokenExpiresAt: draft.accessTokenExpiresAt ?? JWT.expiration(draft.accessToken).map {
+                    Int64($0.timeIntervalSince1970.rounded())
+                },
+                ssoToken: draft.ssoToken, ptToken: draft.ptToken, deviceToken: draft.deviceToken,
+                gToken: draft.gToken, beanId: draft.beanId, deviceId: device, vin: vin,
+                updatedAtMs: clock().gwmMilliseconds
+            )
+            try Task.checkCancellation()
+            guard try files.commit(session, replacing: previous, rotate: true) else { throw SessionIdentityFailure.stale }
+            return session
         }
-        let existing = try store.load()
-        let deviceId = draft.deviceId.isEmpty ? (existing?.deviceId ?? "") : draft.deviceId
-        guard !deviceId.isEmpty else {
-            throw SessionIdentityFailure.invalidDraft("deviceId")
-        }
-        let now = clock()
-        let session = SessionFile(
-            identityEpoch: newEpoch(),
-            sessionRevision: (existing?.sessionRevision ?? 0) + 1,
-            status: .active,
-            ssoId: draft.ssoId,
-            phone: draft.phone,
-            accessToken: draft.accessToken,
-            accessTokenExpiresAt: draft.accessTokenExpiresAt
-                ?? Self.expirySeconds(of: draft.accessToken),
-            securityToken: "",
-            securityTokenExpiresAt: nil,
-            ssoToken: draft.ssoToken,
-            ptToken: draft.ptToken,
-            deviceToken: draft.deviceToken,
-            deviceId: deviceId,
-            vin: draft.vin,
-            updatedAtMs: Self.milliseconds(now)
-        )
-        try store.save(session)
-        return session
     }
 
-    /// Changing the active vehicle also starts a new generation and drops the
-    /// vehicle-scoped cache; the account is untouched. Selecting the same VIN
-    /// is a no-op so a picker refresh does not churn the generation.
-    @discardableResult
-    public func switchActiveVIN(to vin: String) throws -> SessionFile {
-        guard let current = try store.load(), current.status == .active else {
-            throw SessionIdentityFailure.notSignedIn
+    /// Legacy credentials get a new generation. A vehicle-scoped credential without an
+    /// owner and any old projections are discarded during the transition.
+    func restore() throws -> SessionFile? {
+        try store.db.transaction { files in
+            guard let current = try files.session(), current.isActive else { return nil }
+            let vin = current.vin.flatMap(VehicleIdentity.normalizedVIN)
+            if !current.identityEpoch.isEmpty, current.vin == vin { return current }
+            return try changeVehicle(vin, current: current, files: files)
         }
-        guard current.vin != vin else { return current }
+    }
 
+    @discardableResult
+    func switchActiveVIN(to raw: String?, expectedEpoch: String) throws -> SessionFile {
+        let vin = raw.flatMap(VehicleIdentity.normalizedVIN)
+        if raw != nil && vin == nil { throw SessionIdentityFailure.invalidDraft("vin") }
+        return try store.db.transaction { files in
+            try Task.checkCancellation()
+            guard let current = try files.session(), current.isActive else { throw SessionIdentityFailure.notSignedIn }
+            guard current.identityEpoch == expectedEpoch else { throw SessionIdentityFailure.stale }
+            if current.vin == vin { return current }
+            return try changeVehicle(vin, current: current, files: files)
+        }
+    }
+
+    private func changeVehicle(_ vin: String?, current: SessionFile, files: AtomicJSONStore) throws -> SessionFile {
         var updated = current
         updated.identityEpoch = newEpoch()
-        updated.sessionRevision = current.sessionRevision + 1
+        updated.sessionRevision += 1
         updated.vin = vin
-        updated.updatedAtMs = Self.milliseconds(clock())
-        try store.save(updated)
-        try? projectionStore?.clear()
+        updated.securityToken = ""
+        updated.securityTokenExpiresAt = nil
+        updated.securityRefreshBlockedUntilMs = nil
+        updated.updatedAtMs = clock().gwmMilliseconds
+        guard try files.commit(updated, replacing: current, rotate: true) else { throw SessionIdentityFailure.stale }
         return updated
     }
 
-    /// Writes the `signedOut` barrier with a new generation and no credentials.
-    /// The write happens first: if it throws, the caller must not report the
-    /// logout as persisted.
     @discardableResult
     public func signOut() throws -> SessionFile {
-        guard let current = try store.load() else {
-            throw SessionIdentityFailure.notSignedIn
+        try store.db.transaction { files in
+            let current = try files.session()
+            let pending = FileManager.default.fileExists(atPath: files.layout.url(LoginAttempt.file).path)
+            if !pending {
+                guard let current else { throw SessionIdentityFailure.notSignedIn }
+                if current.status == .signedOut { return current }
+            }
+            let barrier = SessionFile(
+                identityEpoch: newEpoch(), sessionRevision: (current?.sessionRevision ?? 0) + 1,
+                status: .signedOut, deviceId: current?.deviceId ?? "", updatedAtMs: clock().gwmMilliseconds
+            )
+            guard try files.commit(barrier, replacing: current, rotate: true) else { throw SessionIdentityFailure.stale }
+            return barrier
         }
-        guard current.status == .active else { return current }
-
-        var barrier = current
-        barrier.identityEpoch = newEpoch()
-        barrier.sessionRevision = current.sessionRevision + 1
-        barrier.status = .signedOut
-        barrier.ssoId = nil
-        barrier.phone = nil
-        barrier.accessToken = ""
-        barrier.accessTokenExpiresAt = nil
-        barrier.securityToken = ""
-        barrier.securityTokenExpiresAt = nil
-        barrier.ssoToken = nil
-        barrier.ptToken = nil
-        barrier.vin = nil
-        barrier.accessRefreshBlockedUntilMs = nil
-        barrier.securityRefreshBlockedUntilMs = nil
-        barrier.updatedAtMs = Self.milliseconds(clock())
-        try store.save(barrier)
-        try? projectionStore?.clear()
-        return barrier
-    }
-
-    private static func expirySeconds(of token: String) -> Int64? {
-        guard let expiration = JWT.expiration(token) else { return nil }
-        return Int64(expiration.timeIntervalSince1970.rounded())
-    }
-
-    private static func milliseconds(_ date: Date) -> Int64 {
-        Int64((date.timeIntervalSince1970 * 1000).rounded())
     }
 }

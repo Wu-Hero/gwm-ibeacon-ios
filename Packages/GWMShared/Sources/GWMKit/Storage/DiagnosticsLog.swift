@@ -1,4 +1,5 @@
 import Foundation
+import GWMCore
 
 public struct DiagnosticEvent: Codable, Sendable, Equatable {
     public var ts: Int64
@@ -10,6 +11,7 @@ public struct DiagnosticEvent: Codable, Sendable, Equatable {
     public var outcome: String
     public var changed: Bool?
     public var version: Int?
+    public var operationID: UUID?
 
     public init(
         ts: Int64,
@@ -20,7 +22,8 @@ public struct DiagnosticEvent: Codable, Sendable, Equatable {
         latencyMs: Int? = nil,
         outcome: String,
         changed: Bool? = nil,
-        version: Int? = nil
+        version: Int? = nil,
+        operationID: UUID? = nil
     ) {
         self.ts = ts
         self.kind = kind
@@ -31,6 +34,7 @@ public struct DiagnosticEvent: Codable, Sendable, Equatable {
         self.outcome = outcome
         self.changed = changed
         self.version = version
+        self.operationID = operationID
     }
 }
 
@@ -68,6 +72,12 @@ public struct DiagnosticsLog: Sendable {
 
     public func append(_ event: DiagnosticEvent) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try withFileLock(directory.appendingPathComponent(".diagnostics.lock")) {
+            try appendLocked(event)
+        }
+    }
+
+    private func appendLocked(_ event: DiagnosticEvent) throws {
         let url = fileURL(for: now())
         let line = try JSONEncoder().encode(event)
         var data = line
@@ -90,6 +100,12 @@ public struct DiagnosticsLog: Sendable {
 
     public func prune(maxAge: TimeInterval = 24 * 3600, maxBytes: Int = 20 * 1024 * 1024) throws {
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        try withFileLock(directory.appendingPathComponent(".diagnostics.lock")) {
+            try pruneLocked(maxAge: maxAge, maxBytes: maxBytes)
+        }
+    }
+
+    private func pruneLocked(maxAge: TimeInterval, maxBytes: Int) throws {
         let files = try FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
@@ -114,5 +130,35 @@ public struct DiagnosticsLog: Sendable {
             try? FileManager.default.removeItem(at: file.url)
             total -= file.size
         }
+    }
+}
+
+enum CommandEvent: String {
+    case admitted, dispatch, receipt, receiptUnavailable, cancelWriteFailed
+    case readStarted, readFailed, readReturned, finished
+}
+
+extension CommandLedgerStore {
+    /// Restrict diagnostic values to a UUID and closed enums. Never copy payloads,
+    /// vehicle identity, credentials, transport errors or server descriptions.
+    func log(_ entry: CommandLedgerEntry, event: CommandEvent, nowMs: Int64) {
+        guard let id = UUID(uuidString: entry.id), let source = entry.source else { return }
+        log(id: id, source: source, event: event, phase: entry.phase, nowMs: nowMs)
+    }
+
+    func log(_ operation: VehicleOperation, event: CommandEvent, phase: WidgetProjection.Phase, nowMs: Int64) {
+        log(id: operation.id, source: operation.source, event: event, phase: phase, nowMs: nowMs)
+    }
+
+    private func log(
+        id: UUID, source: CommandLedgerEntry.Source, event: CommandEvent,
+        phase: WidgetProjection.Phase, nowMs: Int64
+    ) {
+        let log = DiagnosticsLog(layout: db.layout, now: { Date(timeIntervalSince1970: Double(nowMs) / 1000) })
+        try? log.append(DiagnosticEvent(
+            ts: nowMs, kind: event.rawValue, source: source.rawValue,
+            outcome: phase.rawValue, operationID: id
+        ))
+        if event == .finished { try? log.prune() }
     }
 }

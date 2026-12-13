@@ -17,7 +17,7 @@ public enum UnitNumber {
 
     public static func int(from value: JSONValue?) -> Int? {
         guard let number = double(from: value) else { return nil }
-        return Int(number.rounded())
+        return Int(exactly: number.rounded())
     }
 
     public static func double(from text: String) -> Double? {

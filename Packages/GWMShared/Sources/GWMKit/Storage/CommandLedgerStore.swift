@@ -1,0 +1,134 @@
+import Foundation
+import GWMCore
+
+/// The shared source of truth. Projection files are replaceable caches.
+public struct CommandLedger: Codable, Sendable, Equatable {
+    public var schemaVersion = 2
+    public var identity: ProjectionIdentity?
+    public var version = 0
+    public var lastStartMs: Int64?
+    public var entries: [CommandLedgerEntry] = []
+    var observed: WidgetProjection?
+
+    init(identity: ProjectionIdentity? = nil, lastStartMs: Int64? = nil) {
+        self.identity = identity
+        self.lastStartMs = lastStartMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, identity, version, lastStartMs, entries, observed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let schema = try values.decode(Int.self, forKey: .schemaVersion)
+        guard schema == 1 || schema == 2 else { throw StorageError.corruptedFile(CommandLedgerStore.fileName) }
+        // v1 had neither a verified owner nor a dispatch clock.
+        guard schema == 2 else { return }
+        version = try values.decode(Int.self, forKey: .version)
+        identity = try values.decodeIfPresent(ProjectionIdentity.self, forKey: .identity)
+        lastStartMs = try values.decodeIfPresent(Int64.self, forKey: .lastStartMs)
+        entries = try values.decode([CommandLedgerEntry].self, forKey: .entries)
+        observed = try values.decodeIfPresent(WidgetProjection.self, forKey: .observed)
+        // After logout the only retained value may be the global send time.
+        guard version >= 0, version < Int.max, (lastStartMs ?? 0) >= 0,
+              identity != nil || (entries.isEmpty && observed == nil) else {
+            throw StorageError.corruptedFile(CommandLedgerStore.fileName)
+        }
+    }
+
+    func active(resource: CommandLedgerEntry.Resource, nowMs: Int64) -> CommandLedgerEntry? {
+        entries.last { $0.resource == resource && $0.isOpen && ($0.deadlineMs ?? 0) > nowMs }
+    }
+
+    mutating func trim(nowMs: Int64) {
+        let cutoff = entries.count - 50
+        guard cutoff > 0 else { return }
+        // Also keep recent tombstones until their originating operation can no longer be admitted.
+        entries = entries.enumerated().compactMap { index, entry in
+            index >= cutoff || entry.isOpen || (entry.deadlineMs ?? 0) > nowMs ? entry : nil
+        }
+    }
+}
+
+extension AtomicJSONStore {
+    func ledger(for identity: ProjectionIdentity) throws -> CommandLedger {
+        let saved = try load(CommandLedger.self, from: CommandLedgerStore.fileName)
+        guard var current = saved, current.identity?.matches(identity) == true else {
+            return CommandLedger(identity: identity, lastStartMs: saved?.lastStartMs)
+        }
+        current.entries.removeAll { $0.identity?.matches(identity) != true || $0.deadlineMs == nil }
+        if current.observed?.identity.matches(identity) != true { current.observed = nil }
+        return current
+    }
+}
+
+public struct CommandLedgerStore: Sendable {
+    public static let fileName = "command-ledger.json"
+    let db: AtomicJSONStore
+
+    init(db: AtomicJSONStore) { self.db = db }
+
+    public init(layout: StorageLayout) { db = AtomicJSONStore(layout: layout) }
+
+    public func load() throws -> CommandLedger {
+        try db.transaction { files in
+            guard let identity = try files.session()?.vehicleIdentity else { return CommandLedger() }
+            return try files.ledger(for: identity)
+        }
+    }
+
+    /// All writers mutate the latest record under one lock. No caller can replace a
+    /// complete ledger from an earlier read. Authoritative writes precede cache writes.
+    @discardableResult
+    func update<T>(
+        identity: ProjectionIdentity, nowMs: Int64,
+        _ body: (inout CommandLedger, SessionFile) throws -> T
+    ) throws -> T {
+        try updateAndProject(identity: identity, nowMs: nowMs, body).0
+    }
+
+    func projection(identity: ProjectionIdentity, nowMs: Int64) throws -> WidgetProjection? {
+        try updateAndProject(identity: identity, nowMs: nowMs) { _, _ in () }.1
+    }
+
+    func updateAndProject<T>(
+        identity: ProjectionIdentity, nowMs: Int64,
+        _ body: (inout CommandLedger, SessionFile) throws -> T
+    ) throws -> (T, WidgetProjection?) {
+        var events: [(CommandLedgerEntry, CommandEvent)] = []
+        let committed = try db.transaction { files -> (T, WidgetProjection?) in
+            guard let session = try files.session(), session.vehicleIdentity?.matches(identity) == true else {
+                throw SessionIdentityFailure.stale
+            }
+            var ledger = try files.ledger(for: identity)
+            let before = ledger
+            CommandReconciler.advance(&ledger, nowMs: nowMs)
+            let result = try body(&ledger, session)
+            if before != ledger {
+                for entry in ledger.entries {
+                    let previous = before.entries.first { $0.id == entry.id }
+                    guard previous != entry else { continue }
+                    if previous == nil { events.append((entry, .admitted)) }
+                    if previous?.sentAtMs == nil, entry.sentAtMs != nil { events.append((entry, .dispatch)) }
+                    if previous?.receiptAtMs == nil, entry.receiptAtMs != nil { events.append((entry, .receipt)) }
+                    if previous?.settledAtMs == nil, entry.settledAtMs != nil { events.append((entry, .finished)) }
+                }
+                ledger.trim(nowMs: nowMs)
+                ledger.version += 1
+                try files.save(ledger, to: Self.fileName)
+            }
+            let projection = ProjectionBuilder.build(ledger, nowMs: nowMs)
+            if let projection {
+                // A cache write is recoverable. Never fail a durable dispatch because of it.
+                let cached = try? files.load(WidgetProjection.self, from: ProjectionStore.fileName)
+                if cached?.identity != identity || cached?.version != projection.version {
+                    try? files.save(projection, to: ProjectionStore.fileName)
+                }
+            }
+            return (result, projection)
+        }
+        for (entry, event) in events { log(entry, event: event, nowMs: nowMs) }
+        return committed
+    }
+}

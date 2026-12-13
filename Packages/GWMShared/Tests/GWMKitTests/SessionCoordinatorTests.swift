@@ -89,7 +89,7 @@ final class SessionCoordinatorTests: XCTestCase {
 
     func testSecurityRefreshCommitsNewTokenAndRevision() async throws {
         let store = makeStore()
-        try store.save(makeSession())
+        try store.seed(makeSession())
         let transport = ScriptedTransport { _ in (200, #"{"code":"000000","data":"SEC-NEW"}"#) }
         let coordinator = makeCoordinator(transport, store: store)
 
@@ -109,7 +109,7 @@ final class SessionCoordinatorTests: XCTestCase {
         var session = makeSession()
         session.securityToken = ""
         session.securityTokenExpiresAt = nil
-        try store.save(session)
+        try store.seed(session)
         let transport = ScriptedTransport { _ in (200, #"{"code":"000000","data":"SEC-FIRST"}"#) }
 
         let outcome = try await makeCoordinator(transport, store: store)
@@ -121,7 +121,7 @@ final class SessionCoordinatorTests: XCTestCase {
 
     func testNoRequestWhenSecurityTokenIsStillFresh() async throws {
         let store = makeStore()
-        try store.save(makeSession(securityRemaining: 20 * 24 * 3600))
+        try store.seed(makeSession(securityRemaining: 20 * 24 * 3600))
         let counter = CallCounter()
         let transport = ScriptedTransport { _ in
             _ = await counter.bump()
@@ -137,7 +137,7 @@ final class SessionCoordinatorTests: XCTestCase {
 
     func testStaleCommitIsRejectedWhenIdentityChangesMidFlight() async throws {
         let store = makeStore()
-        try store.save(makeSession())
+        try store.seed(makeSession())
         let staleNow = now
         let intruderStore = store
         let transport = ScriptedTransport { _ in
@@ -152,7 +152,7 @@ final class SessionCoordinatorTests: XCTestCase {
                 updatedAtMs: Int64(staleNow.timeIntervalSince1970 * 1000)
             )
             replacement.status = .active
-            try? intruderStore.save(replacement)
+            try? intruderStore.seed(replacement)
             return (200, #"{"code":"000000","data":"SEC-NEW"}"#)
         }
         let outcome = try await makeCoordinator(transport, store: store)
@@ -167,7 +167,7 @@ final class SessionCoordinatorTests: XCTestCase {
 
     func testFailureRecordsSixHourBackoffAndBlocksTheNextAttempt() async throws {
         let store = makeStore()
-        try store.save(makeSession())
+        try store.seed(makeSession())
         let counter = CallCounter()
         let transport = ScriptedTransport { _ in
             _ = await counter.bump()
@@ -189,6 +189,7 @@ final class SessionCoordinatorTests: XCTestCase {
         }
 
         let loaded = try XCTUnwrap(try store.load())
+        XCTAssertEqual(loaded.sessionRevision, 1)
         XCTAssertEqual(
             loaded.securityRefreshBlockedUntilMs,
             milliseconds(now) + SessionCoordinator.failureBackoffMs
@@ -205,7 +206,7 @@ final class SessionCoordinatorTests: XCTestCase {
 
     func testAccessRefreshRotatesTokensFromObjectData() async throws {
         let store = makeStore()
-        try store.save(makeSession())
+        try store.seed(makeSession())
         let transport = ScriptedTransport { _ in
             (200, #"{"code":"000000","data":{"accessToken":"AT-2","ssoToken":"SSO-TOKEN-2","ptToken":"PT-2"}}"#)
         }
@@ -225,7 +226,7 @@ final class SessionCoordinatorTests: XCTestCase {
         let store = makeStore()
         var session = makeSession()
         session.ssoToken = nil
-        try store.save(session)
+        try store.seed(session)
         let transport = ScriptedTransport { _ in
             XCTFail("no request may be sent without an ssoToken")
             return (200, #"{"code":"000000","data":{}}"#)

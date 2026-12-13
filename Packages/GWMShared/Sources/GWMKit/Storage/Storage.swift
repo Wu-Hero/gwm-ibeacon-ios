@@ -48,9 +48,16 @@ public struct StorageLayout: Sendable {
 /// payload; callers own migration.
 public struct AtomicJSONStore: Sendable {
     public let layout: StorageLayout
+    private let beforeWrite: (@Sendable (String) throws -> Void)?
 
     public init(layout: StorageLayout) {
         self.layout = layout
+        self.beforeWrite = nil
+    }
+
+    init(layout: StorageLayout, beforeWrite: @escaping @Sendable (String) throws -> Void) {
+        self.layout = layout
+        self.beforeWrite = beforeWrite
     }
 
     private static func encoder() -> JSONEncoder {
@@ -68,7 +75,7 @@ public struct AtomicJSONStore: Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
             let data = try Data(contentsOf: url)
-            guard !data.isEmpty else { return nil }
+            guard !data.isEmpty else { throw StorageError.corruptedFile(name) }
             return try Self.decoder().decode(T.self, from: data)
         } catch {
             throw StorageError.corruptedFile(name)
@@ -79,6 +86,7 @@ public struct AtomicJSONStore: Sendable {
         let url = layout.url(name)
         try layout.ensureDirectory(layout.root)
         let data = try Self.encoder().encode(value)
+        try beforeWrite?(name)
         try data.write(to: url, options: [.atomic])
         #if os(iOS)
         try? FileManager.default.setAttributes(
@@ -97,6 +105,18 @@ public struct AtomicJSONStore: Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try FileManager.default.removeItem(at: url)
     }
+}
+
+extension AtomicJSONStore {
+    /// The closure uses only unlocked primitives. Never call a public store or await here.
+    func transaction<T>(_ body: (AtomicJSONStore) throws -> T) throws -> T {
+        try layout.ensureDirectory(layout.root)
+        return try withFileLock(layout.url(".store.lock")) { try body(self) }
+    }
+}
+
+extension Date {
+    var gwmMilliseconds: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
 }
 
 /// Cross-process advisory file lock backed by `flock`.

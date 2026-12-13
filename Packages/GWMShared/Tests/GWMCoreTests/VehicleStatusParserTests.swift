@@ -152,4 +152,32 @@ final class VehicleStatusParserTests: XCTestCase {
         accepted.phase = .unknown
         XCTAssertEqual(accepted.displayLocked(), true)
     }
+
+    func testInvalidControlEvidenceIsNotRoundedIntoAValidState() throws {
+        let data = #"{"code":0,"data":{"acquisitionTime":"1e100","mainDrveDoorLockSts":0.25,"backDoorSts":0.8}}"#
+        let sample = try XCTUnwrap(VehicleStatusParser.parse(Data(data.utf8)).snapshot)
+        XCTAssertNil(sample.capturedAtMs)
+        XCTAssertNil(sample.locked)
+        XCTAssertNil(sample.trunkOpen)
+    }
+
+    func testAccessThresholdIsUnaffectedByAnUnrelatedWrite() {
+        var session = SessionFile(accessTokenExpiresAt: 2_000, deviceId: "test", updatedAtMs: 1_000_000)
+        session.updatedAtMs = 1_900_000
+        XCTAssertTrue(session.shouldRefreshAccessToken(now: Date(timeIntervalSince1970: 1_900)))
+    }
+
+    func testExplicitVehicleMismatchRejectsRootAndNestedStatus() {
+        let expected = "ABC12345678901234"
+        let wrong: JSONValue = .string("XYZ12345678901234")
+        let samples: [JSONValue] = [
+            .object(["vin": wrong, "mainDrveDoorLockSts": .number(0)]),
+            .object(["vin": .string(expected), "vehicleStatusInfo": .object(["vin": wrong])])
+        ]
+        for value in samples {
+            let result = VehicleStatusParser.parse(payload: value, code: "0", expectedVIN: expected)
+            XCTAssertNil(result.snapshot)
+            XCTAssertEqual(result.issue, "vehicle-mismatch")
+        }
+    }
 }

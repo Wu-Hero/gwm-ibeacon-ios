@@ -66,9 +66,10 @@ public struct VehicleStatusService: Sendable {
         var delay = policy.initialDelay
         var lastFailure: GatewayFailure?
         for attempt in 1...max(policy.maxAttempts, 1) {
+            try Task.checkCancellation()
             do {
                 let response = try await gateway.send(request, session: session, timeout: timeout)
-                return VehicleStatusParser.parse(payload: response.data, code: response.code)
+                return VehicleStatusParser.parse(payload: response.data, code: response.code, expectedVIN: vin)
             } catch let failure as GatewayFailure {
                 lastFailure = failure
                 guard Self.isRetryable(failure), attempt < policy.maxAttempts else {
@@ -85,6 +86,7 @@ public struct VehicleStatusService: Sendable {
     /// the gateway answered, so repeating the call cannot help.
     static func isRetryable(_ failure: GatewayFailure) -> Bool {
         switch failure {
+        case .transport(.cancelled): return false
         case .transport, .httpStatus: return true
         case .business, .invalidEnvelope, .invalidURL, .invalidBodyEncoding: return false
         }

@@ -32,52 +32,107 @@ final class StorageTests: XCTestCase {
             vin: "VIN123",
             updatedAtMs: 1_700_000_000_000
         )
-        try store.save(session)
+        try store.seed(session)
         XCTAssertEqual(try store.load(), session)
-        try store.clear()
+        try store.db.remove(SessionStore.fileName)
         XCTAssertNil(try store.load())
     }
 
     func testProjectionRejectsStaleVersionAndWrongIdentity() throws {
         let store = ProjectionStore(layout: layout())
-        let identity = ProjectionIdentity(vin: "VIN", ssoId: "SSO")
-        let first = WidgetProjection(
-            version: 2,
-            generatedAtMs: 100,
-            identity: identity,
-            locked: true
-        )
-        XCTAssertTrue(try store.save(first, expectedIdentity: identity))
-
-        let stale = WidgetProjection(version: 1, generatedAtMs: 200, identity: identity, locked: false)
-        XCTAssertFalse(try store.save(stale, expectedIdentity: identity))
-        XCTAssertEqual(try store.load()?.locked, true)
-
-        let otherIdentity = ProjectionIdentity(vin: "VIN", ssoId: "OTHER")
-        let wrongOwner = WidgetProjection(version: 3, generatedAtMs: 300, identity: otherIdentity, locked: false)
-        XCTAssertFalse(try store.save(wrongOwner, expectedIdentity: identity))
-
-        let next = WidgetProjection(version: 3, generatedAtMs: 300, identity: identity, locked: false)
-        XCTAssertTrue(try store.save(next, expectedIdentity: identity))
-        XCTAssertEqual(try store.load()?.locked, false)
+        let session = Fixture.session()
+        try SessionStore(layout: layout()).seed(session)
+        let identity = try XCTUnwrap(session.vehicleIdentity)
+        let ledger = CommandLedgerStore(layout: layout())
+        let now = Fixture.now.gwmMilliseconds
+        try ledger.update(identity: identity, nowMs: now) { state, _ in
+            state.observed = WidgetProjection(version: 0, generatedAtMs: now, identity: identity, locked: true)
+        }
+        let first = try XCTUnwrap(store.load(now: Fixture.now))
+        try ledger.update(identity: identity, nowMs: now + 1) { state, _ in state.observed?.locked = false }
+        let next = try XCTUnwrap(store.load(now: Fixture.now))
+        XCTAssertGreaterThan(next.version, first.version)
+        try store.db.save(first, to: ProjectionStore.fileName)
+        XCTAssertEqual(try store.load(now: Fixture.now)?.locked, false)
+        let repaired = try store.db.load(WidgetProjection.self, from: ProjectionStore.fileName)
+        XCTAssertEqual(repaired?.version, next.version)
+        let other = ProjectionIdentity(vin: Fixture.vin, ssoId: "OTHER", identityEpoch: session.identityEpoch)
+        XCTAssertThrowsError(try ledger.update(identity: other, nowMs: now) { state, _ in state.observed = first })
+        XCTAssertEqual(try store.load(now: Fixture.now)?.locked, false)
     }
 
     func testCommandLedgerKeepsNewestFifty() throws {
         let store = CommandLedgerStore(layout: layout())
-        let entries = (0..<60).map {
-            CommandLedgerEntry(
-                id: "id-\($0)",
+        let session = Fixture.session()
+        try SessionStore(layout: layout()).seed(session)
+        let entries = (0..<60).map { index in
+            var entry = CommandLedgerEntry(
+                id: "id-\(index)",
                 resource: .locked,
                 command: "unlock",
                 phase: .accepted,
-                createdAtMs: Int64($0)
+                createdAtMs: Int64(index), settledAtMs: Int64(index)
             )
+            entry.identity = session.vehicleIdentity
+            entry.deadlineMs = Int64(index) + 60_000
+            return entry
         }
-        try store.save(CommandLedger(entries: entries))
+        let identity = try XCTUnwrap(session.vehicleIdentity)
+        try store.update(identity: identity, nowMs: Fixture.now.gwmMilliseconds) { ledger, _ in
+            ledger.entries = entries
+        }
         let loaded = try store.load()
         XCTAssertEqual(loaded.entries.count, 50)
         XCTAssertEqual(loaded.entries.first?.id, "id-10")
         XCTAssertEqual(loaded.entries.last?.id, "id-59")
+    }
+
+    func testHistoryTrimmingKeepsOpenOperationsAndRecentReplayMarkers() throws {
+        let owner = try XCTUnwrap(Fixture.session().vehicleIdentity)
+        let now = Fixture.now.gwmMilliseconds
+        var history = CommandLedger(identity: owner)
+        var open = CommandLedgerEntry(
+            id: "pending", resource: .locked, command: "lock", phase: .accepted,
+            target: .init(locked: true), createdAtMs: now - 1_000
+        )
+        open.identity = owner
+        open.sentAtMs = now - 1_000
+        open.deadlineMs = now + 59_000
+        var recent = open
+        recent.id = "already-rejected"
+        recent.phase = .rejected
+        recent.settledAtMs = now
+        history.entries = [open, recent]
+        for index in 0..<55 {
+            var record = recent
+            record.id = "history-\(index)"
+            record.deadlineMs = now - 1
+            history.entries.append(record)
+        }
+        history.trim(nowMs: now)
+        XCTAssertEqual(history.entries.count, 52)
+        XCTAssertEqual(history.active(resource: .locked, nowMs: now)?.id, open.id)
+        XCTAssertTrue(history.entries.contains { $0.id == recent.id })
+        CommandReconciler.advance(&history, nowMs: now + 60_000)
+        history.trim(nowMs: now + 60_000)
+        XCTAssertEqual(history.entries.count, 50)
+        XCTAssertNil(history.active(resource: .locked, nowMs: now + 60_000))
+    }
+
+    func testLegacyLedgerCannotBlockOrRestoreAnotherOwner() throws {
+        let session = Fixture.session()
+        let shared = SessionStore(layout: layout())
+        try shared.seed(session)
+        let old = #"{"schemaVersion":1,"entries":[{"id":"old","resource":"locked","command":"lock","phase":"pending","createdAtMs":1760000000000}]}"#
+        try Data(old.utf8).write(to: layout().url(CommandLedgerStore.fileName))
+        let ledger = CommandLedgerStore(layout: layout())
+        XCTAssertTrue(try ledger.load().entries.isEmpty)
+        XCTAssertNil(try ProjectionStore(layout: layout()).load(now: Fixture.now))
+        let action = VehicleOperation(
+            command: .lock, identity: try XCTUnwrap(session.vehicleIdentity), source: .widget, createdAt: Fixture.now
+        )
+        XCTAssertNil(try CommandGate().reserve(action, in: ledger, clock: { Fixture.now }))
+        XCTAssertEqual(try ledger.load().entries.map(\.id), [action.id.uuidString])
     }
 
     func testDiagnosticsAppendsAndPrunesOlderThanOneDay() throws {
@@ -101,5 +156,23 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(DiagnosticsRedaction.vin("ABCDEFGHJKLMN1234"), "******MN1234")
         XCTAssertEqual(DiagnosticsRedaction.phone("13800138000"), "138****00")
         XCTAssertNil(DiagnosticsRedaction.vin(nil))
+    }
+
+    func testParallelDiagnosticWritersAndPrunerKeepWholeRecords() async throws {
+        let a = DiagnosticsLog(layout: layout(), now: { Fixture.now })
+        let b = DiagnosticsLog(layout: layout(), now: { Fixture.now })
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for index in 0..<40 {
+                group.addTask {
+                    let writer = index.isMultiple(of: 2) ? a : b
+                    try writer.append(DiagnosticEvent(ts: Int64(index), kind: "read", outcome: "ok"))
+                    if index.isMultiple(of: 5) { try writer.prune() }
+                }
+            }
+            try await group.waitForAll()
+        }
+        let data = try Data(contentsOf: a.fileURL(for: Fixture.now))
+        let events = try diagnosticEvents(data)
+        XCTAssertEqual(events.map(\.ts).sorted(), (0..<40).map { Int64($0) })
     }
 }

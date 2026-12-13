@@ -3,7 +3,7 @@ import Foundation
 import GWMCore
 
 /// The commands this app sends. Instruction payloads follow §8.3 verbatim.
-public enum VehicleCommand: String, Sendable, Equatable, CaseIterable {
+public enum VehicleCommand: String, Codable, Sendable, Equatable, CaseIterable {
     case unlock
     case lock
     case openTrunk
@@ -24,6 +24,14 @@ public enum VehicleCommand: String, Sendable, Equatable, CaseIterable {
 
     public var deduplicatesWhilePending: Bool {
         ledgerResource != .stateless
+    }
+
+    var observedTarget: WidgetProjection.Target? {
+        switch self {
+        case .lock, .unlock: .init(locked: self == .lock)
+        case .openTrunk, .closeTrunk: .init(trunkOpen: self == .openTrunk)
+        case .find, .startEngine, .stopEngine: nil
+        }
     }
 
     var instructions: JSONValue {
@@ -90,5 +98,29 @@ public enum CommandSequence {
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let suffix = String(digits % 10_000)
         return hex + String(repeating: "0", count: max(0, 4 - suffix.count)) + suffix
+    }
+}
+
+/// One immutable user action. Queueing or redelivery must preserve the original
+/// identity, UUID and creation time. No credentials are included.
+public struct VehicleOperation: Codable, Sendable, Equatable {
+    static let lifetimeMs: Int64 = 60_000
+    public let id: UUID
+    public let command: VehicleCommand
+    public let identity: ProjectionIdentity
+    public let source: CommandLedgerEntry.Source
+    public let createdAtMs: Int64
+
+    init(command: VehicleCommand, identity: ProjectionIdentity, source: CommandLedgerEntry.Source, createdAt: Date) {
+        self.id = UUID()
+        self.command = command
+        self.identity = identity
+        self.source = source
+        self.createdAtMs = createdAt.gwmMilliseconds
+    }
+
+    func isCurrent(at time: Date) -> Bool {
+        let now = time.gwmMilliseconds
+        return createdAtMs <= now && createdAtMs > now - Self.lifetimeMs
     }
 }

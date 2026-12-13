@@ -23,11 +23,15 @@ public struct SessionFile: Codable, Sendable, Equatable {
     public var accessToken: String
     /// Seconds since the epoch, taken from the JWT `exp` claim.
     public var accessTokenExpiresAt: Int64?
+    /// Seconds. Other session writes must not shorten the measured token lifetime.
+    public var accessTokenIssuedAt: Int64?
     public var securityToken: String
     /// Seconds since the epoch, taken from the JWT `exp` claim.
     public var securityTokenExpiresAt: Int64?
     public var ssoToken: String?
     public var ptToken: String?
+    public var gToken: String?
+    public var beanId: String?
     public var deviceToken: String?
     public var deviceId: String
     public var vin: String?
@@ -46,11 +50,14 @@ public struct SessionFile: Codable, Sendable, Equatable {
         phone: String? = nil,
         accessToken: String = "",
         accessTokenExpiresAt: Int64? = nil,
+        accessTokenIssuedAt: Int64? = nil,
         securityToken: String = "",
         securityTokenExpiresAt: Int64? = nil,
         ssoToken: String? = nil,
         ptToken: String? = nil,
         deviceToken: String? = nil,
+        gToken: String? = nil,
+        beanId: String? = nil,
         deviceId: String,
         vin: String? = nil,
         updatedAtMs: Int64,
@@ -65,10 +72,13 @@ public struct SessionFile: Codable, Sendable, Equatable {
         self.phone = phone
         self.accessToken = accessToken
         self.accessTokenExpiresAt = accessTokenExpiresAt
+        self.accessTokenIssuedAt = accessTokenIssuedAt ?? updatedAtMs / 1000
         self.securityToken = securityToken
         self.securityTokenExpiresAt = securityTokenExpiresAt
         self.ssoToken = ssoToken
         self.ptToken = ptToken
+        self.gToken = gToken
+        self.beanId = beanId
         self.deviceToken = deviceToken
         self.deviceId = deviceId
         self.vin = vin
@@ -79,6 +89,7 @@ public struct SessionFile: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, identityEpoch, sessionRevision, status, ssoId, phone
+        case accessTokenIssuedAt, gToken, beanId
         case accessToken, accessTokenExpiresAt, securityToken, securityTokenExpiresAt
         case ssoToken, ptToken, deviceToken, deviceId, vin, updatedAtMs
         case accessRefreshBlockedUntilMs, securityRefreshBlockedUntilMs
@@ -101,10 +112,13 @@ public struct SessionFile: Codable, Sendable, Equatable {
         securityTokenExpiresAt = try container.decodeIfPresent(Int64.self, forKey: .securityTokenExpiresAt)
         ssoToken = try container.decodeIfPresent(String.self, forKey: .ssoToken)
         ptToken = try container.decodeIfPresent(String.self, forKey: .ptToken)
+        gToken = try container.decodeIfPresent(String.self, forKey: .gToken)
+        beanId = try container.decodeIfPresent(String.self, forKey: .beanId)
         deviceToken = try container.decodeIfPresent(String.self, forKey: .deviceToken)
         deviceId = try container.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
         vin = try container.decodeIfPresent(String.self, forKey: .vin)
         updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        accessTokenIssuedAt = try container.decodeIfPresent(Int64.self, forKey: .accessTokenIssuedAt) ?? updatedAtMs / 1000
         accessRefreshBlockedUntilMs = try container.decodeIfPresent(Int64.self, forKey: .accessRefreshBlockedUntilMs)
         securityRefreshBlockedUntilMs = try container.decodeIfPresent(Int64.self, forKey: .securityRefreshBlockedUntilMs)
     }
@@ -124,7 +138,7 @@ public struct SessionFile: Codable, Sendable, Equatable {
     public func shouldRefreshAccessToken(now: Date = .now) -> Bool {
         guard let remaining = accessTokenRemaining(now: now) else { return false }
         guard let expiresAt = accessTokenExpiresAt else { return false }
-        let lifetime = TimeInterval(expiresAt) - TimeInterval(updatedAtMs) / 1000
+        let lifetime = TimeInterval(expiresAt) - TimeInterval(accessTokenIssuedAt ?? updatedAtMs / 1000)
         let threshold = max(lifetime * 0.2, 0)
         return remaining <= threshold
     }
@@ -134,21 +148,28 @@ public struct SessionFile: Codable, Sendable, Equatable {
         return remaining <= 5 * 24 * 3600
     }
 
-    public func identity() -> ProjectionIdentity {
-        ProjectionIdentity(vin: vin, ssoId: ssoId)
+    public var vehicleIdentity: ProjectionIdentity? {
+        guard isActive, !identityEpoch.isEmpty, let ssoId, !ssoId.isEmpty,
+              let vin, let normalized = VehicleIdentity.normalizedVIN(vin) else { return nil }
+        return ProjectionIdentity(vin: normalized, ssoId: ssoId, identityEpoch: identityEpoch)
     }
 }
 
 public struct ProjectionIdentity: Codable, Sendable, Equatable {
     public var vin: String?
     public var ssoId: String?
+    /// Absent on legacy projections. Such a projection has no provable owner.
+    public var identityEpoch: String?
 
-    public init(vin: String?, ssoId: String?) {
+    public init(vin: String?, ssoId: String?, identityEpoch: String? = nil) {
         self.vin = vin
         self.ssoId = ssoId
+        self.identityEpoch = identityEpoch
     }
 
     public func matches(_ other: ProjectionIdentity) -> Bool {
-        vin == other.vin && ssoId == other.ssoId
+        guard let identityEpoch, !identityEpoch.isEmpty, let ssoId, !ssoId.isEmpty,
+              let vin, VehicleIdentity.normalizedVIN(vin) == vin else { return false }
+        return self == other
     }
 }

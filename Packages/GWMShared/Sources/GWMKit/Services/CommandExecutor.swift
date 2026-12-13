@@ -10,6 +10,7 @@ public struct CommandOutcome: Sendable, Equatable {
         case unknown
         /// The same resource already has an unsettled command (§8.1).
         case busy
+        case cancelled
     }
 
     public var status: Status
@@ -27,144 +28,108 @@ public struct CommandOutcome: Sendable, Equatable {
 
 public enum CommandExecutionFailure: Error, Sendable, Equatable {
     case invalidVIN
-    case storage(String)
 }
 
-/// Sends one command exactly once. It paces through `CommandGate`, records the
-/// attempt in the ledger *before* the request leaves, and never retries: an
-/// unknown result stays unknown and is settled by the next real status read.
-public struct CommandExecutor: Sendable {
-    private let gateway: GatewayClient
-    private let gate: CommandGate
-    private let ledgerStore: CommandLedgerStore
-    private let clock: @Sendable () -> Date
-    private let nextSequence: @Sendable () -> String
-    private let requestTimeout: TimeInterval
+/// Owns at most one dispatch per operation. A stored sending record can only
+/// advance to a receipt or an observation. No restart path invokes this sender.
+struct CommandExecutor: Sendable {
+    let gateway: GatewayClient
+    let gate: CommandGate
+    let ledgerStore: CommandLedgerStore
+    let clock: @Sendable () -> Date
 
-    public init(
-        gateway: GatewayClient,
-        gate: CommandGate,
-        ledgerStore: CommandLedgerStore,
-        clock: @escaping @Sendable () -> Date = { Date() },
-        requestTimeout: TimeInterval = 8,
-        sequence: @escaping @Sendable () -> String = {
-            CommandSequence.make(seed: UUID().uuidString, digits: Int.random(in: 0..<10_000))
-        }
-    ) {
-        self.gateway = gateway
-        self.gate = gate
-        self.ledgerStore = ledgerStore
-        self.clock = clock
-        self.requestTimeout = requestTimeout
-        self.nextSequence = sequence
-    }
-
-    public func execute(
-        _ command: VehicleCommand,
-        vin rawVIN: String,
-        session: SessionHeaders,
-        timeout: TimeInterval? = nil
-    ) async throws -> CommandOutcome {
-        guard let vin = VehicleIdentity.normalizedVIN(rawVIN) else {
+    func execute(_ operation: VehicleOperation) async throws -> CommandOutcome {
+        guard let vin = operation.identity.vin, VehicleIdentity.normalizedVIN(vin) == vin else {
             throw CommandExecutionFailure.invalidVIN
         }
-        let now = clock()
-        let entryId = UUID().uuidString
-        let ledger: CommandLedger
-        do {
-            ledger = try ledgerStore.load()
-        } catch {
-            throw CommandExecutionFailure.storage("ledger-load")
+        let id = operation.id.uuidString
+        if let status = try gate.reserve(operation, in: ledgerStore, clock: clock) {
+            return CommandOutcome(status: status)
         }
-        if command.deduplicatesWhilePending,
-           ledger.active(resource: command.ledgerResource, now: now) != nil {
-            return CommandOutcome(status: .busy, entryId: nil)
-        }
-
-        await gate.waitForTurn()
-
-        var entry = CommandLedgerEntry(
-            id: entryId,
-            resource: command.ledgerResource,
-            command: command.rawValue,
-            phase: .pending,
-            createdAtMs: Self.milliseconds(now)
-        )
-        try persist(entry)
-
         let request: GatewayRequest
+        let headers: SessionHeaders
         do {
-            request = try CommandEndpoint.sendCmd(vin: vin, command: command, seqNo: nextSequence())
-        } catch {
-            entry.phase = .unknown
-            entry.settledAtMs = Self.milliseconds(clock())
-            try persist(entry)
-            return CommandOutcome(status: .unknown, entryId: entryId)
-        }
-
-        let limit = min(requestTimeout, timeout ?? requestTimeout)
-        do {
-            let response = try await gateway.send(request, session: session, timeout: limit)
-            entry.phase = .accepted
-            entry.settledAtMs = Self.milliseconds(clock())
-            try persist(entry)
-            return CommandOutcome(
-                status: .accepted,
-                code: response.code,
-                message: response.message,
-                entryId: entryId
-            )
-        } catch let failure as GatewayFailure {
-            switch failure {
-            case let .business(code, message):
-                entry.phase = .rejected
-                entry.settledAtMs = Self.milliseconds(clock())
-                try persist(entry)
-                return CommandOutcome(
-                    status: .rejected,
-                    code: code,
-                    message: message,
-                    entryId: entryId
-                )
-            case .transport, .httpStatus, .invalidEnvelope, .invalidURL, .invalidBodyEncoding:
-                entry.phase = .unknown
-                entry.settledAtMs = Self.milliseconds(clock())
-                try persist(entry)
-                return CommandOutcome(
-                    status: .unknown,
-                    message: Self.describe(failure),
-                    entryId: entryId
-                )
+            let sequence = CommandSequence.make(seed: id, digits: Int.random(in: 0..<10_000))
+            request = try CommandEndpoint.sendCmd(vin: vin, command: operation.command, seqNo: sequence)
+            admission: while true {
+                try Task.checkCancellation()
+                switch try gate.handoff(operation, in: ledgerStore, clock: clock) {
+                case .cancelled: throw CancellationError()
+                case let .wait(seconds): try await gate.sleep(seconds)
+                case let .send(values):
+                    headers = values
+                    break admission
+                }
             }
-        }
-    }
-
-    private func persist(_ entry: CommandLedgerEntry) throws {
-        do {
-            var ledger = try ledgerStore.load()
-            if let index = ledger.entries.firstIndex(where: { $0.id == entry.id }) {
-                ledger.entries[index] = entry
-            } else {
-                ledger.entries.append(entry)
-            }
-            try ledgerStore.save(ledger)
+            try Task.checkCancellation()
         } catch {
-            throw CommandExecutionFailure.storage("ledger-save")
+            // A failed cleanup leaves a bounded reservation. Keep the original
+            // pre-dispatch error and never allow another sender to take it over.
+            let failure = error
+            do {
+                try cancelReservation(operation)
+            } catch SessionIdentityFailure.stale {
+                return CommandOutcome(status: .cancelled, entryId: id)
+            } catch {
+                ledgerStore.log(operation, event: .cancelWriteFailed, phase: .cancelled, nowMs: clock().gwmMilliseconds)
+            }
+            if failure is CancellationError { return CommandOutcome(status: .cancelled, entryId: id) }
+            throw failure
+        }
+
+        let outcome: CommandOutcome
+        do {
+            let response = try await gateway.send(request, session: headers, timeout: 8)
+            outcome = CommandOutcome(status: .accepted, code: response.code, message: response.message, entryId: id)
+        } catch let GatewayFailure.business(code, message) {
+            outcome = CommandOutcome(status: .rejected, code: code, message: message, entryId: id)
+        } catch {
+            // Includes cancellation after handing the request off to transport.
+            outcome = CommandOutcome(status: .unknown, entryId: id)
+        }
+        do {
+            try record(outcome, for: operation)
+            return outcome
+        } catch {
+            ledgerStore.log(operation, event: .receiptUnavailable, phase: .unknown, nowMs: clock().gwmMilliseconds)
+            // The durable sending marker protects against redelivery even if the
+            // receipt could not be committed or the account changed in flight.
+            return CommandOutcome(status: .unknown, message: "receiptUnavailable", entryId: id)
         }
     }
 
-    private static func milliseconds(_ date: Date) -> Int64 {
-        Int64((date.timeIntervalSince1970 * 1000).rounded())
+    private func cancelReservation(_ operation: VehicleOperation) throws {
+        let now = clock().gwmMilliseconds
+        try ledgerStore.update(identity: operation.identity, nowMs: now) { ledger, _ in
+            guard let index = ledger.entries.firstIndex(where: { $0.id == operation.id.uuidString }),
+                  ledger.entries[index].isOpen else { return }
+            ledger.entries[index].phase = .cancelled
+            ledger.entries[index].confirmDueAtMs = nil
+            ledger.entries[index].settledAtMs = now
+        }
     }
 
-    private static func describe(_ failure: GatewayFailure) -> String {
-        switch failure {
-        case .transport: "transport"
-        case let .httpStatus(status): "httpStatus(\(status))"
-        case .invalidEnvelope: "invalidEnvelope"
-        case .invalidURL: "invalidURL"
-        case .invalidBodyEncoding: "invalidBodyEncoding"
-        case let .business(code, _): "business(\(code))"
+    private func record(_ outcome: CommandOutcome, for operation: VehicleOperation) throws {
+        let now = clock().gwmMilliseconds
+        try ledgerStore.update(identity: operation.identity, nowMs: now) { ledger, _ in
+            guard let index = ledger.entries.firstIndex(where: { $0.id == operation.id.uuidString }) else { return }
+            var entry = ledger.entries[index]
+            guard entry.isOpen, entry.sentAtMs != nil, entry.receiptAtMs == nil,
+                  entry.phase == .sending || entry.phase == .unknown else { return }
+            switch outcome.status {
+            case .accepted: entry.phase = .accepted
+            case .rejected: entry.phase = .rejected
+            case .unknown: entry.phase = .unknown
+            case .cancelled, .busy: return
+            }
+            entry.receiptAtMs = now
+            if entry.phase == .rejected || entry.target == nil {
+                entry.settledAtMs = now
+                entry.confirmDueAtMs = nil
+            } else if entry.confirmDueAtMs != nil {
+                entry.confirmDueAtMs = now + CommandReconciler.delayMs
+            }
+            ledger.entries[index] = entry
         }
     }
 }

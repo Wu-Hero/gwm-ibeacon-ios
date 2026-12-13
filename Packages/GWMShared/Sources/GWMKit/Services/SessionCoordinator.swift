@@ -4,241 +4,235 @@ import GWMCore
 public enum SessionRefreshOutcome: Sendable, Equatable {
     case notNeeded
     case refreshed(revision: Int)
-    /// The session changed under us (logout, account switch or another writer).
-    /// Nothing was written.
     case stale
-    /// A previous failure is still inside its minimum six-hour spacing.
     case blocked(untilMs: Int64)
 }
 
 public enum SessionRefreshFailure: Error, Sendable, Equatable {
     case notSignedIn
-    /// The refresh cannot even be attempted: a token needed by the body is absent.
     case missingCredential(String)
-    /// Credential rejection (for example `551021` / `551101`); do not retry.
     case rejected(code: String, message: String?)
-    /// Network, HTTP or envelope failure; the backoff has already been recorded.
     case retryable(backoffUntilMs: Int64, reason: String)
+    case renewalBusy
 }
 
-/// Owns renewal of both tokens. It reads and conditionally commits through the
-/// shared store, never writes files directly, and re-checks the identity
-/// generation before committing a refreshed token (§5.2, §5.3).
-public actor SessionCoordinator {
-    /// §7.4: a failed renewal may not be retried for at least six hours.
-    public static let failureBackoffMs: Int64 = 6 * 60 * 60 * 1000
+/// The first exchange and later renewals use the same endpoint and rotation rules.
+struct AccessGrant: Sendable {
+    let token: String
+    let expires: Int64
+    let ssoToken: String
+    let ptToken: String?
 
+    static func exchange(
+        gateway: GatewayClient, deviceId: String, phone: String, ssoId: String,
+        ssoToken: String, ptToken: String?, headers: SessionHeaders, now: Date
+    ) async throws -> AccessGrant {
+        let request = try SessionEndpoints.accessToken(
+            deviceId: deviceId, phone: phone, ssoId: ssoId, ssoToken: ssoToken
+        )
+        let response = try await gateway.send(request, session: headers)
+        let data = response.decodedData?.objectValue
+        guard let token = data?["accessToken"]?.stringValue, !token.isEmpty else {
+            throw GatewayFailure.invalidEnvelope
+        }
+        let rotatedSSO = data?["ssoToken"]?.stringValue ?? ""
+        let rotatedPT = data?["ptToken"]?.stringValue ?? ""
+        let expiry = JWT.expiration(token) ?? now.addingTimeInterval(7 * 24 * 3600)
+        guard expiry > now else { throw GatewayFailure.invalidEnvelope }
+        return AccessGrant(
+            token: token, expires: Int64(expiry.timeIntervalSince1970.rounded()),
+            ssoToken: rotatedSSO.isEmpty ? ssoToken : rotatedSSO,
+            ptToken: rotatedPT.isEmpty ? ptToken : rotatedPT
+        )
+    }
+}
+
+enum RenewalKind: String, Sendable {
+    case access, security
+    var file: String { ".renew-" + rawValue + ".json" }
+
+    func needs(_ session: SessionFile, at now: Date) -> Bool {
+        switch self {
+        case .access:
+            session.accessToken.isEmpty || session.accessTokenExpiresAt == nil || session.shouldRefreshAccessToken(now: now)
+        case .security:
+            session.securityToken.isEmpty || session.securityTokenExpiresAt == nil || session.shouldRefreshSecurityToken(now: now)
+        }
+    }
+
+    func blocked(_ session: SessionFile) -> Int64? {
+        self == .access ? session.accessRefreshBlockedUntilMs : session.securityRefreshBlockedUntilMs
+    }
+}
+
+struct RenewalLease: Sendable, Equatable, Codable {
+    let owner: UUID
+    let epoch: String
+    let expiresAtMs: Int64
+}
+
+public actor SessionCoordinator {
+    public static let failureBackoffMs: Int64 = 6 * 60 * 60 * 1000
     private let store: SessionStore
     private let gateway: GatewayClient
     private let clock: @Sendable () -> Date
-    private var securityTask: Task<SessionRefreshOutcome, any Error>?
-    private var accessTask: Task<SessionRefreshOutcome, any Error>?
 
-    public init(
-        store: SessionStore,
-        gateway: GatewayClient,
-        clock: @escaping @Sendable () -> Date = { Date() }
-    ) {
+    public init(store: SessionStore, gateway: GatewayClient, clock: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
         self.gateway = gateway
         self.clock = clock
     }
 
-    public func currentSession() throws -> SessionFile? {
-        try store.load()
+    public func currentSession() throws -> SessionFile? { try store.load() }
+
+    public func refreshSecurityTokenIfNeeded(
+        securityPwd: String, expectedEpoch: String? = nil
+    ) async throws -> SessionRefreshOutcome {
+        try await renew(.security, password: securityPwd, expectedEpoch: expectedEpoch)
     }
 
-    /// Single-flight within this process: concurrent callers share one request.
-    public func refreshSecurityTokenIfNeeded(securityPwd: String) async throws -> SessionRefreshOutcome {
-        if let inFlight = securityTask { return try await inFlight.value }
-        let task = Task { try await self.performSecurityRefresh(securityPwd: securityPwd) }
-        securityTask = task
-        defer { securityTask = nil }
-        return try await task.value
+    public func refreshAccessTokenIfNeeded(expectedEpoch: String? = nil) async throws -> SessionRefreshOutcome {
+        try await renew(.access, password: nil, expectedEpoch: expectedEpoch)
     }
 
-    public func refreshAccessTokenIfNeeded() async throws -> SessionRefreshOutcome {
-        if let inFlight = accessTask { return try await inFlight.value }
-        let task = Task { try await self.performAccessRefresh() }
-        accessTask = task
-        defer { accessTask = nil }
-        return try await task.value
+    private enum Admission {
+        case done(SessionRefreshOutcome)
+        case wait
+        case owner(SessionFile, RenewalLease)
     }
 
-    private func performSecurityRefresh(securityPwd: String) async throws -> SessionRefreshOutcome {
-        guard let session = try store.load(), session.status == .active else {
-            throw SessionRefreshFailure.notSignedIn
+    private enum Change {
+        case access(AccessGrant)
+        case security(String, Int64)
+        case backoff(Int64)
+    }
+
+    /// A lease is per epoch and token kind. Both another actor and another process
+    /// must re-read the committed result before they can claim the next request.
+    private func renew(_ kind: RenewalKind, password: String?, expectedEpoch: String?) async throws -> SessionRefreshOutcome {
+        guard let initial = try store.load(), initial.status == .active else { throw SessionRefreshFailure.notSignedIn }
+        let epoch = expectedEpoch ?? initial.identityEpoch
+        guard !epoch.isEmpty, initial.identityEpoch == epoch else { return .stale }
+        for _ in 0..<640 {
+            try Task.checkCancellation()
+            let admission: Admission = try store.db.transaction { files in
+                guard let session = try files.session(), session.status == .active,
+                      session.identityEpoch == epoch else { return .done(.stale) }
+                let now = clock()
+                guard kind.needs(session, at: now) else { return .done(.notNeeded) }
+                if let until = kind.blocked(session), now.gwmMilliseconds < until {
+                    return .done(.blocked(untilMs: until))
+                }
+                if let lease = try files.load(RenewalLease.self, from: kind.file),
+                   lease.epoch == epoch, lease.expiresAtMs > now.gwmMilliseconds { return .wait }
+                let lease = RenewalLease(owner: UUID(), epoch: epoch, expiresAtMs: now.gwmMilliseconds + 30_000)
+                try files.save(lease, to: kind.file)
+                return .owner(session, lease)
+            }
+            switch admission {
+            case let .done(result): return result
+            case .wait: try await Task.sleep(nanoseconds: 50_000_000)
+            case let .owner(session, lease):
+                defer { release(kind, lease) }
+                return try await perform(kind, session: session, lease: lease, password: password)
+            }
         }
-        let now = clock()
-        guard Self.securityNeedsRefresh(session, now: now) else { return .notNeeded }
-        let nowMs = Self.milliseconds(now)
-        if let blocked = session.securityRefreshBlockedUntilMs, nowMs < blocked {
-            return .blocked(untilMs: blocked)
-        }
+        throw SessionRefreshFailure.renewalBusy
+    }
 
+    private func release(_ kind: RenewalKind, _ lease: RenewalLease) {
+        try? store.db.transaction { files in
+            if try files.load(RenewalLease.self, from: kind.file) == lease { try files.remove(kind.file) }
+        }
+    }
+
+    private func perform(
+        _ kind: RenewalKind, session: SessionFile, lease: RenewalLease, password: String?
+    ) async throws -> SessionRefreshOutcome {
+        let headers = SessionHeaders(accessToken: session.accessToken.isEmpty ? nil : session.accessToken, vin: session.vin)
+        let change: Change
         do {
-            let request = try SessionEndpoints.securityToken(securityPwd: securityPwd)
-            let response = try await gateway.send(request, session: headers(for: session))
-            guard let token = Self.tokenValue(response.data), !token.isEmpty else {
-                throw GatewayFailure.invalidEnvelope
+            try Task.checkCancellation()
+            switch kind {
+            case .security:
+                guard let password, !password.isEmpty else { throw SessionRefreshFailure.missingCredential("securityPwd") }
+                let request = try SessionEndpoints.securityToken(securityPwd: password)
+                let response = try await gateway.send(request, session: headers)
+                guard let token = response.data?.stringValue, !token.isEmpty else { throw GatewayFailure.invalidEnvelope }
+                let now = clock()
+                let expiry = JWT.expiration(token) ?? now.addingTimeInterval(30 * 24 * 3600)
+                guard expiry > now else { throw GatewayFailure.invalidEnvelope }
+                change = .security(token, Int64(expiry.timeIntervalSince1970.rounded()))
+            case .access:
+                guard let id = session.ssoId, !id.isEmpty else { throw SessionRefreshFailure.missingCredential("ssoId") }
+                guard let phone = session.phone, !phone.isEmpty else { throw SessionRefreshFailure.missingCredential("phone") }
+                guard let sso = session.ssoToken, !sso.isEmpty else { throw SessionRefreshFailure.missingCredential("ssoToken") }
+                guard !session.deviceId.isEmpty else { throw SessionRefreshFailure.missingCredential("deviceId") }
+                change = .access(try await AccessGrant.exchange(
+                    gateway: gateway, deviceId: session.deviceId, phone: phone, ssoId: id,
+                    ssoToken: sso, ptToken: session.ptToken, headers: headers, now: clock()
+                ))
             }
-            var updated = session
-            updated.securityToken = token
-            updated.securityTokenExpiresAt = Self.expirySeconds(
-                token,
-                fallbackSeconds: 30 * 24 * 3600,
-                now: now
-            )
-            updated.securityRefreshBlockedUntilMs = nil
-            updated.sessionRevision = session.sessionRevision + 1
-            updated.updatedAtMs = nowMs
-            let committed = try store.save(
-                updated,
-                expectedEpoch: session.identityEpoch,
-                expectedRevision: session.sessionRevision
-            )
-            return committed ? .refreshed(revision: updated.sessionRevision) : .stale
         } catch let failure as GatewayFailure {
-            if case let .business(code, message) = failure, code == "551021" || code == "551101" {
-                persistBackoff(session, blockAccess: false, nowMs: nowMs)
-                throw SessionRefreshFailure.rejected(code: code, message: message)
-            }
-            persistBackoff(session, blockAccess: false, nowMs: nowMs)
-            throw SessionRefreshFailure.retryable(
-                backoffUntilMs: nowMs + Self.failureBackoffMs,
-                reason: Self.describe(failure)
-            )
-        }
-    }
-
-    private func performAccessRefresh() async throws -> SessionRefreshOutcome {
-        guard let session = try store.load(), session.status == .active else {
-            throw SessionRefreshFailure.notSignedIn
-        }
-        let now = clock()
-        guard Self.accessNeedsRefresh(session, now: now) else { return .notNeeded }
-        let nowMs = Self.milliseconds(now)
-        if let blocked = session.accessRefreshBlockedUntilMs, nowMs < blocked {
-            return .blocked(untilMs: blocked)
-        }
-        guard let ssoId = session.ssoId, !ssoId.isEmpty else {
-            throw SessionRefreshFailure.missingCredential("ssoId")
-        }
-        guard let phone = session.phone, !phone.isEmpty else {
-            throw SessionRefreshFailure.missingCredential("phone")
-        }
-        guard let ssoToken = session.ssoToken, !ssoToken.isEmpty else {
-            throw SessionRefreshFailure.missingCredential("ssoToken")
-        }
-
-        do {
-            let request = try SessionEndpoints.accessToken(
-                deviceId: session.deviceId,
-                phone: phone,
-                ssoId: ssoId,
-                ssoToken: ssoToken
-            )
-            let response = try await gateway.send(request, session: headers(for: session))
-            let data = response.decodedData?.objectValue
-            guard let accessToken = data?["accessToken"]?.stringValue, !accessToken.isEmpty else {
-                throw GatewayFailure.invalidEnvelope
-            }
-            var updated = session
-            updated.accessToken = accessToken
-            updated.accessTokenExpiresAt = Self.expirySeconds(
-                accessToken,
-                fallbackSeconds: 7 * 24 * 3600,
-                now: now
-            )
-            if let rotated = data?["ssoToken"]?.stringValue, !rotated.isEmpty {
-                updated.ssoToken = rotated
-            }
-            if let rotated = data?["ptToken"]?.stringValue, !rotated.isEmpty {
-                updated.ptToken = rotated
-            }
-            updated.accessRefreshBlockedUntilMs = nil
-            updated.sessionRevision = session.sessionRevision + 1
-            updated.updatedAtMs = nowMs
-            let committed = try store.save(
-                updated,
-                expectedEpoch: session.identityEpoch,
-                expectedRevision: session.sessionRevision
-            )
-            return committed ? .refreshed(revision: updated.sessionRevision) : .stale
-        } catch let failure as GatewayFailure {
+            if failure == .transport(.cancelled) || Task.isCancelled { throw CancellationError() }
+            let until = clock().gwmMilliseconds + Self.failureBackoffMs
+            guard try commit(.backoff(until), kind: kind, lease: lease, base: session) != nil else { return .stale }
             if case let .business(code, message) = failure,
-               code == "401" || code == "UNAUTHORIZED" {
-                persistBackoff(session, blockAccess: true, nowMs: nowMs)
+               (kind == .access && ["401", "UNAUTHORIZED"].contains(code)) ||
+               (kind == .security && ["551021", "551101"].contains(code)) {
                 throw SessionRefreshFailure.rejected(code: code, message: message)
             }
-            persistBackoff(session, blockAccess: true, nowMs: nowMs)
-            throw SessionRefreshFailure.retryable(
-                backoffUntilMs: nowMs + Self.failureBackoffMs,
-                reason: Self.describe(failure)
-            )
+            throw SessionRefreshFailure.retryable(backoffUntilMs: until, reason: failure.diagnosticName)
+        }
+        guard let revision = try commit(change, kind: kind, lease: lease, base: session) else { return .stale }
+        return .refreshed(revision: revision)
+    }
+
+    /// Merge only our token's fields. The other token may have advanced the revision
+    /// while the network was running. Ownership and the original token must still match.
+    private func commit(_ change: Change, kind: RenewalKind, lease: RenewalLease, base: SessionFile) throws -> Int? {
+        try store.db.transaction { files in
+            let now = clock()
+            guard let current = try files.session(), current.status == .active,
+                  current.identityEpoch == base.identityEpoch, current.sessionRevision >= base.sessionRevision,
+                  current.ssoId == base.ssoId, current.vin == base.vin,
+                  try files.load(RenewalLease.self, from: kind.file) == lease,
+                  now.gwmMilliseconds < lease.expiresAtMs,
+                  kind.blocked(current) == kind.blocked(base) else { return nil }
+            switch kind {
+            case .access:
+                guard current.accessToken == base.accessToken, current.ssoToken == base.ssoToken else { return nil }
+            case .security:
+                guard current.securityToken == base.securityToken else { return nil }
+            }
+            var updated = current
+            switch change {
+            case let .access(grant):
+                updated.accessToken = grant.token
+                updated.accessTokenExpiresAt = grant.expires
+                updated.accessTokenIssuedAt = now.gwmMilliseconds / 1000
+                updated.ssoToken = grant.ssoToken
+                updated.ptToken = grant.ptToken
+                updated.accessRefreshBlockedUntilMs = nil
+            case let .security(token, expiration):
+                updated.securityToken = token
+                updated.securityTokenExpiresAt = expiration
+                updated.securityRefreshBlockedUntilMs = nil
+            case let .backoff(until):
+                if kind == .access { updated.accessRefreshBlockedUntilMs = until }
+                else { updated.securityRefreshBlockedUntilMs = until }
+            }
+            updated.updatedAtMs = now.gwmMilliseconds
+            updated.sessionRevision += 1
+            guard try files.commit(updated, replacing: current, rotate: false) else { return nil }
+            return updated.sessionRevision
         }
     }
+}
 
-    /// Records the minimum spacing after a failure. It keeps the same revision
-    /// and identity, so a concurrent newer session simply wins (the write is
-    /// rejected as stale) instead of being overwritten.
-    private func persistBackoff(_ session: SessionFile, blockAccess: Bool, nowMs: Int64) {
-        var updated = session
-        if blockAccess {
-            updated.accessRefreshBlockedUntilMs = nowMs + Self.failureBackoffMs
-        } else {
-            updated.securityRefreshBlockedUntilMs = nowMs + Self.failureBackoffMs
-        }
-        _ = try? store.save(
-            updated,
-            expectedEpoch: session.identityEpoch,
-            expectedRevision: session.sessionRevision
-        )
-    }
-
-    private func headers(for session: SessionFile) -> SessionHeaders {
-        SessionHeaders(
-            accessToken: session.accessToken.isEmpty ? nil : session.accessToken,
-            tokenId: nil,
-            vin: session.vin,
-            securityToken: nil
-        )
-    }
-
-    /// A missing token or missing expiry means "must fetch": otherwise a fresh
-    /// login, which has no securityToken yet, would never obtain one.
-    private static func securityNeedsRefresh(_ session: SessionFile, now: Date) -> Bool {
-        if session.securityToken.isEmpty || session.securityTokenExpiresAt == nil { return true }
-        return session.shouldRefreshSecurityToken(now: now)
-    }
-
-    private static func accessNeedsRefresh(_ session: SessionFile, now: Date) -> Bool {
-        if session.accessToken.isEmpty || session.accessTokenExpiresAt == nil { return true }
-        return session.shouldRefreshAccessToken(now: now)
-    }
-
-    private static func tokenValue(_ value: JSONValue?) -> String? {
-        guard let value else { return nil }
-        if let text = value.stringValue { return text }
-        return value.decodedJSONValue?.stringValue
-    }
-
-    /// Expiry is stored in **seconds**, matching the JWT `exp` claim it is
-    /// derived from; `updatedAtMs` stays in milliseconds (§7.6 requires explicit
-    /// units, and `SessionFile` documents them per field).
-    private static func expirySeconds(_ token: String, fallbackSeconds: TimeInterval, now: Date) -> Int64 {
-        if let expiration = JWT.expiration(token) {
-            return Int64(expiration.timeIntervalSince1970.rounded())
-        }
-        return Int64(now.addingTimeInterval(fallbackSeconds).timeIntervalSince1970.rounded())
-    }
-
-    private static func milliseconds(_ date: Date) -> Int64 {
-        Int64((date.timeIntervalSince1970 * 1000).rounded())
-    }
-
-    private static func describe(_ failure: GatewayFailure) -> String {
-        switch failure {
+extension GatewayFailure {
+    var diagnosticName: String {
+        switch self {
         case .invalidURL: "invalidURL"
         case .invalidBodyEncoding: "invalidBodyEncoding"
         case .transport: "transport"

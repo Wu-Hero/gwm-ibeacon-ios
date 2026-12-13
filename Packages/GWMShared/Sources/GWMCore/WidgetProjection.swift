@@ -6,10 +6,14 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     public enum Phase: String, Codable, Sendable {
         case none
         case pending
+        case sending
         case accepted
         case unknown
         /// The gateway answered with a business rejection: the vehicle did not act.
         case rejected
+        case cancelled
+        case confirmed
+        case unconfirmed
     }
 
     public struct Target: Codable, Sendable, Equatable {
@@ -23,6 +27,27 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
             self.sentinelOn = sentinelOn
         }
     }
+
+    public struct Control: Codable, Sendable, Equatable {
+        public let id: String
+        public let phase: Phase
+        public let deadlineMs: Int64
+        public let optimisticValue: Bool?
+
+        public init(id: String, phase: Phase, deadlineMs: Int64, optimisticValue: Bool?) {
+            self.id = id
+            self.phase = phase
+            self.deadlineMs = deadlineMs
+            self.optimisticValue = optimisticValue
+        }
+    }
+
+    public var doorControl: Control?
+    public var trunkControl: Control?
+    public var lockSampleAtMs: Int64?
+    public var trunkSampleAtMs: Int64?
+    /// Earliest pending read-only check. A timeline may wake later than this date.
+    public var nextConfirmationAtMs: Int64?
 
     public var schemaVersion: Int
     public var version: Int
@@ -46,7 +71,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     public var stale: Bool
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         version: Int,
         sampleAtMs: Int64? = nil,
         generatedAtMs: Int64,
@@ -92,6 +117,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     /// Value the widget should render: target while a command is pending or
     /// accepted, otherwise the last confirmed sample.
     public func displayLocked() -> Bool? {
+        if let doorControl { return doorControl.optimisticValue ?? locked }
         if phase == .pending || phase == .accepted, let targetLocked = target?.locked {
             return targetLocked
         }
@@ -99,6 +125,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     }
 
     public func displayTrunkOpen() -> Bool? {
+        if let trunkControl { return trunkControl.optimisticValue ?? trunkOpen }
         if phase == .pending || phase == .accepted, let targetTrunk = target?.trunkOpen {
             return targetTrunk
         }
@@ -121,6 +148,27 @@ public struct CommandLedgerEntry: Codable, Sendable, Equatable {
         /// Commands without a Widget state (find, engine). They are recorded for
         /// send evidence but never block another command.
         case stateless
+    }
+
+    public enum Source: String, Codable, Sendable {
+        case app, widget
+    }
+
+    // Legacy records lack identity or deadline and are never eligible for recovery.
+    public var identity: ProjectionIdentity?
+    public var source: Source?
+    public var baselineAtMs: Int64?
+    public var sentAtMs: Int64?
+    public var receiptAtMs: Int64?
+    public var deadlineMs: Int64?
+    public var confirmDueAtMs: Int64?
+
+    public var isOpen: Bool {
+        guard settledAtMs == nil, deadlineMs != nil, identity != nil else { return false }
+        switch phase {
+        case .pending, .sending, .accepted, .unknown: return true
+        default: return false
+        }
     }
 
     public var id: String
