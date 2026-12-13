@@ -12,9 +12,11 @@ public enum StorageError: Error, Sendable, Equatable {
 /// Resolves the App Group container. Tests pass an explicit temporary root.
 public struct StorageLayout: Sendable {
     public let root: URL
+    public let isStandalone: Bool
 
-    public init(root: URL) {
+    public init(root: URL, isStandalone: Bool = false) {
         self.root = root
+        self.isStandalone = isStandalone
     }
 
     public static func appGroup(_ identifier: String = "group.com.gwm.ibeacon") throws -> StorageLayout {
@@ -40,6 +42,8 @@ public struct StorageLayout: Sendable {
         }
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        } catch let error as CocoaError where [.fileReadNoPermission, .fileWriteNoPermission].contains(error.code) {
+            throw StorageError.protectedData
         } catch {
             throw StorageError.cannotCreateDirectory
         }
@@ -93,12 +97,14 @@ public struct AtomicJSONStore: Sendable {
         try layout.ensureDirectory(layout.root)
         let data = try Self.encoder().encode(value)
         try beforeWrite?(name)
-        try data.write(to: url, options: [.atomic])
+        try writeProtected(data, to: url)
+    }
+
+    func writeProtected(_ data: Data, to url: URL) throws {
         #if os(iOS)
-        try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: url, options: .atomic)
         #endif
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
@@ -119,6 +125,16 @@ public struct AtomicJSONStore: Sendable {
 extension AtomicJSONStore {
     /// The closure uses only unlocked primitives. Never call a public store or await here.
     func transaction<T>(_ body: (AtomicJSONStore) throws -> T) throws -> T {
+        try exclusively { files in
+            guard try files.load(Bool.self, from: StorageSelection.pending) == nil else {
+                throw StorageError.migrationRequired
+            }
+            return try body(files)
+        }
+    }
+
+    /// Only the startup migration can enter a store with a pending handover.
+    func exclusively<T>(_ body: (AtomicJSONStore) throws -> T) throws -> T {
         try layout.ensureDirectory(layout.root)
         return try withFileLock(layout.url(".store.lock")) { try body(self) }
     }

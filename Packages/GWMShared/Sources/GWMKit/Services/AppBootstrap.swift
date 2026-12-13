@@ -6,7 +6,7 @@ public enum BootstrapFailure: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .configuration: "尚未配置车辆服务，请使用已配置的个人构建。"
+        case .configuration: "当前安装包缺少所需的服务参数。"
         case .protectedData: "请先解锁设备，再重试。"
         case .migrationRequired: "请打开主 App 完成车辆数据更新。"
         case .container: "无法访问共享空间，请检查主 App 与小组件的签名及 App Group。"
@@ -31,7 +31,7 @@ public enum BootstrapFailure: Error, LocalizedError, Sendable, Equatable {
 
 struct RuntimeConfiguration: Sendable {
     let group: String
-    let signing: SigningCredentials
+    let signing: SigningCredentials?
     let account: AccountCredentials?
     let deviceToken: String?
     let control: String?
@@ -39,13 +39,17 @@ struct RuntimeConfiguration: Sendable {
     init(_ values: [String: String]) throws {
         func value(_ key: String) -> String? {
             guard let raw = values[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty, !raw.hasPrefix("$("), !raw.hasPrefix("$" + "{") else { return nil }
+                  !raw.isEmpty, !raw.hasPrefix("$("), !raw.hasPrefix("$" + "{"),
+                  !raw.hasPrefix("<") else { return nil }
             return raw
         }
-        guard let group = value("GWMGroupID"), let key = value("GWMBusinessKey"),
-              let secret = value("GWMBusinessSecret") else { throw BootstrapFailure.configuration }
+        guard let group = value("GWMGroupID") else { throw BootstrapFailure.configuration }
         self.group = group
-        signing = SigningCredentials(appKey: key, authSecret: secret)
+        if let key = value("GWMBusinessKey"), let secret = value("GWMBusinessSecret") {
+            signing = SigningCredentials(appKey: key, authSecret: secret)
+        } else {
+            signing = nil
+        }
         if let short = value("GWMAccountSecret32"), short.count == 32,
            let long = value("GWMAccountSecret36"), long.count == 36,
            let password = value("GWMAccountPassword") {
@@ -56,18 +60,95 @@ struct RuntimeConfiguration: Sendable {
         deviceToken = value("GWMDeviceToken")
         control = value("GWMControlCredential")
     }
+
+    var loginIssue: String? {
+        if account == nil { return "此安装包缺少短信服务参数，暂时无法获取验证码。" }
+        if signing == nil { return "此安装包缺少车辆查询服务参数，暂时无法完成登录。" }
+        if deviceToken == nil { return "此安装包缺少登录所需的设备参数。" }
+        return nil
+    }
+}
+
+/// Local state survives a build change even if the new installation cannot go online.
+public struct ApplicationAccess: Sendable {
+    public let runtime: VehicleRuntime?
+    public let observations: VehicleObservationService
+    public let loginIssue: String?
+    public var isStandalone: Bool { observations.store.db.layout.isStandalone }
+
+    public func signOut() async throws {
+        let store = SessionStore(layout: observations.store.db.layout)
+        _ = try await SessionIdentityService(store: store).signOut()
+    }
 }
 
 public enum AppBootstrap {
     public enum Role: Sendable { case app, widget }
 
+    public static func application(protectedDataAvailable: Bool) async throws -> ApplicationAccess {
+        do {
+            let config = try configuration()
+            let layout = try storage(.app, config: config, available: protectedDataAvailable)
+            return try await application(config: config, db: AtomicJSONStore(layout: layout), transport: URLSessionTransport())
+        } catch { throw BootstrapFailure.mapped(error) }
+    }
+
+    static func application(config: RuntimeConfiguration, db: AtomicJSONStore,
+                            transport: any HTTPTransporting) async throws -> ApplicationAccess {
+        if config.signing == nil {
+            _ = try install(.app, db: db)
+            let lifecycle = SessionIdentityService(store: SessionStore(layout: db.layout))
+            _ = try await lifecycle.restore()
+            return ApplicationAccess(runtime: nil, observations: VehicleObservationService(layout: db.layout),
+                                     loginIssue: config.loginIssue)
+        }
+        let runtime = try await prepare(.app, config: config, db: db, transport: transport)
+        return ApplicationAccess(runtime: runtime, observations: runtime.observations, loginIssue: config.loginIssue)
+    }
+
+    private static func configuration() throws -> RuntimeConfiguration {
+        try RuntimeConfiguration(Bundle.main.infoDictionary?.compactMapValues { $0 as? String } ?? [:])
+    }
+
+    private static func storage(_ role: Role, config: RuntimeConfiguration, available: Bool) throws -> StorageLayout {
+        try StorageSelection.resolve(role, group: config.group, protectedDataAvailable: available,
+            privateRoot: URL.applicationSupportDirectory.appendingPathComponent("VehicleStore", isDirectory: true))
+    }
+
     public static func live(_ role: Role) async throws -> VehicleRuntime {
         do {
-            let values = Bundle.main.infoDictionary?.compactMapValues { $0 as? String } ?? [:]
-            let config = try RuntimeConfiguration(values)
-            let layout = try StorageLayout.appGroup(config.group)
+            let config = try configuration()
+            let layout = try storage(role, config: config, available: true)
             return try await prepare(role, config: config, db: AtomicJSONStore(layout: layout), transport: URLSessionTransport())
         } catch { throw BootstrapFailure.mapped(error) }
+    }
+
+    private static func install(_ role: Role, db: AtomicJSONStore) throws -> String {
+        guard role == .app || !db.layout.isStandalone else { throw BootstrapFailure.container }
+        return try db.transaction { files -> String in
+            let session = try files.session()
+            if let session, session.schemaVersion != 1 { throw BootstrapFailure.migrationRequired }
+            if role == .widget, let session, session.isActive,
+               session.identityEpoch.isEmpty || session.vin.map({ VehicleIdentity.normalizedVIN($0) != $0 }) == true {
+                throw BootstrapFailure.migrationRequired
+            }
+            try files.prepareVehicleState(role: role)
+            let deviceFile = StorageSelection.installation
+            let installed = try files.load(String.self, from: deviceFile)
+            let existing = session?.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let installed, installed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw BootstrapFailure.corrupt
+            }
+            if let session, session.isActive, existing?.isEmpty != false { throw BootstrapFailure.corrupt }
+            let identifier = [existing, installed].compactMap { $0 }.first { !$0.isEmpty }
+            if role == .widget {
+                guard let identifier else { throw BootstrapFailure.migrationRequired }
+                return identifier
+            }
+            let id = identifier ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            if installed != id { try files.save(id, to: deviceFile) }
+            return id
+        }
     }
 
     static func prepare(
@@ -75,33 +156,12 @@ public enum AppBootstrap {
         clock: @escaping @Sendable () -> Date = { Date() }
     ) async throws -> VehicleRuntime {
         do {
-            let device = try db.transaction { files -> String in
-                let session = try files.session()
-                if let session, session.schemaVersion != 1 { throw BootstrapFailure.migrationRequired }
-                if role == .widget, let session, session.isActive,
-                   session.identityEpoch.isEmpty || session.vin.map({ VehicleIdentity.normalizedVIN($0) != $0 }) == true {
-                    throw BootstrapFailure.migrationRequired
-                }
-                try files.prepareVehicleState(role: role)
-                let deviceFile = "installation.json"
-                let installed = try files.load(String.self, from: deviceFile)
-                let existing = session?.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let installed, installed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    throw BootstrapFailure.corrupt
-                }
-                if let session, session.isActive, existing?.isEmpty != false { throw BootstrapFailure.corrupt }
-                let identifier = [existing, installed].compactMap { $0 }.first { !$0.isEmpty }
-                if role == .widget {
-                    guard let identifier else { throw BootstrapFailure.migrationRequired }
-                    return identifier
-                }
-                let id = identifier ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-                if installed != id { try files.save(id, to: deviceFile) }
-                return id
-            }
+            let device = try install(role, db: db)
+            guard let signing = config.signing else { throw BootstrapFailure.configuration }
+            let traced = DiagnosticTransport(base: transport, layout: db.layout, clock: clock)
             let service = try VehicleService(
-                layout: db.layout, transport: transport, account: role == .app ? config.account : nil,
-                signing: config.signing, deviceId: device, securityCredential: { _ in config.control }, clock: clock
+                layout: db.layout, transport: traced, account: role == .app ? config.account : nil,
+                signing: signing, deviceId: device, securityCredential: { _ in config.control }, clock: clock
             )
             if role == .app { try await service.prepareApp() }
             let observations = VehicleObservationService(layout: db.layout, clock: clock)

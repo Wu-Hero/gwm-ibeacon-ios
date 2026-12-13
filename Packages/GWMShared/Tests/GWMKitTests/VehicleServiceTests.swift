@@ -234,4 +234,66 @@ final class VehicleServiceTests: ServiceTestCase {
         let requests = await mock.count()
         XCTAssertEqual(requests, 2)
     }
+
+    func testStandaloneLoginReadLogoutAndDifferentAccountDoNotShareVehicle() async throws {
+        let db = AtomicJSONStore(layout: StorageLayout(root: layout.directory("single"), isStandalone: true))
+        let config = try RuntimeConfiguration([
+            "GWMGroupID": "group.test", "GWMBusinessKey": Fixture.signing.appKey,
+            "GWMBusinessSecret": Fixture.signing.authSecret, "GWMDeviceToken": "synthetic",
+            "GWMAccountSecret32": Fixture.account.secret32, "GWMAccountSecret36": Fixture.account.secret36,
+            "GWMAccountPassword": Fixture.account.aesPassword
+        ])
+        let first = MockTransport { request in
+            switch request.url?.lastPathComponent {
+            case "send": return (200, #"{"code":0}"#)
+            case "sms-login": return (200, try LoginScript.account())
+            case "loginSSOAccount": return (200, LoginScript.grant)
+            case "query-vehicle-list": return (200, LoginScript.single)
+            case "getLastStatus": return (200, LoginScript.status)
+            default: XCTFail("Unexpected first account request"); throw CancellationError()
+            }
+        }
+        let one = try await AppBootstrap.application(config: config, db: db, transport: first)
+        let runtime = try XCTUnwrap(one.runtime)
+        XCTAssertTrue(one.isStandalone)
+        XCTAssertFalse(runtime.canControl)
+        try await runtime.service.requestCode(phone: "13800000000")
+        let list = try await runtime.login(phone: "13800000000", code: "123456")
+        let owner = try XCTUnwrap(list.selected)
+        XCTAssertEqual(owner.vin, Fixture.vin)
+        _ = try await runtime.service.refresh()
+        let cached = try await one.observations.current()
+        XCTAssertEqual(cached.session, .ready(owner))
+        XCTAssertEqual(cached.snapshot?.locked, true)
+        let originalID = try XCTUnwrap(db.session()?.deviceId)
+        try await one.signOut()
+        XCTAssertEqual(try db.session()?.status, .signedOut)
+        let second = MockTransport { request in
+            switch request.url?.lastPathComponent {
+            case "sms-login":
+                let clear = #"{"userId":"other","ssoToken":"other-ticket"}"#
+                let body = try GAEnvelope.encrypt(clear, password: Fixture.account.aesPassword, salt: Data(repeating: 3, count: 8))
+                return (200, #"{"code":0,"data":"\#(body)"}"#)
+            case "loginSSOAccount": return (200, LoginScript.grant)
+            case "query-vehicle-list": return (200, LoginScript.none)
+            default: XCTFail("Unexpected second account request"); throw CancellationError()
+            }
+        }
+        let two = try await AppBootstrap.application(config: config, db: db, transport: second)
+        let other = try XCTUnwrap(two.runtime)
+        let empty = try await other.login(phone: "13800000001", code: "654321")
+        XCTAssertNil(empty.selected)
+        XCTAssertTrue(empty.vehicles.isEmpty)
+        let screen = try await two.observations.current()
+        XCTAssertEqual(screen.session, .needsVehicle)
+        XCTAssertNil(screen.snapshot)
+        XCTAssertNil(screen.projection)
+        XCTAssertEqual(try db.session()?.deviceId, originalID)
+        XCTAssertNotEqual(try db.session()?.identityEpoch, owner.identityEpoch)
+        XCTAssertEqual(try db.session()?.ssoId, "other")
+        let firstCalls = await first.count()
+        let secondCalls = await second.count()
+        XCTAssertEqual(firstCalls, 5)
+        XCTAssertEqual(secondCalls, 3)
+    }
 }
