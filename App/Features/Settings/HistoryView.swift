@@ -97,11 +97,16 @@ private struct HistoryList: View {
             }
         }
         .task(id: filter) { await load() }
-        .refreshable { if !loading { await load() } }
+        .refreshable { await refresh() }
     }
 
     private var phases: [WidgetProjection.Phase] {
         [.pending, .sending, .accepted, .confirmed, .unconfirmed, .unknown, .rejected, .cancelled]
+    }
+
+    private func refresh() async {
+        guard !loading else { return }
+        await load()
     }
 
     private func load(more: Bool = false) async {

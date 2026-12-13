@@ -32,6 +32,7 @@ final class VehicleArtworkTests: ServiceTestCase {
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil))
         let metadata: [CFString: Any] = [
             kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFArtist: "TEST-ARTIST"],
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: "TEST-COMMENT"],
             kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 20.0, kCGImagePropertyGPSLatitudeRef: "N"]
         ]
         CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), metadata as CFDictionary)
@@ -42,6 +43,11 @@ final class VehicleArtworkTests: ServiceTestCase {
     func testDownsampledPNGStripsOriginalMetadataAndPreservesProportions() async throws {
         let input = try picture(.jpeg)
         XCTAssertNotNil(input.range(of: Data("TEST-ARTIST".utf8)))
+        let original = try XCTUnwrap(CGImageSourceCreateWithData(input as CFData, nil))
+        let metadata = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(original, 0, nil) as? [CFString: Any])
+        let inputExif = try XCTUnwrap(metadata[kCGImagePropertyExifDictionary] as? [CFString: Any])
+        XCTAssertNotNil(inputExif[kCGImagePropertyExifUserComment])
+        XCTAssertNotNil(metadata[kCGImagePropertyGPSDictionary])
         for kind in [VehicleArtworkKind.vehicle, .marker] {
             let draft = try await VehicleArtwork(input, for: kind)
             XCTAssertNil(draft.data.range(of: Data("TEST-ARTIST".utf8)))
@@ -53,7 +59,13 @@ final class VehicleArtworkTests: ServiceTestCase {
             XCTAssertEqual(image.width, image.height * 2)
             let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
             XCTAssertNil(properties[kCGImagePropertyGPSDictionary])
-            XCTAssertNil(properties[kCGImagePropertyExifDictionary])
+            XCTAssertNil(draft.data.range(of: Data("TEST-COMMENT".utf8)))
+            if let raw = properties[kCGImagePropertyExifDictionary] {
+                let exif = try XCTUnwrap(raw as? [CFString: Any])
+                let generated: Set<CFString> = [kCGImagePropertyExifColorSpace,
+                    kCGImagePropertyExifPixelXDimension, kCGImagePropertyExifPixelYDimension]
+                XCTAssertTrue(Set(exif.keys).isSubset(of: generated))
+            }
         }
     }
 

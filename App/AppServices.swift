@@ -84,6 +84,9 @@ struct WidgetContent: Equatable {
         value?.version = 0
         value?.generatedAtMs = 0
         value?.lastFetchAtMs = nil
+        // App-only sensors update frequently and are not rendered by the card.
+        value?.comfort = nil
+        value?.comfortControls = nil
         value?.lockSampleAtMs = screen?.projection?.lockSampleAtMs.map { $0 / 60_000 }
         value?.trunkSampleAtMs = screen?.projection?.trunkSampleAtMs.map { $0 / 60_000 }
         value?.sentinelSampleAtMs = screen?.projection?.sentinelSampleAtMs.map { $0 / 60_000 }

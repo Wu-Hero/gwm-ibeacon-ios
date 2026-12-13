@@ -1,0 +1,70 @@
+import GWMCore
+import GWMKit
+import MapKit
+import UIKit
+import XCTest
+@testable import GwmIbeacon
+
+final class VehicleMapTests: XCTestCase {
+    private let owner = ProjectionIdentity(vin: "ABC12345678901234", ssoId: "example", identityEpoch: "first")
+
+    private func viewport(_ identity: ProjectionIdentity, lat: Double = 25, lon: Double = 40) throws -> VehicleMapViewport {
+        let sample = VehicleSnapshot(latitude: lat, longitude: lon)
+        let place = try XCTUnwrap(VehiclePlace(.init(session: .ready(identity), snapshot: sample)))
+        return .init(place: place, size: CGSize(width: 320, height: 700), focusY: 400, dark: false)
+    }
+
+    @MainActor
+    func testSnapshotRequiresSameAccountVehicleEpochExactPositionAndFreshTime() throws {
+        let view = try viewport(owner)
+        let date = Date(timeIntervalSince1970: 1_760_000_000)
+        let image = UIGraphicsImageRenderer(size: view.size).image { context in
+            context.fill(CGRect(origin: .zero, size: view.size))
+        }
+        let cached = VehicleMapSnapshot(viewport: view, image: image, point: CGPoint(x: 160, y: 400), created: date)
+        XCTAssertTrue(cached.valid(for: view, at: date.addingTimeInterval(299)))
+        XCTAssertFalse(cached.valid(for: view, at: date.addingTimeInterval(300)))
+        XCTAssertFalse(cached.valid(for: view, at: date.addingTimeInterval(-1)))
+        XCTAssertFalse(cached.valid(for: try viewport(owner, lat: 25.000001), at: date))
+        XCTAssertFalse(cached.valid(for: try viewport(owner, lon: 40.000001), at: date))
+        var other = owner
+        other.identityEpoch = "second"
+        XCTAssertFalse(cached.valid(for: try viewport(other), at: date))
+        other = owner
+        other.ssoId = "different"
+        XCTAssertFalse(cached.valid(for: try viewport(other), at: date))
+        other = owner
+        other.vin = "XYZ12345678901234"
+        XCTAssertFalse(cached.valid(for: try viewport(other), at: date))
+    }
+
+    func testMapCentersOnGapAndKeepsOriginalPositionSample() throws {
+        let view = try viewport(owner)
+        let point = MKMapPoint(view.place.coordinate)
+        XCTAssertEqual((point.y - view.rect.origin.y) / view.rect.height * view.size.height, view.focusY, accuracy: 0.001)
+        var sample = VehicleSnapshot(capturedAtMs: 500, latitude: 25, longitude: 40)
+        sample.sampleTimesMs = ["position": 200]
+        let screen = VehicleScreen(session: .ready(owner), snapshot: sample)
+        XCTAssertEqual(VehiclePlace.sampleTime(in: screen), 200)
+        XCTAssertNil(VehiclePlace(.init(session: .signedOut, snapshot: sample)))
+        for (lat, lon) in [(0.0, 0.0), (91, 10), (10, -181), (.nan, 30)] {
+            let bad = VehicleSnapshot(latitude: lat, longitude: lon)
+            XCTAssertNil(VehiclePlace(.init(session: .ready(owner), snapshot: bad)))
+        }
+    }
+
+    @MainActor
+    func testParkingDecoderRejectsGarbageAndBoundsDecodedPixels() async throws {
+        let invalid = await ParkingImageDecoder.shared.decode(Data("invalid".utf8))
+        XCTAssertNil(invalid)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = CGSize(width: 2_000, height: 100)
+        let data = UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        let result = await ParkingImageDecoder.shared.decode(data)
+        let photo = try XCTUnwrap(result)
+        XCTAssertLessThanOrEqual(photo.width, 1_440)
+    }
+}

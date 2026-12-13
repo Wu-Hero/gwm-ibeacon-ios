@@ -222,7 +222,7 @@ private struct ParkingZoom: View {
                     Button("缩小", systemImage: "minus.magnifyingglass") { scale = bounded(scale / 1.5) }
                         .disabled(scale <= 1)
                     Spacer()
-                    Button(scale.formatted(.percent.precision(.fractionLength(0)))) { scale = 1 }
+                    Button(Double(scale).formatted(.percent.precision(.fractionLength(0)))) { scale = 1 }
                         .accessibilityLabel("恢复原始大小")
                     Spacer()
                     Button("放大", systemImage: "plus.magnifyingglass") { scale = bounded(scale * 1.5) }

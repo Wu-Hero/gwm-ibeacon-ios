@@ -102,7 +102,7 @@ struct VehicleArtworkStore {
             let data = try handle.read(upToCount: VehicleArtwork.byteLimit + 1) ?? Data()
             _ = try VehicleArtwork.source(data, storedAs: kind)
             return data
-        } catch CocoaError.fileReadNoSuchFile {
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
             return nil
         } catch CocoaError.fileReadNoPermission {
             throw StorageError.protectedData
