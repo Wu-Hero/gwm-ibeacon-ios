@@ -104,6 +104,21 @@ final class SessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(loaded.identityEpoch, "EPOCH-1")
     }
 
+    func testMissingSecurityTokenIsFetchedOnFirstLogin() async throws {
+        let store = makeStore()
+        var session = makeSession()
+        session.securityToken = ""
+        session.securityTokenExpiresAt = nil
+        try store.save(session)
+        let transport = ScriptedTransport { _ in (200, #"{"code":"000000","data":"SEC-FIRST"}"#) }
+
+        let outcome = try await makeCoordinator(transport, store: store)
+            .refreshSecurityTokenIfNeeded(securityPwd: "CIPHER")
+
+        XCTAssertEqual(outcome, .refreshed(revision: 1))
+        XCTAssertEqual(try store.load()?.securityToken, "SEC-FIRST")
+    }
+
     func testNoRequestWhenSecurityTokenIsStillFresh() async throws {
         let store = makeStore()
         try store.save(makeSession(securityRemaining: 20 * 24 * 3600))

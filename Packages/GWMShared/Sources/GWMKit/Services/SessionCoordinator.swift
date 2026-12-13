@@ -70,7 +70,7 @@ public actor SessionCoordinator {
             throw SessionRefreshFailure.notSignedIn
         }
         let now = clock()
-        guard session.shouldRefreshSecurityToken(now: now) else { return .notNeeded }
+        guard Self.securityNeedsRefresh(session, now: now) else { return .notNeeded }
         let nowMs = Self.milliseconds(now)
         if let blocked = session.securityRefreshBlockedUntilMs, nowMs < blocked {
             return .blocked(untilMs: blocked)
@@ -116,7 +116,7 @@ public actor SessionCoordinator {
             throw SessionRefreshFailure.notSignedIn
         }
         let now = clock()
-        guard session.shouldRefreshAccessToken(now: now) else { return .notNeeded }
+        guard Self.accessNeedsRefresh(session, now: now) else { return .notNeeded }
         let nowMs = Self.milliseconds(now)
         if let blocked = session.accessRefreshBlockedUntilMs, nowMs < blocked {
             return .blocked(untilMs: blocked)
@@ -203,6 +203,18 @@ public actor SessionCoordinator {
             vin: session.vin,
             securityToken: nil
         )
+    }
+
+    /// A missing token or missing expiry means "must fetch": otherwise a fresh
+    /// login, which has no securityToken yet, would never obtain one.
+    private static func securityNeedsRefresh(_ session: SessionFile, now: Date) -> Bool {
+        if session.securityToken.isEmpty || session.securityTokenExpiresAt == nil { return true }
+        return session.shouldRefreshSecurityToken(now: now)
+    }
+
+    private static func accessNeedsRefresh(_ session: SessionFile, now: Date) -> Bool {
+        if session.accessToken.isEmpty || session.accessTokenExpiresAt == nil { return true }
+        return session.shouldRefreshAccessToken(now: now)
     }
 
     private static func tokenValue(_ value: JSONValue?) -> String? {
