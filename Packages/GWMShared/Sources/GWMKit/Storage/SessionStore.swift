@@ -23,6 +23,28 @@ public struct SessionStore: Sendable {
         }
     }
 
+    /// Conditional commit for refresh paths: the writer must present the
+    /// generation and revision it read, and may not switch identity. Returns
+    /// `false` (stale) instead of overwriting a newer session.
+    @discardableResult
+    public func save(
+        _ session: SessionFile,
+        expectedEpoch: String?,
+        expectedRevision: Int?
+    ) throws -> Bool {
+        try withFileLock(lockURL) {
+            if let existing = try store.load(SessionFile.self, from: Self.fileName) {
+                if let expectedEpoch, existing.identityEpoch != expectedEpoch { return false }
+                if let expectedRevision, existing.sessionRevision != expectedRevision { return false }
+                if existing.identityEpoch != session.identityEpoch { return false }
+            } else if expectedEpoch != nil || expectedRevision != nil {
+                return false
+            }
+            try store.save(session, to: Self.fileName)
+            return true
+        }
+    }
+
     public func clear() throws {
         try withFileLock(lockURL) {
             try store.remove(Self.fileName)
