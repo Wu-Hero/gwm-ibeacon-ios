@@ -91,7 +91,7 @@ enum AccountMessage {
             default:
                 return "登录服务拒绝了本次请求，请稍后再试。（L-REJECT）"
             }
-        case .signRetriesExhausted:
+        case LoginFailure.signRetriesExhausted:
             return "登录请求未通过服务校验，请稍后再试。（L-SIGN）"
         case LoginFailure.invalidResponse, LoginFailure.invalidCredential,
              LoginFailure.account(.invalidEnvelope), LoginFailure.account(.crypto):
