@@ -71,20 +71,28 @@ final class AccountGatewayCryptoTests: XCTestCase {
 
     // MARK: - Account Sign
 
-    /// Pinned against Python `hashlib.sha256` for the same fixture.
+    /// Pinned against the reference implementation shared by `ha-gwm-ev` and
+    /// `gwm_cn_ha`, not against this file's own output. Whole-second timestamps
+    /// take the even branch; odd ones switch to the transposed alphabet.
     func testAccountSignatureMatchesReferenceDigest() {
-        let signature = AccountSigner.signature(
-            method: "post",
-            url: "https://gapp-api.gwmapp-h.com/api-guser/v5/user/login-sms/send",
-            body: "G_A(AAAA,2)",
-            timestampMs: 1_710_000_000_123,
-            deviceId: "0123456789abcdef",
-            credentials: credentials,
-            context: AccountRequestContext()
+        func signature(_ timestampMs: Int64) -> String {
+            AccountSigner.signature(
+                method: "post",
+                url: "https://gapp-api.gwmapp-h.com/api-guser/v5/user/login-sms/send",
+                body: "G_A(AAAA,2)",
+                timestampMs: timestampMs,
+                deviceId: "0123456789abcdef",
+                credentials: credentials,
+                context: AccountRequestContext()
+            )
+        }
+        XCTAssertEqual(
+            signature(1_710_000_000_000),
+            "fe00655329af4d79c95601dab92abe5dcb910a2b1ca2e63d107eefce74a368c2"
         )
         XCTAssertEqual(
-            signature,
-            "ccc8ad6951aaea54aed7da993f16221c9a79056f885b6137641a46b071b19181"
+            signature(1_710_000_000_123),
+            "907eab17b6743c164a3cabce4fe95f31b624cd31b091f6a264a68531960ff2f9"
         )
     }
 
@@ -110,13 +118,40 @@ final class AccountGatewayCryptoTests: XCTestCase {
         XCTAssertEqual(withQuery, withoutQuery)
     }
 
-    func testSignatureWindowsFollowTimestamp() {
-        // 1_710_000_000_008 % 8 == 0, so the device window starts at index 0.
-        let deviceId = "0123456789abcdef"
-        XCTAssertEqual(AccountSigner.window(deviceId, start: 0, length: 6), "012345")
-        XCTAssertEqual(AccountSigner.window(deviceId, start: 7, length: 6), "789abc")
-        XCTAssertEqual(AccountSigner.window("short", start: 3, length: 6), "")
-        XCTAssertEqual(AccountSigner.window("ABCDEFGHIJ", start: 3, length: 6), "DEFGHI")
+    func testSecret36TransposesOnOddTimestamps() {
+        XCTAssertEqual(
+            AccountSigner.transposed36("ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJ"),
+            "AGMSYEBHNTZFCIOUAGDJPVBHEKQWCIFLRXDJ"
+        )
+        XCTAssertEqual(AccountSigner.transposed36("short"), "short")
+    }
+
+    func testDerivedSecretDoublesWindowAndUsesStrictAuthorizationBoundary() {
+        // index 31 reads across the doubled seam instead of clamping to 30.
+        let odd = AccountSigner.derivedSecret(
+            timestampMs: 1_710_000_000_031,
+            deviceId: "0123456789abcdef",
+            credentials: credentials,
+            context: AccountRequestContext()
+        )
+        XCTAssertEqual(odd, String(repeating: "S", count: 32) + "LRXDJA789abc")
+
+        // A 9-character authorization stays out of the window; only > 9 joins it.
+        let even = AccountSigner.derivedSecret(
+            timestampMs: 1_710_000_000_000,
+            deviceId: "0123456789abcdef",
+            credentials: credentials,
+            context: AccountRequestContext(authorization: "123456789")
+        )
+        XCTAssertEqual(even, String(repeating: "S", count: 32) + "ABCDEF012345")
+
+        let long = AccountSigner.derivedSecret(
+            timestampMs: 1_710_000_000_000,
+            deviceId: "0123456789abcdef",
+            credentials: credentials,
+            context: AccountRequestContext(authorization: "ABCDEFGHIJ")
+        )
+        XCTAssertEqual(long, String(repeating: "S", count: 32) + "ABCDEF012345DEFGHI")
     }
 
     func testHeadersCarryFingerprintAndSignature() {

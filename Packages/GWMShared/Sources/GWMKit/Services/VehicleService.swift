@@ -69,7 +69,8 @@ public struct VehicleService: Sendable {
         self.coordinator = SessionCoordinator(store: store, gateway: gateway, clock: clock)
         self.deviceId = deviceId
         self.loginFlow = client.map { client in
-            LoginFlow(service: LoginService(client: client), gateway: gateway, store: store,
+            LoginFlow(service: LoginService(client: client, layout: layout, clock: clock),
+                      gateway: gateway, store: store,
                       identity: lifecycle, deviceId: deviceId, clock: clock)
         }
         self.list = client.map { VehicleListService(client: $0) }

@@ -175,4 +175,38 @@ final class DiagnosticsTests: ServiceTestCase {
         let count = await fake.count()
         XCTAssertEqual(count, 1)
     }
+
+    func testLoginEventsKeepOnlyClosedEnumsAndDigitCodes() async throws {
+        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
+        try log.append(DiagnosticEvent(
+            ts: now, kind: "loginSign", http: 200, code: "13800000000",
+            latencyMs: 7, outcome: "signGlitch", version: 3
+        ))
+        try log.append(DiagnosticEvent(
+            ts: now, kind: "loginSign", http: 200, code: "4001",
+            latencyMs: 7, outcome: "signExhausted", version: 8
+        ))
+        try log.append(DiagnosticEvent(
+            ts: now, kind: "loginSign", http: 500, code: "4001",
+            latencyMs: 99_999, outcome: "text", version: 99
+        ))
+        try log.append(DiagnosticEvent(ts: now, kind: "signKeys", source: "zzzz", outcome: "secret32"))
+        try log.append(DiagnosticEvent(
+            ts: now, kind: "signKeys", source: "1862f84c", outcome: "secret32"
+        ))
+
+        let events = try diagnosticEvents(try log.export())
+        let sign = events.filter { $0.kind == "loginSign" }
+        XCTAssertEqual(sign.count, 3)
+        XCTAssertEqual(sign.map { $0.code }, [nil, "4001", "4001"])
+        XCTAssertEqual(sign.map { $0.outcome }, ["signGlitch", "signExhausted", "unknown"])
+        XCTAssertEqual(sign.map { $0.version }, [3, 8, nil])
+        XCTAssertEqual(sign.map { $0.http }, [200, 200, nil])
+        XCTAssertEqual(sign.map { $0.latencyMs }, [7, 7, nil])
+
+        let keys = events.filter { $0.kind == "signKeys" }
+        XCTAssertEqual(keys.map { $0.source }, [nil, "1862f84c"])
+        XCTAssertEqual(keys.map { $0.outcome }, ["unknown", "secret32"])
+    }
+
 }

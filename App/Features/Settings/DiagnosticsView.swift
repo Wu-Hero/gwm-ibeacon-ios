@@ -141,6 +141,8 @@ private extension DiagnosticEvent {
     var label: String {
         switch kind {
         case "network": "网络请求"
+        case "loginSign": "登录签名校验"
+        case "signKeys": "登录密钥指纹"
         case "admitted": "操作排队"
         case "dispatch": "操作发送"
         case "receipt": "操作回执"
@@ -160,8 +162,28 @@ private extension DiagnosticEvent {
             let status = http.map { "HTTP \($0)" } ?? "传输失败"
             return status + (latencyMs.map { " · \($0) 毫秒" } ?? "")
         }
+        if kind == "loginSign" {
+            switch outcome {
+            case "signGlitch": return "签名被拒绝，正在重签" + skewText
+            case "signExhausted": return "重签 \(version ?? 0) 次仍被拒绝" + skewText
+            case "ok": return "签名通过"
+            default: return "—"
+            }
+        }
+        if kind == "signKeys" {
+            switch outcome {
+            case "secret32": return "SECRET32 " + (source ?? "")
+            case "secret36": return "SECRET36 " + (source ?? "")
+            case "password": return "AES 密钥 " + (source ?? "")
+            default: return "—"
+            }
+        }
         if outcome == "ok" { return "成功" }
         return WidgetProjection.Phase(rawValue: outcome)?.statusText ?? "—"
+    }
+
+    private var skewText: String {
+        latencyMs.map { " · 时钟偏差 \($0) 秒" } ?? ""
     }
 }
 

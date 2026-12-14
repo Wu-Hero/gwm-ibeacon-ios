@@ -91,6 +91,7 @@ final class VehicleListServiceTests: XCTestCase {
         return VehicleListService(
             client: client,
             maxAttempts: maxAttempts,
+            retryDelay: 1,
             sleep: { seconds in clock.advance(seconds) }
         )
     }
@@ -108,7 +109,7 @@ final class VehicleListServiceTests: XCTestCase {
             XCTAssertFalse(body.hasPrefix("G_A("), "this endpoint sends plain JSON")
             XCTAssertEqual(
                 request.value(forHTTPHeaderField: "Sign"),
-                "b721d03a608e91a651bcf958cf731b6deff436f8f82e61855cfa5cdd84bdd8bd"
+                "bb81122a77df53865d2b62678807a53ea1f21377c06dcc3c849b9d67ffc3e001"
             )
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "ACCESS-TOKEN-VALUE")
             XCTAssertEqual(request.value(forHTTPHeaderField: "DeviceId"), "0123456789abcdef")
@@ -129,6 +130,8 @@ final class VehicleListServiceTests: XCTestCase {
         XCTAssertEqual(calls, 1)
     }
 
+    /// The retry delay advances the test clock by a whole second, so the retry
+    /// visibly signs a new `TimeStamp`.
     func testSignGlitchIsRetriedWithFreshTimestamp() async throws {
         let clock = ListClock(start)
         let recorder = ListRecorder()

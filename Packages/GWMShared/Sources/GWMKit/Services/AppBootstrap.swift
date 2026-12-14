@@ -109,8 +109,12 @@ public enum AppBootstrap {
             // SMS delivery uses only the account gateway and this installation's identity.
             let sms = config.account.map { credentials in
                 let traced = DiagnosticTransport(base: transport, layout: db.layout, clock: { Date() })
-                return LoginService(client: AccountGatewayClient(transport: traced, credentials: credentials,
-                                                                deviceId: { device }))
+                return LoginService(
+                    client: AccountGatewayClient(
+                        transport: traced, credentials: credentials, deviceId: { device }
+                    ),
+                    layout: db.layout
+                )
             }
             return ApplicationAccess(runtime: nil, observations: VehicleObservationService(layout: db.layout),
                                      loginIssue: config.loginIssue, sms: sms)

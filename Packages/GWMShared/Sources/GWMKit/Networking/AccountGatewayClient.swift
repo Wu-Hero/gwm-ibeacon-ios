@@ -24,12 +24,18 @@ public struct AccountRawResponse: Sendable, Equatable {
     public let message: String?
     public let successful: Bool?
     public let data: JSONValue?
+    /// Seconds the device clock is ahead of the gateway's `Date` header.
+    public let serverSkewSeconds: Int?
 
-    public init(code: String?, message: String?, successful: Bool?, data: JSONValue?) {
+    public init(
+        code: String?, message: String?, successful: Bool?, data: JSONValue?,
+        serverSkewSeconds: Int? = nil
+    ) {
         self.code = code
         self.message = message
         self.successful = successful
         self.data = data
+        self.serverSkewSeconds = serverSkewSeconds
     }
 
     public var isAccepted: Bool {
@@ -68,6 +74,12 @@ public struct AccountGatewayClient: Sendable {
         self.defaultTimeout = defaultTimeout
     }
 
+    /// Labels and short digests of the build-time account materials, for the
+    /// local diagnostics log only.
+    public var materialFingerprints: [(label: String, value: String)] {
+        credentials.fingerprints
+    }
+
     public func send(
         path: String,
         json: Data,
@@ -75,7 +87,7 @@ public struct AccountGatewayClient: Sendable {
         bodyEncryption: BodyEncryption = .envelope,
         timeout: TimeInterval? = nil
     ) async throws -> GatewayResponse {
-        let data = try await perform(
+        let (data, _) = try await perform(
             path: path,
             json: json,
             context: context,
@@ -94,7 +106,7 @@ public struct AccountGatewayClient: Sendable {
         bodyEncryption: BodyEncryption = .envelope,
         timeout: TimeInterval? = nil
     ) async throws -> AccountRawResponse {
-        let data = try await perform(
+        let (data, skew) = try await perform(
             path: path,
             json: json,
             context: context,
@@ -113,10 +125,13 @@ public struct AccountGatewayClient: Sendable {
                     ?? object["msg"]?.stringValue
                     ?? object["description"]?.stringValue,
                 successful: successful,
-                data: object["data"]
+                data: object["data"],
+                serverSkewSeconds: skew
             )
         }
-        return AccountRawResponse(code: nil, message: nil, successful: nil, data: nil)
+        return AccountRawResponse(
+            code: nil, message: nil, successful: nil, data: nil, serverSkewSeconds: skew
+        )
     }
 
     private func perform(
@@ -125,7 +140,7 @@ public struct AccountGatewayClient: Sendable {
         context: AccountRequestContext,
         bodyEncryption: BodyEncryption,
         timeout: TimeInterval?
-    ) async throws -> Data {
+    ) async throws -> (Data, Int?) {
         guard let plaintext = String(data: json, encoding: .utf8) else {
             throw AccountGatewayFailure.invalidEnvelope
         }
@@ -144,7 +159,10 @@ public struct AccountGatewayClient: Sendable {
         guard let url = URL(string: urlString) else {
             throw AccountGatewayFailure.invalidURL
         }
-        let timestampMs = Int64((clock().timeIntervalSince1970 * 1000).rounded())
+        // The reference client truncates to whole seconds: `epoch_ms // 1000 * 1000`.
+        // The gateway switches its signing alphabet on the timestamp's parity, so a
+        // millisecond fraction would make about half of all signatures disagree.
+        let timestampMs = Int64(clock().timeIntervalSince1970) * 1000
         let device = deviceId()
         let headers = AccountSigner.headers(
             method: "POST",
@@ -177,7 +195,7 @@ public struct AccountGatewayClient: Sendable {
         guard (200..<300).contains(http.statusCode) else {
             throw AccountGatewayFailure.httpStatus(http.statusCode)
         }
-        return data
+        return (data, Self.serverSkewSeconds(http, deviceClock: clock()))
     }
 
     /// Some account endpoints answer with a `G_A` string inside `data`.
@@ -194,6 +212,22 @@ public struct AccountGatewayClient: Sendable {
         } catch {
             throw AccountGatewayFailure.invalidEnvelope
         }
+    }
+
+    /// Positive means the device clock runs ahead of the gateway's `Date` header.
+    static func serverSkewSeconds(_ response: HTTPURLResponse, deviceClock: Date) -> Int? {
+        guard let text = response.value(forHTTPHeaderField: "Date"),
+              let server = httpDate(text) else { return nil }
+        let seconds = Int((deviceClock.timeIntervalSince(server)).rounded())
+        return max(-86_400, min(86_400, seconds))
+    }
+
+    private static func httpDate(_ value: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value)
     }
 
     static func decode(_ data: Data) throws -> GatewayResponse {

@@ -66,19 +66,14 @@ public enum AccountSigner {
             credentials: credentials,
             context: context
         )
-        let rawStart = Int(timestampMs % 100_000) & 31
-        let secret36Start = min(rawStart, 30)
-        let deviceIdStart = Int(timestampMs % 8)
         let plain = method.uppercased()
             + baseURL
             + chain
             + "json=" + body
-            + credentials.secret32
-            + window(credentials.secret36, start: secret36Start, length: 6)
-            + window(deviceId, start: deviceIdStart, length: 6)
-            + (context.authorization.count >= 9
-                ? window(context.authorization, start: 3, length: 6)
-                : "")
+            + derivedSecret(
+                timestampMs: timestampMs, deviceId: deviceId,
+                credentials: credentials, context: context
+            )
         return RequestSigner.sha256Hex(plain)
     }
 
@@ -119,6 +114,50 @@ public enum AccountSigner {
         ]
     }
 
+    /// Fixed material appended to the signed plain text (§5.2). The client
+    /// switches the 36-character alphabet on odd timestamps and reads a doubled
+    /// copy, so index 31 crosses the seam instead of clamping to 30.
+    static func derivedSecret(
+        timestampMs: Int64,
+        deviceId: String,
+        credentials: AccountCredentials,
+        context: AccountRequestContext
+    ) -> String {
+        let index = max(0, Int((timestampMs % 100_000) % 32))
+        let source = timestampMs & 1 == 1
+            ? transposed36(credentials.secret36)
+            : credentials.secret36
+        let repeated = Array(source + source)
+        let secretWindow = index < repeated.count
+            ? String(repeated[index..<min(index + 6, repeated.count)])
+            : ""
+        let deviceStart = max(0, Int(timestampMs % 8))
+        let deviceCharacters = Array(deviceId)
+        let deviceWindow = deviceCharacters.count >= deviceStart + 6
+            ? String(deviceCharacters[deviceStart..<(deviceStart + 6)])
+            : ""
+        let authorization = Array(
+            context.authorization.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        let authorizationWindow = authorization.count > 9
+            ? String(authorization[3..<9])
+            : ""
+        return credentials.secret32 + secretWindow + deviceWindow + authorizationWindow
+    }
+
+    /// 6-by-6 read: `value[(row * 6) + column]` with the column as the outer loop.
+    static func transposed36(_ value: String) -> String {
+        let characters = Array(value)
+        guard characters.count == 36 else { return value }
+        var output = ""
+        output.reserveCapacity(36)
+        for column in 0..<6 {
+            for row in 0..<6 {
+                output.append(characters[(row * 6) + column])
+            }
+        }
+        return output
+    }
     static func headerChain(
         timestampMs: Int64,
         deviceId: String,
@@ -135,12 +174,16 @@ public enum AccountSigner {
             + "timestamp:" + String(timestampMs)
     }
 
-    /// Matches the observed client: the window start is clamped into range, so a
-    /// 12-character `deviceId` still yields six characters instead of nothing.
-    static func window(_ value: String, start: Int, length: Int) -> String {
-        let characters = Array(value)
-        guard characters.count >= length else { return "" }
-        let safeStart = min(max(start, 0), characters.count - length)
-        return String(characters[safeStart..<(safeStart + length)])
+}
+
+extension AccountCredentials {
+    /// First eight hex characters of each material's SHA-256. Enough to confirm
+    /// which build-time values were injected without recording the secrets.
+    public var fingerprints: [(label: String, value: String)] {
+        [
+            ("secret32", String(RequestSigner.sha256Hex(secret32).prefix(8))),
+            ("secret36", String(RequestSigner.sha256Hex(secret36).prefix(8))),
+            ("password", String(RequestSigner.sha256Hex(aesPassword).prefix(8))),
+        ]
     }
 }

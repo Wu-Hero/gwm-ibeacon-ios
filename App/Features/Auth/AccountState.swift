@@ -56,6 +56,8 @@ enum AccountMessage {
             return activity == .loggingIn ? "无法连接登录服务，请检查网络后重试。（L-NET）" : "网络连接失败，请检查网络后重试。"
         case LoginFailure.rejected where activity == .requestingCode:
             return "短信请求被拒绝，请稍后再试。"
+        case LoginFailure.signRetriesExhausted where activity == .requestingCode:
+            return "短信请求未通过服务校验，请稍后再试。"
         case SessionIdentityFailure.stale, VehicleServiceFailure.vehicleUnavailable:
             return "账号或车辆已变化，请重新查询。"
         case VehicleServiceFailure.credentialUnavailable:
@@ -89,6 +91,8 @@ enum AccountMessage {
             default:
                 return "登录服务拒绝了本次请求，请稍后再试。（L-REJECT）"
             }
+        case .signRetriesExhausted:
+            return "登录请求未通过服务校验，请稍后再试。（L-SIGN）"
         case LoginFailure.invalidResponse, LoginFailure.invalidCredential,
              LoginFailure.account(.invalidEnvelope), LoginFailure.account(.crypto):
             return "登录服务返回的数据异常，请稍后重试。（L-FORMAT）"

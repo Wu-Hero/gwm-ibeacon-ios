@@ -24,6 +24,7 @@ final class AppEntryTests: XCTestCase {
         let privateText = "13800000000 000123 fixture-token"
         let cases: [(LoginFailure, String)] = [
             (.rejected(code: "4001", message: privateText), "L-SIGN"),
+            (.signRetriesExhausted(attempts: 8), "L-SIGN"),
             (.rejected(code: "4001", message: "验证码错误"), "L-SIGN"),
             (.rejected(code: nil, message: "serverSign invalid " + privateText), "L-SIGN"),
             (.rejected(code: "13800000000", message: "验证码服务繁忙 " + privateText), "L-REJECT"),

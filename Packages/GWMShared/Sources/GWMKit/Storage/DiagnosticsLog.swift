@@ -71,6 +71,32 @@ private extension DiagnosticEvent {
             return DiagnosticEvent(ts: ts, kind: "network", http: status, latencyMs: duration,
                                    outcome: status.map { (200..<300).contains($0) ? "ok" : "httpError" } ?? "transportError")
         }
+        if kind == "loginSign" {
+            let status = http.flatMap { $0 == 200 ? $0 : nil }
+            let skew = latencyMs.flatMap { (0...86_400).contains($0) ? $0 : nil }
+            let digits = code.flatMap { value -> String? in
+                (1...6).contains(value.count) && value.utf8.allSatisfy { (48...57).contains($0) }
+                    ? value : nil
+            }
+            let attempts = version.flatMap { (0...64).contains($0) ? $0 : nil }
+            let allowed = ["signGlitch", "signExhausted", "ok"]
+            return DiagnosticEvent(
+                ts: ts, kind: "loginSign", http: status, code: digits, latencyMs: skew,
+                outcome: allowed.contains(outcome) ? outcome : "unknown", version: attempts
+            )
+        }
+        if kind == "signKeys" {
+            let digest = source.flatMap { value -> String? in
+                value.count == 8
+                    && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                    ? value : nil
+            }
+            let allowed = ["secret32", "secret36", "password"]
+            return DiagnosticEvent(
+                ts: ts, kind: "signKeys", source: digest,
+                outcome: allowed.contains(outcome) ? outcome : "unknown"
+            )
+        }
         let label = CommandEvent(rawValue: kind)?.rawValue ?? (["read", "status_poll"].contains(kind) ? kind : "other")
         let origin = source.flatMap { CommandLedgerEntry.Source(rawValue: $0)?.rawValue }
         let result = WidgetProjection.Phase(rawValue: outcome)?.rawValue ?? (outcome == "ok" ? "ok" : "unknown")

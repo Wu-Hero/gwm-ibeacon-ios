@@ -67,7 +67,7 @@ final class VehicleServiceTests: ServiceTestCase {
 
     func testFailedSMSLoginStopsBeforeExchangeWithoutRetryOrSession() async throws {
         let cases: [(String, LoginFailure)] = [
-            (#"{"code":4001,"message":"serverSign invalid"}"#, .rejected(code: "4001", message: "serverSign invalid")),
+            (#"{"code":4002,"message":"验证码错误"}"#, .rejected(code: "4002", message: "验证码错误")),
             (#"{"successful":false}"#, .rejected(code: nil, message: nil)),
             ("not JSON", .invalidResponse)
         ]
@@ -89,6 +89,25 @@ final class VehicleServiceTests: ServiceTestCase {
             let state = try await service.restore()
             XCTAssertEqual(state, .signedOut)
         }
+    }
+
+    func testSignGlitchLoginStopsAfterBoundedRetriesBeforeExchange() async throws {
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.url?.path, LoginService.smsLoginPath)
+            return (200, #"{"code":4001,"message":"serverSign invalid"}"#)
+        }
+        let service = try makeService(mock)
+        do {
+            _ = try await service.login(phone: "13800000000", code: "000001", deviceToken: "fixture")
+            XCTFail("Unexpected login success")
+        } catch let failure as LoginFailure {
+            XCTAssertEqual(failure, .signRetriesExhausted(attempts: 8))
+        }
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 8)
+        XCTAssertNil(try store.load())
+        let state = try await service.restore()
+        XCTAssertEqual(state, .signedOut)
     }
 
     func testExchangeFailureDoesNotCreateActiveSession() async throws {
