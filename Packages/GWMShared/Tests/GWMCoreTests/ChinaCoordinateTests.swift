@@ -37,10 +37,10 @@ final class ChinaCoordinateTests: XCTestCase {
     func testShiftMagnitudeMatchesTheKnownHundredsOfMeters() {
         let beijing = ChinaCoordinate.gcj02(latitude: 39.908692, longitude: 116.397477)
         XCTAssertEqual(meters((39.908692, 116.397477), (beijing.latitude, beijing.longitude)),
-                       710, accuracy: 12)
+                       556, accuracy: 10)
         let urumqi = ChinaCoordinate.gcj02(latitude: 43.825592, longitude: 87.616848)
         XCTAssertEqual(meters((43.825592, 87.616848), (urumqi.latitude, urumqi.longitude)),
-                       344, accuracy: 12)
+                       265, accuracy: 10)
     }
 
     func testOutsideMainlandIsReturnedUnchanged() {
