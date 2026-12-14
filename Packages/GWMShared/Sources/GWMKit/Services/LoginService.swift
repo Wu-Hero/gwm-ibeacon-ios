@@ -60,6 +60,12 @@ public struct LoginService: Sendable {
         case signGlitch, signExhausted, ok
     }
 
+    /// Why a login response could not be turned into an account object.
+    private enum FormatOutcome: String {
+        case ok, nonEnvelope, decryptFailed, missingUserId, missingSsoToken
+    }
+
+
     private let client: AccountGatewayClient
     private let maxSignAttempts: Int
     private let retryDelay: TimeInterval
@@ -116,11 +122,11 @@ public struct LoginService: Sendable {
             context: context,
             requiresIdentifiableResult: true
         )
-        guard let data = response.data,
-              let text = data.stringValue,
-              GAEnvelope.isEnvelope(text) else {
+        guard let data = response.data else {
+            recordFormat(.nonEnvelope, envelope: nil, code: response.code)
             throw LoginFailure.invalidResponse
         }
+        let keyId = data.stringValue.flatMap { GAEnvelope.keyId(in: $0) }
         let encrypted = GatewayResponse(
             code: response.code ?? "0",
             message: response.message,
@@ -130,17 +136,22 @@ public struct LoginService: Sendable {
         do {
             decrypted = try client.decryptedData(encrypted)
         } catch let failure as AccountGatewayFailure {
+            recordFormat(.decryptFailed, envelope: keyId, code: response.code)
             throw LoginFailure.account(failure)
         }
         guard let object = decrypted?.objectValue else {
+            recordFormat(.nonEnvelope, envelope: keyId, code: response.code)
             throw LoginFailure.invalidResponse
         }
         guard let ssoId = object["userId"]?.stringValue, !ssoId.isEmpty else {
+            recordFormat(.missingUserId, envelope: keyId, code: response.code)
             throw LoginFailure.invalidCredential("userId")
         }
         guard let ssoToken = object["ssoToken"]?.stringValue, !ssoToken.isEmpty else {
+            recordFormat(.missingSsoToken, envelope: keyId, code: response.code)
             throw LoginFailure.invalidCredential("ssoToken")
         }
+        recordFormat(.ok, envelope: keyId, code: response.code)
         return AccountLoginResult(
             ssoId: ssoId,
             ssoToken: ssoToken,
@@ -208,6 +219,21 @@ public struct LoginService: Sendable {
             version: attempts
         ))
     }
+
+    /// Distinguishes a malformed login response by shape only; payload values,
+    /// field contents and server text never reach the log.
+    private func recordFormat(_ outcome: FormatOutcome, envelope: Int?, code: String?) {
+        guard let diagnostics else { return }
+        try? diagnostics.append(DiagnosticEvent(
+            ts: clock().gwmMilliseconds,
+            kind: "loginFormat",
+            http: 200,
+            code: code.flatMap(Self.digitCode),
+            outcome: outcome.rawValue,
+            version: envelope.flatMap { (0...16).contains($0) ? $0 : nil }
+        ))
+    }
+
 
     /// One-time fingerprint per build-time material, so a wrong injection can be
     /// told apart from a clock or gateway problem without storing the secrets.

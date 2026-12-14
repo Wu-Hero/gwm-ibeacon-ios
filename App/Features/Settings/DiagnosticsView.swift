@@ -143,6 +143,7 @@ private extension DiagnosticEvent {
         case "network": "网络请求"
         case "loginSign": "登录签名校验"
         case "signKeys": "登录密钥指纹"
+        case "loginFormat": "登录响应解析"
         case "admitted": "操作排队"
         case "dispatch": "操作发送"
         case "receipt": "操作回执"
@@ -175,6 +176,17 @@ private extension DiagnosticEvent {
             case "secret32": return "SECRET32 " + (source ?? "")
             case "secret36": return "SECRET36 " + (source ?? "")
             case "password": return "AES 密钥 " + (source ?? "")
+            default: return "—"
+            }
+        }
+        if kind == "loginFormat" {
+            let key = version.map { " · keyId \($0)" } ?? ""
+            switch outcome {
+            case "ok": return "已解密登录数据" + key
+            case "nonEnvelope": return "响应不是可用对象" + key
+            case "decryptFailed": return "响应解密失败" + key
+            case "missingUserId": return "响应缺少 userId" + key
+            case "missingSsoToken": return "响应缺少 ssoToken" + key
             default: return "—"
             }
         }

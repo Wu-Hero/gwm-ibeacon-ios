@@ -329,4 +329,49 @@ final class LoginServiceTests: XCTestCase {
             XCTAssertEqual(failure, .httpStatus(503))
         }
     }
+
+    func testPlainJSONDataIsAccepted() async throws {
+        let service = makeService { _ in
+            (200, #"{"code":0,"data":{"userId":"USER-1","ssoToken":"SSO-TOKEN"}}"#)
+        }
+        let result = try await service.login(phone: "1", code: "2", deviceToken: "3")
+        XCTAssertEqual(result.ssoId, "USER-1")
+    }
+
+    func testLegacyKeyEnvelopeIsDecrypted() async throws {
+        let json = #"{"userId":"USER-1","ssoToken":"SSO-TOKEN"}"#
+        let envelope = try GAEnvelope.encrypt(
+            json, password: GAEnvelope.legacyKey1Password, salt: salt, keyId: 1
+        )
+        let service = makeService { _ in
+            (200, #"{"code":0,"data":"\#(envelope)"}"#)
+        }
+        let result = try await service.login(phone: "1", code: "2", deviceToken: "3")
+        XCTAssertEqual(result.ssoId, "USER-1")
+    }
+
+    func testFormatDiagnosticsRecordTheShapeOnly() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let layout = StorageLayout(root: root)
+        try layout.ensureDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = TestClock()
+        let service = makeService(layout: layout, clock: { clock.now }) { _ in
+            (200, #"{"code":0,"data":{"unexpected":true}}"#)
+        }
+        do {
+            _ = try await service.login(phone: "13800000000", code: "000123", deviceToken: "DEVICE")
+            XCTFail("a response without userId must fail")
+        } catch let failure as LoginFailure {
+            XCTAssertEqual(failure, .invalidCredential("userId"))
+        }
+        let log = DiagnosticsLog(layout: layout, now: { clock.now })
+        let data = try log.export()
+        let formats = try diagnosticEvents(data).filter { $0.kind == "loginFormat" }
+        XCTAssertEqual(formats.map { $0.outcome }, ["missingUserId"])
+        XCTAssertEqual(formats.map { $0.code }, ["0"])
+        XCTAssertNil(formats.first?.version)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("unexpected"))
+    }
 }

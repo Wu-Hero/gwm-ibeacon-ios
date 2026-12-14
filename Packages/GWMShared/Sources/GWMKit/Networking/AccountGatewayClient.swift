@@ -198,14 +198,18 @@ public struct AccountGatewayClient: Sendable {
         return (data, Self.serverSkewSeconds(http, deviceClock: clock()))
     }
 
-    /// Some account endpoints answer with a `G_A` string inside `data`.
+    /// Some account endpoints answer with a `G_A` string inside `data`; plain
+    /// JSON objects and JSON strings are accepted as well.
     public func decryptedData(_ response: GatewayResponse) throws -> JSONValue? {
         guard let value = response.data else { return nil }
         guard let text = value.stringValue, GAEnvelope.isEnvelope(text) else {
             return value.decodedJSONValue
         }
         do {
-            let plain = try GAEnvelope.decrypt(text, password: credentials.aesPassword)
+            let plain = try GAEnvelope.decrypt(
+                text, password: credentials.aesPassword,
+                key1Password: credentials.legacyPasswordKey1
+            )
             return try JSONValue.from(data: Data(plain.utf8))
         } catch let error as AccountCryptoError {
             throw AccountGatewayFailure.crypto(error)

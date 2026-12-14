@@ -32,7 +32,7 @@ targets:
       properties:
         CFBundleDisplayName: WEY
         CFBundleShortVersionString: "0.2.0"
-        CFBundleVersion: "4"
+        CFBundleVersion: "5"
         CFBundleIconName: AppIcon
         GWMGroupID: "$(GWM_GROUP_ID)"
         GWMBusinessKey: "$(GWM_APP_KEY)"
@@ -85,7 +85,7 @@ targets:
       properties:
         CFBundleDisplayName: WEY 车况
         CFBundleShortVersionString: "0.2.0"
-        CFBundleVersion: "4"
+        CFBundleVersion: "5"
         GWMGroupID: "$(GWM_GROUP_ID)"
         GWMBusinessKey: "$(GWM_APP_KEY)"
         GWMBusinessSecret: "$(GWM_AUTH_SECRET)"

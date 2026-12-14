@@ -172,6 +172,26 @@ final class AccountGatewayCryptoTests: XCTestCase {
         XCTAssertEqual(headers["ssoId"], "S1")
         XCTAssertEqual(headers["Authorization"], "ACCESS-TOKEN-VALUE")
     }
+
+    func testEnvelopeSelectsTheLegacyKey1Password() throws {
+        let salt = Data([0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17])
+        let plain = #"{"userId":"USER-1"}"#
+        let envelope = try GAEnvelope.encrypt(
+            plain, password: GAEnvelope.legacyKey1Password, salt: salt, keyId: 1
+        )
+        XCTAssertEqual(GAEnvelope.keyId(in: envelope), 1)
+        XCTAssertEqual(try GAEnvelope.decrypt(envelope, password: "pass"), plain)
+    }
+
+    func testEnvelopeToleratesWrappedBase64AndKeySpacing() throws {
+        let salt = Data([0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27])
+        let envelope = try GAEnvelope.encrypt("{}", password: credentials.aesPassword, salt: salt)
+        let inner = String(envelope.dropFirst(4).dropLast(2))
+        let wrapped = "G_A(\n" + inner + " , 2 )\n"
+        XCTAssertTrue(GAEnvelope.isEnvelope(wrapped))
+        XCTAssertEqual(GAEnvelope.keyId(in: wrapped), 2)
+        XCTAssertEqual(try GAEnvelope.decrypt(wrapped, password: credentials.aesPassword), "{}")
+    }
 }
 
 private extension Data {

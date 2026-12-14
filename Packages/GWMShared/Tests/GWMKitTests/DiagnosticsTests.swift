@@ -211,4 +211,19 @@ final class DiagnosticsTests: ServiceTestCase {
         XCTAssertEqual(keys.map { $0.outcome }, ["secret32", "secret32"])
     }
 
+
+    func testLoginFormatEventsKeepOnlyClosedEnums() async throws {
+        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
+        try log.append(DiagnosticEvent(
+            ts: now, kind: "loginFormat", http: 200, code: "0", outcome: "nonEnvelope", version: 1
+        ))
+        try log.append(DiagnosticEvent(
+            ts: now, kind: "loginFormat", http: 200, code: "13800000000",
+            outcome: "decryptFailed", version: 99
+        ))
+        let events = try diagnosticEvents(try log.export()).filter { $0.kind == "loginFormat" }
+        XCTAssertEqual(events.map { $0.code }, ["0", nil])
+        XCTAssertEqual(events.map { $0.version }, [1, nil])
+        XCTAssertEqual(events.map { $0.outcome }, ["nonEnvelope", "decryptFailed"])
+    }
 }

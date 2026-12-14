@@ -85,6 +85,19 @@ private extension DiagnosticEvent {
                 outcome: allowed.contains(outcome) ? outcome : "unknown", version: attempts
             )
         }
+        if kind == "loginFormat" {
+            let status = http.flatMap { $0 == 200 ? $0 : nil }
+            let digits = code.flatMap { value -> String? in
+                (1...6).contains(value.count) && value.utf8.allSatisfy { (48...57).contains($0) }
+                    ? value : nil
+            }
+            let key = version.flatMap { (0...16).contains($0) ? $0 : nil }
+            let allowed = ["ok", "nonEnvelope", "decryptFailed", "missingUserId", "missingSsoToken"]
+            return DiagnosticEvent(
+                ts: ts, kind: "loginFormat", http: status, code: digits,
+                outcome: allowed.contains(outcome) ? outcome : "unknown", version: key
+            )
+        }
         if kind == "signKeys" {
             let digest = source.flatMap { value -> String? in
                 value.count == 8
