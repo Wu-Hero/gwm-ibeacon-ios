@@ -16,7 +16,7 @@ let package = Package(
     targets: [
         .target(name: "GWMCore"),
         .target(name: "GWMKit", dependencies: ["GWMCore"]),
-        .target(name: "GWMDesign"),
+        .target(name: "GWMDesign", dependencies: ["GWMCore"]),
         .testTarget(name: "GWMCoreTests", dependencies: ["GWMCore"]),
         .testTarget(name: "GWMKitTests", dependencies: ["GWMKit", "GWMCore"]),
     ]
