@@ -118,7 +118,7 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
         case .configuration: .notice("缺少配置", "打开 App 检查车辆服务配置")
         case .protectedData: .notice("设备保护中", "请解锁设备后查看车况")
         case .migrationRequired: .notice("车辆数据待迁移", "打开 App 完成数据迁移")
-        case .container: .notice("共享空间不可用", "打开 App 检查共享配置")
+        case .container: .notice("共享空间不可用", "请用同一证书重签主 App 与小组件（授权组不可用）")
         case .noCommonGroup: .notice("无法确认共同授权", "请为 App 和小组件配置同一 App Group 后重新签名")
         case .corrupt: .notice("车辆数据损坏", "打开 App 恢复车辆数据")
         case .unavailable, nil: .notice("车况暂不可用", "打开 App 检查并刷新车况")

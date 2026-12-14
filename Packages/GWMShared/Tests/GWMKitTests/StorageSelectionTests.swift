@@ -17,98 +17,165 @@ final class StorageSelectionTests: ServiceTestCase {
 
     private let configured = "group.com.gwm.ibeacon"
     private let renamed = "group.org.example.resigned"
+    private var namespaceRoot: URL {
+        layout.root.appendingPathComponent(SharedContainer.namespace, isDirectory: true)
+    }
 
-    private func grants(_ role: AppBootstrap.Role, _ groups: Set<String>, team: String = "TEAM123456") -> SharedContainer.Grants {
+    private func grants(_ role: AppBootstrap.Role, _ groups: Set<String>,
+                        team: String = "TEAM123456") -> SharedContainer.Grants {
         .init(bundleID: "org.example.resigned" + (role == .widget ? ".CarKeyWidget" : ""), team: team, groups: groups)
     }
 
-    func testConfiguredGroupWinsAndAccessErrorsNeverTryAnotherGroup() throws {
-        let groups: Set = [configured, renamed, renamed + ".TEAM123456"]
+    func testConfiguredGroupWinsWhenTheOsGrantsIt() throws {
+        let groups: Set = [configured, renamed]
         let host = grants(.app, groups)
         let widget = grants(.widget, groups)
         var probes: [String] = []
         let selected = try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
             probes.append(name)
-            return layout.root
+            return self.layout.root
         }
-        XCTAssertEqual(selected.root, layout.root)
-        XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
-            probes.append(name)
+        XCTAssertEqual(selected.group, configured)
+        XCTAssertEqual(selected.groupSource, .configured)
+        XCTAssertEqual(selected.root, namespaceRoot)
+        XCTAssertEqual(selected.report?.candidates.first, configured)
+        XCTAssertEqual(probes, [configured, renamed])
+        // A locked container is reported instead of quietly falling through to another group.
+        XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: host, widget: widget) { _ in
             throw CocoaError(.fileReadNoPermission)
         }) { XCTAssertEqual(BootstrapFailure.mapped($0), .protectedData) }
+    }
+
+    func testUnauthorizedConfiguredGroupFallsBackToTheSignedIntersection() throws {
+        let signed: Set = ["group.db27e36704266dc0.2", "group.db27e36704266dc0.1"]
+        let host = grants(.app, signed)
+        let widget = grants(.widget, signed)
+        var probes: [String] = []
+        let selected = try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
+            probes.append(name)
+            return signed.contains(name) ? self.layout.root : nil
+        }
+        XCTAssertEqual(selected.group, "group.db27e36704266dc0.1")
+        XCTAssertEqual(selected.groupSource, .signature)
+        XCTAssertEqual(probes, [configured, "group.db27e36704266dc0.1", "group.db27e36704266dc0.2"])
+        XCTAssertEqual(selected.report?.attempts.map(\.group), [configured, "group.db27e36704266dc0.1"])
+    }
+
+    func testContainerHoldingThisInstallationKeepsThePreviousGroup() throws {
+        let previous = layout.directory("previous")
+        let namespaced = previous.appendingPathComponent(SharedContainer.namespace, isDirectory: true)
+        try layout.ensureDirectory(namespaced)
+        try Data("{}".utf8).write(to: namespaced.appendingPathComponent(StorageSelection.installation))
+        let groups: Set = [configured, renamed]
+        let host = grants(.app, groups)
+        let widget = grants(.widget, groups)
+        func select() throws -> StorageLayout {
+            try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
+                name == configured ? self.layout.root : (name == renamed ? previous : nil)
+            }
+        }
+        let app = try select()
+        let extensionSide = try select()
+        XCTAssertEqual(app.group, renamed)
+        XCTAssertEqual(app.groupSource, .signature)
+        XCTAssertEqual(app.group, extensionSide.group)
+        XCTAssertEqual(app.root, namespaced)
+    }
+
+    func testProfileEvidenceAloneSelectsTheAuthorizedGroup() throws {
+        let shared = "group.db27e36704266dc0.5"
+        let host = SharedContainer.Grants(bundleID: "org.example.host", team: "TEAM123456",
+                                          signatureGroups: nil, profileGroups: [shared])
+        let widget = SharedContainer.Grants(bundleID: "org.example.host.CarKeyWidget", team: "TEAM123456",
+                                            signatureGroups: nil, profileGroups: [shared])
+        let selected = try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
+            name == shared ? self.layout.root : nil
+        }
+        XCTAssertEqual(selected.group, shared)
+        XCTAssertEqual(selected.groupSource, .profile)
+    }
+
+    func testNoEvidenceFallsBackToConfiguredAndBundleDerivedNames() throws {
+        let host = SharedContainer.Grants(bundleID: "org.example.host")
+        let widget = SharedContainer.Grants(bundleID: "org.example.host.CarKeyWidget")
+        var probes: [String] = []
         XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
             probes.append(name)
             return nil
-        }) { XCTAssertEqual($0 as? StorageError, .missingContainer) }
-        XCTAssertEqual(probes, [configured, configured, configured])
-        let onlyTeamSuffix = grants(.app, [configured + ".TEAM123456"])
-        _ = try SharedContainer.resolve(configured: configured, host: onlyTeamSuffix,
-                                        widget: grants(.widget, onlyTeamSuffix.groups)) { name in
-            XCTAssertEqual(name, configured + ".TEAM123456")
-            return layout.root
+        }) { error in
+            let failure = error as? SharedContainer.Failure
+            XCTAssertEqual(failure?.reason, .missingContainer)
+            XCTAssertEqual(failure?.report.candidates, [configured, "group.org.example.host"])
+            XCTAssertEqual(failure?.report.notes.count, 4)
         }
+        XCTAssertEqual(probes, [configured, "group.org.example.host"])
     }
 
-    func testBothRolesChooseSameUniqueRenameAndOnlyHostMigratesAndReloadsOnce() throws {
-        try seedPrivate()
-        try store.db.save(true, to: WidgetReadReceipt.file)
-        let host = grants(.app, [renamed, configured, "group.foreign"])
-        let widget = grants(.widget, [renamed, "group.foreign", renamed + ".TEAM123456"])
+    func testDifferentSigningTeamsNeverContributeEvidence() throws {
+        let signed = "group.db27e36704266dc0.1"
+        let host = grants(.app, [signed], team: "TEAM123456")
+        let widget = grants(.widget, [signed], team: "OTHER12345")
         var probes: [String] = []
+        XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
+            probes.append(name)
+            return nil
+        }) { XCTAssertEqual(($0 as? SharedContainer.Failure)?.reason, .missingContainer) }
+        XCTAssertEqual(probes.first, configured)
+        XCTAssertFalse(probes.contains(signed))
+    }
+
+    func testBothRolesChooseTheSameGroupFromAsymmetricEvidence() throws {
+        let signed: Set = ["group.db27e36704266dc0.1", "group.db27e36704266dc0.2"]
+        let host = grants(.app, signed)
+        let widget = SharedContainer.Grants(bundleID: "org.example.resigned.CarKeyWidget", team: "TEAM123456",
+                                            signatureGroups: nil, profileGroups: signed)
+        func select(_ role: AppBootstrap.Role) throws -> StorageLayout {
+            try StorageSelection.resolve(role, group: configured, protectedDataAvailable: true,
+                privateRoot: privateLayout.root, resolveGroup: { group in
+                    try SharedContainer.resolve(configured: group, host: host, widget: widget) { name in
+                        signed.contains(name) ? self.layout.root : nil
+                    }
+                })
+        }
+        let app = try select(.app)
+        let extensionSide = try select(.widget)
+        XCTAssertEqual(app.group, "group.db27e36704266dc0.1")
+        XCTAssertEqual(app.groupSource, .profile)
+        XCTAssertEqual(app.group, extensionSide.group)
+        XCTAssertEqual(app.root, namespaceRoot)
+    }
+
+    func testOnlyHostMigratesOnceIntoTheSharedNamespace() throws {
+        try seedPrivate()
+        let signed: Set = [renamed, "group.foreign"]
+        let host = grants(.app, signed)
+        let widget = grants(.widget, signed)
         var reloads = 0
         func select(_ role: AppBootstrap.Role) throws -> StorageLayout {
             try StorageSelection.resolve(role, group: configured, protectedDataAvailable: true,
                 privateRoot: privateLayout.root, onTransfer: {
                     reloads += 1
-                    XCTAssertFalse(FileManager.default.fileExists(atPath: self.layout.url(StorageSelection.pending).path))
+                    XCTAssertNil(try? AtomicJSONStore(layout: self.privateLayout).session())
                 }, resolveGroup: { group in
                     try SharedContainer.resolve(configured: group, host: host, widget: widget) { name in
-                        probes.append(name)
-                        return layout.root
+                        signed.contains(name) ? self.layout.root : nil
                     }
                 })
         }
-        XCTAssertEqual(try select(.widget).root, layout.root)
-        XCTAssertEqual(try local.session(), Fixture.session())
+        let widgetSide = try select(.widget)
+        XCTAssertEqual(widgetSide.group, "group.foreign")
         XCTAssertEqual(reloads, 0)
-        XCTAssertEqual(try select(.app).root, layout.root)
-        XCTAssertNil(try local.session())
-        XCTAssertNil(try store.db.load(Bool.self, from: WidgetReadReceipt.file))
-        XCTAssertEqual(try store.load(), Fixture.session())
-        XCTAssertEqual(try select(.app).root, layout.root)
+        XCTAssertEqual(try local.session(), Fixture.session())
+        let appSide = try select(.app)
+        XCTAssertEqual(appSide.group, widgetSide.group)
         XCTAssertEqual(reloads, 1)
-        XCTAssertEqual(probes, [renamed, renamed, renamed])
+        XCTAssertNil(try local.session())
+        XCTAssertEqual(try AtomicJSONStore(layout: appSide).session(), Fixture.session())
     }
 
-    func testAmbiguousForeignOrUnpairedGrantsNeverProbeContainers() throws {
-        let related: Set = [renamed, configured + ".TEAM123456"]
-        let unrelated: Set = ["group.foreign", renamed + ".unrelated", renamed + "-copy", "group.*"]
-        let host = grants(.app, [renamed])
-        let widget = grants(.widget, [renamed])
-        let pairs: [(SharedContainer.Grants?, SharedContainer.Grants?)] = [
-            (grants(.app, related), grants(.widget, related)),
-            (grants(.app, unrelated), grants(.widget, unrelated)),
-            (host, grants(.widget, [configured])), (host, grants(.widget, [renamed], team: "OTHER12345")),
-            (host, host), (nil, widget), (host, nil), (host, grants(.widget, []))
-        ]
-        for (app, extensionGrants) in pairs {
-            XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: app, widget: extensionGrants) { _ in
-                XCTFail("Unexpected group lookup")
-                return nil
-            }) { XCTAssertEqual(BootstrapFailure.mapped($0), .noCommonGroup) }
-        }
-        let privateStore = try StorageSelection.resolve(.app, group: configured, protectedDataAvailable: true,
-            privateRoot: privateLayout.root, resolveGroup: { _ in throw StorageError.noCommonGroup })
-        XCTAssertEqual(privateStore.location, .noCommonGroup)
-        XCTAssertTrue(privateStore.isStandalone)
-        XCTAssertThrowsError(try StorageSelection.resolve(.widget, group: configured, protectedDataAvailable: true,
-            privateRoot: privateLayout.root, resolveGroup: { _ in throw StorageError.noCommonGroup }))
-    }
-
-    func testSignedGroupEvidenceUsesOnlyBoundedEntitlementSlot() throws {
-        let bundle = "org.example.resigned"
+    func testSignedEntitlementsNeverRequireTheBundleIdentifier() throws {
         let plist = try PropertyListSerialization.data(fromPropertyList: [
-            "application-identifier": "TEAM123456." + bundle,
+            "application-identifier": "TEAM123456.app.shared.certificate",
             "com.apple.developer.team-identifier": "TEAM123456",
             "com.apple.security.application-groups": [renamed]
         ] as [String: Any], format: .xml, options: 0)
@@ -120,15 +187,14 @@ final class StorageSelectionTests: ServiceTestCase {
         image.append(plist)
         let url = layout.url("synthetic-image")
         try image.write(to: url)
-        let result = try XCTUnwrap(SharedContainer.signedGrants(at: url, bundleID: bundle))
+        let result = try XCTUnwrap(SharedContainer.signatureEntitlements(at: url))
         XCTAssertEqual(result.groups, [renamed])
         XCTAssertEqual(result.team, "TEAM123456")
-        XCTAssertThrowsError(try SharedContainer.signedGrants(at: url, bundleID: bundle + ".CarKeyWidget"))
         image[64] = 0xff // Out-of-bounds offset to otherwise intact entitlements.
         try image.write(to: url)
-        XCTAssertThrowsError(try SharedContainer.signedGrants(at: url, bundleID: bundle))
+        XCTAssertNil(SharedContainer.signatureEntitlements(at: url))
         try image.prefix(20).write(to: url)
-        XCTAssertThrowsError(try SharedContainer.signedGrants(at: url, bundleID: bundle))
+        XCTAssertNil(SharedContainer.signatureEntitlements(at: url))
     }
 
     func testFreshPrivateInstallNeedsNoNetworkAndKeepsItsID() async throws {

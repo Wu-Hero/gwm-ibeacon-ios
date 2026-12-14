@@ -11,6 +11,7 @@ struct WidgetSettingsView: View {
     @State private var artwork: Data?
     @State private var artworkOwner: ProjectionIdentity?
     @State private var sharing: WidgetSharingStatus?
+    @State private var report: ContainerReport?
 
     var body: some View {
         List {
@@ -37,6 +38,11 @@ struct WidgetSettingsView: View {
                 }
                 Section {
                     LabeledContent("共享空间", value: sharingTitle)
+                    if let group = model.runtime?.sharedGroup {
+                        LabeledContent("App Group", value: group)
+                            .privacySensitive()
+                        LabeledContent("授权来源", value: sourceTitle)
+                    }
                     LabeledContent("快捷车控", value: controlStatus)
                     if screen.projection?.identity.matches(identity) == true {
                         LabeledContent("采样时间", value: VehicleText.time(screen.projection?.sampleAtMs))
@@ -53,6 +59,33 @@ struct WidgetSettingsView: View {
                     Text("共享状态")
                 } footer: {
                     Text(sharingHelp)
+                }
+                if let report {
+                    Section {
+                        if report.candidates.isEmpty {
+                            Text("没有候选 App Group")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(attempts(report)) { attempt in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(attempt.id)
+                                    .font(.caption.monospaced())
+                                    .privacySensitive()
+                                Text(attempt.result)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        ForEach(report.notes, id: \.self) { note in
+                            Text(note)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("共享空间诊断")
+                    } footer: {
+                        Text("候选组按“已有数据 → 配置值 → 签名授权 → 描述文件授权 → 推导名”排序，只有系统放行且可写才会被选中。")
+                    }
                 }
                 if !model.isStandalone {
                     Section("添加到主屏幕") {
@@ -78,6 +111,7 @@ struct WidgetSettingsView: View {
     }
 
     private func checkSharing() async {
+        report = model.runtime?.containerReport
         guard let runtime = model.runtime else {
             sharing = model.isStandalone ? .standalone : .hostOnly
             return
@@ -85,6 +119,7 @@ struct WidgetSettingsView: View {
         let status = await runtime.widgetSharingStatus(protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable)
         guard !Task.isCancelled, model.identity == identity else { return }
         sharing = status
+        report = runtime.containerReport
     }
 
     private var sharingTitle: String {
@@ -100,10 +135,23 @@ struct WidgetSettingsView: View {
         }
     }
 
+    private var sourceTitle: String {
+        switch model.runtime?.sharedGroupSource {
+        case .configured: "配置值"
+        case .signature: "签名授权"
+        case .profile: "描述文件授权"
+        case .mixed: "签名或描述文件授权"
+        case .derived: "推导名（单边证据）"
+        case nil: "—"
+        }
+    }
+
     private var sharingHelp: String {
         switch sharing {
         case .standalone, .noCommonGroup:
-            "主 App 可独立使用。请用同一团队为主 App 和小组件启用相同的 App Group，重新签名安装后先打开主 App 完成迁移。"
+            model.runtime == nil
+                ? "本机独立存储：车辆服务未配置，无法确认小组件读取。"
+                : "本机独立存储：这次安装的签名与描述文件没有授权可用的 App Group。请用同一证书为主 App 和小组件启用同一 App Group 后重新签名。"
         case .hostOnly:
             model.runtime == nil ? "车辆服务未配置，暂时无法确认小组件读取。" :
                 "添加小组件后，等待系统安排首次读取。下拉可重新检查，本机预览不会确认连通。"
@@ -119,6 +167,20 @@ struct WidgetSettingsView: View {
     private var controlStatus: String {
         if model.isStandalone { return "仅预览" }
         return model.canControl ? "需本机认证" : "车控未配置"
+    }
+
+    /// One row per candidate the system was asked about, in the order it was asked.
+    private struct AttemptRow: Identifiable {
+        let id: String
+        let result: String
+    }
+
+    private func attempts(_ report: ContainerReport) -> [AttemptRow] {
+        report.attempts.map { attempt in
+            let result = attempt.writable ? "系统放行，可写"
+                : (attempt.container ? "容器存在但不可写" : "系统未放行")
+            return AttemptRow(id: attempt.group, result: result)
+        }
     }
 
     @ViewBuilder

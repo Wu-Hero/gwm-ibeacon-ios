@@ -10,22 +10,76 @@ public enum StorageError: Error, Sendable, Equatable {
     case corruptedFile(String)
 }
 
+/// How the App Group behind a shared layout was established. Signed entitlements and the
+/// embedded profile are evidence, never authority: only the OS container probe decides.
+public enum GroupSource: Sendable, Equatable {
+    /// The configured `GWMGroupID` from the bundle's Info.plist.
+    case configured
+    /// Present in both binaries' code-signature entitlements.
+    case signature
+    /// Present in both binaries' embedded provisioning profiles.
+    case profile
+    /// Present in both binaries once signature and profile evidence are combined.
+    case mixed
+    /// A single-sided or name-derived candidate used only when nothing stronger was readable.
+    case derived
+}
+
+/// Recorded container resolution. Group names only: no credential, account, vehicle or device value.
+public struct ContainerReport: Sendable, Equatable {
+    public struct Attempt: Sendable, Equatable {
+        public let group: String
+        public let source: GroupSource?
+        public let container: Bool
+        public let writable: Bool
+
+        public init(group: String, source: GroupSource?, container: Bool, writable: Bool) {
+            self.group = group
+            self.source = source
+            self.container = container
+            self.writable = writable
+        }
+    }
+
+    public let chosen: String?
+    public let source: GroupSource?
+    public let candidates: [String]
+    public let attempts: [Attempt]
+    public let notes: [String]
+
+    public init(chosen: String? = nil, source: GroupSource? = nil, candidates: [String] = [],
+                attempts: [Attempt] = [], notes: [String] = []) {
+        self.chosen = chosen
+        self.source = source
+        self.candidates = candidates
+        self.attempts = attempts
+        self.notes = notes
+    }
+}
+
 /// Resolves the App Group container. Tests pass an explicit temporary root.
 public struct StorageLayout: Sendable {
     public let root: URL
     enum Location: Sendable { case shared, standalone, noCommonGroup }
     let location: Location
     let packageDate: Date?
+    public let group: String?
+    public let groupSource: GroupSource?
+    public let report: ContainerReport?
     public var isStandalone: Bool { location != .shared }
 
     public init(root: URL, isStandalone: Bool = false) {
         self.init(root: root, location: isStandalone ? .standalone : .shared)
     }
 
-    init(root: URL, location: Location, packageDate: Date? = nil) {
+    init(root: URL, location: Location, packageDate: Date? = nil, group: String? = nil,
+         groupSource: GroupSource? = nil, report: ContainerReport? = nil) {
         self.root = root
         self.location = location
         self.packageDate = packageDate
+        self.group = group
+        self.groupSource = groupSource
+        self.report = report
     }
 
     public static func appGroup(_ identifier: String = "group.com.gwm.ibeacon") throws -> StorageLayout {

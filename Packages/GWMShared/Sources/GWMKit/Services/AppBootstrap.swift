@@ -23,6 +23,7 @@ public enum BootstrapFailure: Error, LocalizedError, Sendable, Equatable {
         if let posix = error as? POSIXError, [.EACCES, .EPERM].contains(posix.code) { return .protectedData }
         switch error {
         case let failure as BootstrapFailure: return failure
+        case let failure as SharedContainer.Failure: return mapped(failure.reason)
         case StorageError.protectedData, CocoaError.fileReadNoPermission, CocoaError.fileWriteNoPermission: return .protectedData
         case StorageError.migrationRequired: return .migrationRequired
         case StorageError.missingContainer: return .container
@@ -238,6 +239,10 @@ public struct VehicleRuntime: Sendable {
     let deviceToken: String?
     let clock: @Sendable () -> Date
 
+    /// Where this installation shares state and why that name was chosen.
+    public var sharedGroup: String? { observations.store.db.layout.group }
+    public var sharedGroupSource: GroupSource? { observations.store.db.layout.groupSource }
+    public var containerReport: ContainerReport? { observations.store.db.layout.report }
     public func login(phone: String, code: String) async throws -> VehicleChoices {
         guard canLogin, let deviceToken else { throw BootstrapFailure.configuration }
         return try await service.login(phone: phone, code: code, deviceToken: deviceToken)

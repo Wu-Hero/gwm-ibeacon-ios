@@ -18,15 +18,12 @@ enum StorageSelection {
         let shared: StorageLayout
         do {
             shared = try resolveGroup(group)
-        } catch let error as StorageError where role == .app && (error == .missingContainer || error == .noCommonGroup) {
-            let local = StorageLayout(root: privateRoot, location: error == .noCommonGroup ? .noCommonGroup : .standalone)
-            try AtomicJSONStore(layout: local).exclusively { files in
-                guard try files.load(Bool.self, from: retired) == nil,
-                      try files.load(Bool.self, from: pending) == nil else {
-                    throw StorageError.migrationRequired
-                }
-            }
-            return local
+        } catch let failure as SharedContainer.Failure {
+            // The widget can only report; the host keeps working from its private store.
+            guard role == .app else { throw failure }
+            return try fallback(reason: failure.reason, report: failure.report, privateRoot: privateRoot)
+        } catch let error as StorageError where role == .app && [.missingContainer, .noCommonGroup].contains(error) {
+            return try fallback(reason: error, report: nil, privateRoot: privateRoot)
         }
         guard !shared.isStandalone else { throw StorageError.missingContainer }
         if role == .app {
@@ -36,6 +33,21 @@ enum StorageSelection {
             }
         }
         return shared
+    }
+
+    /// An isolated store is only usable while no handover marker survives from an earlier attempt.
+    private static func fallback(reason: StorageError, report: ContainerReport?,
+                                 privateRoot: URL) throws -> StorageLayout {
+        let local = StorageLayout(root: privateRoot,
+                                  location: reason == .noCommonGroup ? .noCommonGroup : .standalone,
+                                  report: report)
+        try AtomicJSONStore(layout: local).exclusively { files in
+            guard try files.load(Bool.self, from: retired) == nil,
+                  try files.load(Bool.self, from: pending) == nil else {
+                throw StorageError.migrationRequired
+            }
+        }
+        return local
     }
 
     private struct Archive: Equatable {
