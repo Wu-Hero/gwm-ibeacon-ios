@@ -68,9 +68,9 @@ public struct VehicleWidgetCard<Controls: View>: View {
     private func metrics(height: CGFloat) -> some View {
         let distance = (rangeKm ?? evRangeKm ?? fuelRangeKm).map { String($0) } ?? "—"
         let title = rangeKm != nil ? "可续航" : (evRangeKm != nil ? "纯电续航" : (fuelRangeKm != nil ? "燃油续航" : "可续航"))
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 1) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(distance).font(.system(size: min(40, max(24, height * 0.44)), weight: .bold, design: .rounded))
+                Text(distance).font(.system(size: min(34, max(22, height * 0.40)), weight: .bold, design: .rounded))
                 Text("\(title) km").font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .ignore)

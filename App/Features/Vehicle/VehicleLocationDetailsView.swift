@@ -1,4 +1,5 @@
 import GWMCore
+import GWMDesign
 import GWMKit
 import SwiftUI
 
@@ -27,8 +28,8 @@ struct VehicleLocationDetailsView: View {
                     }
                     Section {
                         LabeledContent("车型", value: VehicleText.value(screen.summary?.modelName))
-                        let locked = screen.snapshot?.locked ?? screen.projection?.locked
-                        LabeledContent("车锁", value: VehicleText.state(locked, yes: "已闭锁", no: "已解锁"))
+                        let lock = VehicleFlagStyle.lock(screen.snapshot?.locked ?? screen.projection?.locked)
+                        LabeledContent("车锁") { VehicleStateChip(lock, size: .compact) }
                     }
                 } else {
                     ContentUnavailableView("当前车辆不可用", systemImage: "car.side")
