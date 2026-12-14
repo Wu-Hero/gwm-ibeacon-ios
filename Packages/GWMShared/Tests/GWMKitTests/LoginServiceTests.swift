@@ -82,16 +82,20 @@ final class LoginServiceTests: XCTestCase {
         let service = makeService { request in
             let body = try XCTUnwrap(String(data: XCTUnwrap(request.httpBody), encoding: .utf8))
             let plain = try GAEnvelope.decrypt(body, password: "pass")
-            XCTAssertEqual(
-                plain,
-                #"{"code":"123456","deviceToken":"DEVICE","phone":"13800000000"}"#
-            )
+            if request.url?.path == LoginService.sendCodePath {
+                XCTAssertEqual(plain, #"{"flag":"LOGIN","phone":"13800000001"}"#)
+                return (200, #"{"code":0}"#)
+            }
+            XCTAssertEqual(request.url?.path, LoginService.smsLoginPath)
+            XCTAssertEqual(plain, #"{"code":"000123","deviceToken":"DEVICE","phone":"13800000001"}"#)
             return (200, response)
         }
 
+        let phone = "13800000001"
+        try await service.requestCode(phone: phone)
         let result = try await service.login(
-            phone: "13800000000",
-            code: "123456",
+            phone: phone,
+            code: "000123",
             deviceToken: "DEVICE"
         )
 
@@ -111,6 +115,28 @@ final class LoginServiceTests: XCTestCase {
             XCTFail("4001 must be surfaced")
         } catch let failure as LoginFailure {
             XCTAssertEqual(failure, .rejected(code: "4001", message: "serverSign invalid"))
+        }
+    }
+
+    func testLoginDistinguishesExplicitRejectionFromMissingResult() async throws {
+        let cases: [(String, LoginFailure)] = [
+            (#"{"successful":false,"msg":"denied"}"#, .rejected(code: nil, message: "denied")),
+            (#"{"status":"5001"}"#, .rejected(code: "5001", message: nil)),
+            ("", .invalidResponse),
+            ("<html>unavailable</html>", .invalidResponse),
+            ("[]", .invalidResponse),
+            ("{}", .invalidResponse),
+            (#"{"message":"验证码错误"}"#, .invalidResponse),
+            (#"{"code":"  ","successful":"false","data":"unexpected"}"#, .invalidResponse)
+        ]
+        for (body, expected) in cases {
+            let service = makeService { _ in (200, body) }
+            do {
+                _ = try await service.login(phone: "1", code: "2", deviceToken: "3")
+                XCTFail("Login must not accept a rejected or malformed response")
+            } catch let failure as LoginFailure {
+                XCTAssertEqual(failure, expected)
+            }
         }
     }
 

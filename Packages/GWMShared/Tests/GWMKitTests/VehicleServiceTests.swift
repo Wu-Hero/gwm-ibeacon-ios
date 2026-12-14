@@ -65,6 +65,32 @@ final class VehicleServiceTests: ServiceTestCase {
         XCTAssertEqual(calls, 5)
     }
 
+    func testFailedSMSLoginStopsBeforeExchangeWithoutRetryOrSession() async throws {
+        let cases: [(String, LoginFailure)] = [
+            (#"{"code":4001,"message":"serverSign invalid"}"#, .rejected(code: "4001", message: "serverSign invalid")),
+            (#"{"successful":false}"#, .rejected(code: nil, message: nil)),
+            ("not JSON", .invalidResponse)
+        ]
+        for (reply, expected) in cases {
+            let mock = MockTransport { request in
+                XCTAssertEqual(request.url?.path, LoginService.smsLoginPath)
+                return (200, reply)
+            }
+            let service = try makeService(mock)
+            do {
+                _ = try await service.login(phone: "13800000000", code: "000001", deviceToken: "fixture")
+                XCTFail("Unexpected login success")
+            } catch let failure as LoginFailure {
+                XCTAssertEqual(failure, expected)
+            }
+            let calls = await mock.count()
+            XCTAssertEqual(calls, 1)
+            XCTAssertNil(try store.load())
+            let state = try await service.restore()
+            XCTAssertEqual(state, .signedOut)
+        }
+    }
+
     func testExchangeFailureDoesNotCreateActiveSession() async throws {
         let mock = MockTransport { request in
             if request.url?.lastPathComponent == "sms-login" { return (200, try LoginScript.account()) }

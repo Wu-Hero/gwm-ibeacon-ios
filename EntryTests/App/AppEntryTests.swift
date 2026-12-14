@@ -1,6 +1,6 @@
 import Foundation
 import GWMCore
-import GWMKit
+@testable import GWMKit
 import XCTest
 @testable import GwmIbeacon
 
@@ -18,6 +18,90 @@ final class AppEntryTests: XCTestCase {
         XCTAssertEqual(cooldown.secondsLeft(at: start), 60)
         XCTAssertEqual(cooldown.secondsLeft(at: start.addingTimeInterval(59.5)), 1)
         XCTAssertEqual(cooldown.secondsLeft(at: start.addingTimeInterval(60)), 0)
+    }
+
+    func testLoginDiagnosticsDoNotEchoServerFieldsOrBlameUnconfirmedCodeErrors() {
+        let privateText = "13800000000 000123 fixture-token"
+        let cases: [(LoginFailure, String)] = [
+            (.rejected(code: "4001", message: privateText), "L-SIGN"),
+            (.rejected(code: "4001", message: "验证码错误"), "L-SIGN"),
+            (.rejected(code: nil, message: "serverSign invalid " + privateText), "L-SIGN"),
+            (.rejected(code: "13800000000", message: "验证码服务繁忙 " + privateText), "L-REJECT"),
+            (.rejected(code: "000123", message: "验证码错误次数过多"), "L-REJECT"),
+            (.rejected(code: nil, message: nil), "L-REJECT"),
+            (.invalidResponse, "L-FORMAT"),
+            (.invalidCredential(privateText), "L-FORMAT"),
+            (.account(.invalidEnvelope), "L-FORMAT"),
+            (.account(.crypto(.invalidBase64)), "L-FORMAT"),
+            (.account(.transport(.transport(privateText))), "L-NET"),
+            (.account(.httpStatus(503)), "L-HTTP")
+        ]
+        for (failure, diagnostic) in cases {
+            let text = AccountMessage.failure(failure, during: .loggingIn)
+            XCTAssertTrue(text.contains(diagnostic))
+            for field in ["验证码", "13800000000", "000123", "fixture-token", "serverSign"] {
+                XCTAssertFalse(text.contains(field))
+            }
+        }
+        let grant = GatewayFailure.business(code: "4001", message: privateText)
+        let grantText = AccountMessage.failure(grant, during: .loggingIn)
+        XCTAssertTrue(grantText.contains("L-GRANT"))
+        XCTAssertFalse(grantText.contains(privateText))
+        XCTAssertFalse(grantText.contains("验证码"))
+        let unknown = AccountMessage.failure(CocoaError(.fileReadUnknown), during: .loggingIn)
+        XCTAssertFalse(unknown.contains("验证码"))
+        XCTAssertTrue(unknown.contains("L-OTHER"))
+    }
+
+    func testExplicitCodeErrorsHaveDistinctActionsOnlyDuringLogin() {
+        let wrong = LoginFailure.rejected(code: nil, message: "短信验证码错误")
+        let expired = LoginFailure.rejected(code: nil, message: "验证码已过期，请重新获取。")
+        let check = AccountMessage.failure(wrong, during: .loggingIn)
+        let replace = AccountMessage.failure(expired, during: .loggingIn)
+        XCTAssertTrue(check.contains("L-CODE") && check.contains("核对"))
+        XCTAssertTrue(replace.contains("L-EXPIRED") && replace.contains("重新获取"))
+        let request = AccountMessage.failure(expired, during: .requestingCode)
+        XCTAssertTrue(request.contains("短信请求"))
+        XCTAssertFalse(request.contains("L-EXPIRED"))
+    }
+
+    @MainActor
+    func testLoginRejectionPreservesCooldownUntilManualRetrySucceeds() async {
+        let stub = EntryStub()
+        stub.local = VehicleScreen(session: .signedOut)
+        var attempts = 0
+        let model = stub.launch { phone, code in
+            attempts += 1
+            XCTAssertEqual(phone, "13800000000")
+            XCTAssertEqual(code, attempts == 1 ? "000001" : "000002")
+            if attempts == 1 {
+                throw LoginFailure.rejected(code: "4001", message: "13800000000 000001 fixture-token")
+            }
+            stub.local = VehicleScreen(session: .needsVehicle)
+            return VehicleChoices(vehicles: [], selected: nil, epoch: "retry")
+        }
+        defer { model.setForeground(false) }
+        await waitForEntry { model.available }
+        model.requestCode(phone: "13800000000")
+        await waitForEntry { model.available }
+        model.login(phone: "13800000000", code: "000001")
+        model.login(phone: "13800000000", code: "000001")
+        await waitForEntry { model.available }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(model.session, .signedOut)
+        XCTAssertNil(model.choices)
+        XCTAssertTrue(model.accountError?.contains("L-SIGN") == true)
+        XCTAssertGreaterThan(model.cooldown.secondsLeft(at: Date()), 0)
+        model.requestCode(phone: "13800000000")
+        XCTAssertNil(model.activity)
+        XCTAssertEqual(stub.sms, 1)
+        model.login(phone: "13800000000", code: "000002")
+        await waitForEntry { model.available }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertNil(model.accountError)
+        XCTAssertEqual(model.session, .needsVehicle)
+        XCTAssertEqual(stub.sms, 1)
+        XCTAssertEqual(stub.commands, 0)
     }
 
     func testOnlyVehicleURLNavigates() throws {
@@ -197,7 +281,12 @@ final class EntryStub {
         )
     }
 
-    func launch(configured: Bool = true, standalone: Bool = false, smsOnly: Bool = false) -> AppModel {
+    func launch(
+        configured: Bool = true, standalone: Bool = false, smsOnly: Bool = false,
+        login: @escaping @MainActor (String, String) async throws -> VehicleChoices = { _, _ in
+            throw LoginFailure.invalidResponse
+        }
+    ) -> AppModel {
         let issue = smsOnly ? "缺少设备令牌，无法完成登录。" : "此安装包缺少短信服务参数，暂时无法获取验证码。"
         let services = AppServices(
             canRequestCode: configured || smsOnly, canLogin: configured, canControl: configured,
@@ -206,7 +295,7 @@ final class EntryStub {
                 return self.local
             },
             requestCode: { _ in self.sms += 1 },
-            login: { _, _ in throw LoginFailure.invalidResponse },
+            login: login,
             loadVehicles: { throw VehicleListFailure.invalidResponse },
             select: { _, _ in throw SessionIdentityFailure.stale },
             signOut: {

@@ -82,6 +82,10 @@ public struct LoginService: Sendable {
             LoginBody(code: code, deviceToken: deviceToken, phone: phone)
         )
         let response = try await send(path: Self.smsLoginPath, body: body, context: context)
+        // sendRaw also returns an empty result for a malformed or non-JSON response.
+        guard response.code != nil || response.successful != nil else {
+            throw LoginFailure.invalidResponse
+        }
         guard response.isAccepted else {
             throw LoginFailure.rejected(code: response.code, message: response.message)
         }
