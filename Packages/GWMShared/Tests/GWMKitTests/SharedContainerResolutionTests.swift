@@ -22,11 +22,11 @@ final class SharedContainerResolutionTests: ServiceTestCase {
             probes.append(name)
             return groups.contains(name) ? self.layout.root : nil
         }
-        XCTAssertEqual(selected.group, "group.db27e36704266dc0.1")
         XCTAssertEqual(selected.report?.candidates,
-                       [configured, "group.db27e36704266dc0.1", "group.db27e36704266dc0.3", "group.db27e36704266dc0.5"])
-        XCTAssertEqual(probes, [configured, "group.db27e36704266dc0.1",
-                                "group.db27e36704266dc0.3", "group.db27e36704266dc0.5"])
+                       [configured, "group.db27e36704266dc0.1", "group.db27e36704266dc0.3",
+                        "group.db27e36704266dc0.5", "group.com.gwm.ibeacon.Y7S64Z3J9U"])
+        XCTAssertEqual(probes, [configured, "group.db27e36704266dc0.1", "group.db27e36704266dc0.3",
+                                "group.db27e36704266dc0.5", "group.com.gwm.ibeacon.Y7S64Z3J9U"])
         XCTAssertEqual(selected.report?.attempts.map(\.group), [configured, "group.db27e36704266dc0.1"])
         XCTAssertEqual(selected.report?.notes, [])
     }

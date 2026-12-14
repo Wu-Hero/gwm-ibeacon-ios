@@ -39,7 +39,7 @@ final class StorageSelectionTests: ServiceTestCase {
         XCTAssertEqual(selected.groupSource, .configured)
         XCTAssertEqual(selected.root, namespaceRoot)
         XCTAssertEqual(selected.report?.candidates.first, configured)
-        XCTAssertEqual(probes, [configured, renamed])
+        XCTAssertEqual(probes, [configured, renamed, renamed + ".TEAM123456"])
         // A locked container is reported instead of quietly falling through to another group.
         XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: host, widget: widget) { _ in
             throw CocoaError(.fileReadNoPermission)
@@ -57,7 +57,8 @@ final class StorageSelectionTests: ServiceTestCase {
         }
         XCTAssertEqual(selected.group, "group.db27e36704266dc0.1")
         XCTAssertEqual(selected.groupSource, .signature)
-        XCTAssertEqual(probes, [configured, "group.db27e36704266dc0.1", "group.db27e36704266dc0.2"])
+        XCTAssertEqual(probes, [configured, "group.db27e36704266dc0.1", "group.db27e36704266dc0.2",
+                                renamed, renamed + ".TEAM123456"])
         XCTAssertEqual(selected.report?.attempts.map(\.group), [configured, "group.db27e36704266dc0.1"])
     }
 
