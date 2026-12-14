@@ -8,7 +8,8 @@ def collect(folder: Path, dest: Path) -> None:
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     names = {"login", "login-small", "login-unconfigured", "vehicle", "vehicle-numbered", "control", "front-seats",
              "surround", "settings", "widget-settings", "widget", "vehicle-picker", "location",
-             "parking", "parking-no-number", "settings-connected", "artwork", "history", "diagnostics"}
+             "parking", "parking-no-number", "settings-connected", "artwork", "history", "diagnostics",
+             "vehicle-alert", "control-dark"}
     missing = set(names)
     for test in manifest:
         for attachment in test.get("attachments", []):
