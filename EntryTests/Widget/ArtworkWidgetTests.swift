@@ -51,7 +51,6 @@ final class ArtworkWidgetTests: XCTestCase {
         }
         XCTAssertEqual(current.rangeKm, 262)
         XCTAssertEqual(current.evRangeKm, 126)
-        XCTAssertEqual(current.batteryPercent, 0)
         XCTAssertEqual(current.artwork, data)
         XCTAssertEqual(expired.artwork, data)
         XCTAssertEqual(snapshot.actions, Array(actions.prefix(5)))

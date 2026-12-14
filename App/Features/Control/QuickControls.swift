@@ -3,11 +3,12 @@ import GWMDesign
 import GWMKit
 import SwiftUI
 
+/// The four in-place controls. Measured lock, window and trunk readings are not repeated
+/// here any more: the vehicle page shows them once, in `VehicleStatusCard`.
 struct QuickControls: View {
     let model: AppModel
     let screen: VehicleScreen
     let identity: ProjectionIdentity
-    var showsLock = true
     @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
@@ -15,7 +16,6 @@ struct QuickControls: View {
         let trunk = model.direction(ControlRequest.trunk(projection))
         let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 4)
         VStack(spacing: 9) {
-            measuredStatus.padding(.horizontal, 12).padding(.vertical, 8).vehicleGlass(radius: 18)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 8) {
                 action(.unlock, symbol: "lock.open.fill", active: projection?.locked == false)
                 action(.lock, symbol: "lock.fill", active: projection?.locked == true)
@@ -25,7 +25,7 @@ struct QuickControls: View {
             }
             if !model.canControl || trunk == nil
                 || model.sending != nil || model.receipt != nil {
-                feedback.padding(.horizontal, 12).padding(.vertical, 8).vehicleGlass(radius: 16)
+                feedback.padding(.horizontal, 12).padding(.vertical, 8).gwmGlass(radius: 16)
             }
         }
     }
@@ -51,33 +51,6 @@ struct QuickControls: View {
                 }
             }
         }
-    }
-
-    private var measuredStatus: some View {
-        let projection = screen.projection
-        let locked = projection?.locked ?? screen.snapshot?.locked
-        let windows = screen.snapshot?.windowsClosed ?? projection?.windowsClosed
-        let trunk = projection?.trunkOpen ?? screen.snapshot?.trunkOpen
-        let layout = size >= .xLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-            : AnyLayout(HStackLayout(spacing: 10))
-        return VStack(alignment: .leading, spacing: 8) {
-            layout {
-                if showsLock {
-                    Label("车锁 \(VehicleText.state(locked, yes: "已锁", no: "未锁"))",
-                          systemImage: locked.map { $0 ? "lock.fill" : "lock.open.fill" } ?? "questionmark.circle")
-                        .foregroundStyle(.blue)
-                }
-                Text("车窗 \(VehicleText.state(windows, yes: "已关", no: "未关严"))")
-                Text("后备箱 \(VehicleText.state(trunk, yes: "已开", no: "已关"))")
-            }
-            .font(.caption.weight(.semibold))
-            if let target = projection?.doorControl?.optimisticValue {
-                Text(target ? "目标为闭锁，等待车况确认" : "目标为解锁，等待车况确认")
-            }
-            if let target = projection?.trunkControl?.optimisticValue {
-                Text(target ? "目标为开启后备箱，等待车况确认" : "目标为关闭后备箱，等待车况确认")
-            }
-        }
         .font(.footnote)
     }
 
@@ -88,7 +61,7 @@ struct QuickControls: View {
             else { model.refreshDirection(for: identity) }
         } label: {
             VehicleActionLabel(symbol: symbol, title: command?.title ?? "后备箱", active: active)
-                .padding(.vertical, 5).vehicleGlass(radius: 17)
+                .padding(.vertical, 5).gwmGlass(radius: 17)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(command?.title ?? "刷新后备箱状态")

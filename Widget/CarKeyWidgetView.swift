@@ -2,6 +2,7 @@ import AppIntents
 import GWMDesign
 import GWMKit
 import SwiftUI
+import UIKit
 import WidgetKit
 
 struct CarKeyWidgetView: View {
@@ -15,9 +16,8 @@ struct CarKeyWidgetView: View {
                 VehicleWidgetCard(
                     rangeKm: vehicle.rangeKm, evRangeKm: vehicle.evRangeKm,
                     fuelRangeKm: vehicle.fuelRangeKm,
-                    batteryPercent: vehicle.batteryPercent, fuelLiters: vehicle.fuelLiters,
                     tireNormal: vehicle.tireNormal, windowsClosed: vehicle.windowsClosed,
-                    address: vehicle.address, sampledAt: vehicle.sampledAt, modelName: vehicle.modelName,
+                    address: vehicle.address, sampledAt: vehicle.sampledAt,
                     status: vehicle.status, artwork: vehicle.artwork
                 ) {
                     ForEach(vehicle.controls, id: \.symbol) { control in
@@ -41,10 +41,7 @@ struct CarKeyWidgetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .widgetURL(Self.vehicleURL)
-        .containerBackground(for: .widget) {
-            LinearGradient(colors: [Color(.systemBackground), Color(.secondarySystemBackground)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-        }
+        .containerBackground(for: .widget) { WidgetGlassBackground() }
     }
 
     @ViewBuilder
@@ -66,9 +63,32 @@ struct CarKeyWidgetView: View {
     private func controlLabel(_ control: CarKeyVehicle.Control) -> some View {
         VehicleActionLabel(symbol: control.symbol, title: control.buttonTitle, active: control.active, compact: true)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(Color.primary.opacity(control.action == nil ? 0.035 : 0.085),
+            .background(Color.primary.opacity(control.action == nil ? 0.03 : 0.08),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .gwmGlass(radius: 12, mode: .emulated)
             .contentShape(Rectangle())
+    }
+}
+
+/// WidgetKit renders a static snapshot without live blur, so the container rebuilds the
+/// glass look with translucent fills and a specular top light instead of a flat gradient.
+private struct WidgetGlassBackground: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if reduceTransparency {
+            Color(uiColor: .systemBackground)
+        } else {
+            ZStack {
+                LinearGradient(colors: scheme == .dark
+                               ? [Color(red: 0.14, green: 0.17, blue: 0.21), Color(red: 0.07, green: 0.09, blue: 0.12)]
+                               : [Color(red: 0.95, green: 0.97, blue: 1.00), Color(red: 0.85, green: 0.90, blue: 0.97)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                LinearGradient(colors: [Color.white.opacity(scheme == .dark ? 0.10 : 0.55), .clear],
+                               startPoint: .top, endPoint: .center)
+            }
+        }
     }
 }
 

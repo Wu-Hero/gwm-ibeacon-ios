@@ -8,15 +8,13 @@ public enum WidgetAvailability: Sendable, Equatable {
 public struct WidgetSnapshot: Sendable, Equatable {
     public private(set) var state: WidgetAvailability
     public private(set) var projection: WidgetProjection?
-    public let modelName: String?
     public let artwork: Data?
     public private(set) var actions: [WidgetAction]
 
     public init(state: WidgetAvailability, projection: WidgetProjection? = nil,
-                modelName: String? = nil, actions: [WidgetAction] = [], artwork: Data? = nil) {
+                actions: [WidgetAction] = [], artwork: Data? = nil) {
         self.state = state
         self.projection = projection
-        self.modelName = modelName
         self.artwork = projection == nil ? nil : artwork
         self.actions = state == .ready && projection != nil ? actions.filter {
             VehicleActionPolicy.widgetCommands.contains($0.command) && !$0.binding.isEmpty
@@ -28,8 +26,7 @@ public struct WidgetSnapshot: Sendable, Equatable {
                                artwork: Data?, at date: Date) -> Self {
         guard screen.session == .ready(identity), let value = screen.projection,
               value.identity.matches(identity), value.sampleAtMs != nil else { return .init(state: .noData) }
-        let model = screen.summary?.vin == identity.vin ? screen.summary?.modelName : nil
-        return Self(state: .ready, projection: value, modelName: model, artwork: artwork).forDisplay(at: date)
+        return Self(state: .ready, projection: value, artwork: artwork).forDisplay(at: date)
     }
 
     /// Generate pure time transitions. No query, command, or replacement action ID is created here.
@@ -136,8 +133,7 @@ extension VehicleRuntime {
             }
             // Read optional art in this same identity transaction. Damage must not hide valid telemetry.
             let artwork = try? VehicleArtworkStore(.vehicle, for: owner, files: files).load()
-            return .init(state: availability, projection: value, modelName: state.summary?.modelName,
-                         actions: actions, artwork: artwork)
+            return .init(state: availability, projection: value, actions: actions, artwork: artwork)
         }
     }
 }

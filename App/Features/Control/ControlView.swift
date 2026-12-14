@@ -101,6 +101,7 @@ private struct ControlPage: View {
         .sheet(isPresented: $showQuick) {
             ScrollView {
                 VehicleHeading(screen: screen, error: model.refreshError)
+                VehicleStatusCard(snapshot: screen.snapshot, projection: screen.projection)
                 QuickControls(model: model, screen: screen, identity: identity)
                 Text("寻车仅反馈网关结果，请核对车辆实际状态。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -142,7 +143,7 @@ private struct ControlPage: View {
             .frame(minHeight: 32)
         }
         .padding(.horizontal, 12).padding(.vertical, 2)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
+        .gwmGlass(radius: 16)
         .accessibilityIdentifier("control.surround")
     }
 
@@ -184,7 +185,7 @@ private struct ControlPage: View {
             }
             .padding(.horizontal, 9).padding(.vertical, 5)
             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 17))
+            .gwmGlass(radius: 17)
         }
         .buttonStyle(.plain)
         .disabled(!(request.map { model.allowed($0) } ?? model.canRefreshDirection))

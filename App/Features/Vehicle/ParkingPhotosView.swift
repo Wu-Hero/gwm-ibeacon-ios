@@ -1,4 +1,5 @@
 import GWMCore
+import GWMDesign
 import GWMKit
 import ImageIO
 import SwiftUI
@@ -58,7 +59,7 @@ struct ParkingPhotosView: View {
                 Label("停车时间 \(VehicleText.time(info.parkingTimeMs))", systemImage: "clock")
                     .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
             }
-            .vehiclePanel()
+            .gwmPanel()
         }
         if info.images.isEmpty {
             unavailable(info.hasUnavailablePhotos ? "照片不可用" : "暂无停车照片",
@@ -137,7 +138,7 @@ private struct ParkingPhotoCard: View {
             }
             if let caption = photo.caption { Text(caption).font(.caption).foregroundStyle(.secondary) }
         }
-        .vehiclePanel()
+        .gwmPanel()
         .task(id: request) { await load(request) }
     }
 

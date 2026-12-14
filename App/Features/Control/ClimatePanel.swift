@@ -1,4 +1,5 @@
 import GWMCore
+import GWMDesign
 import GWMKit
 import SwiftUI
 
@@ -22,6 +23,7 @@ struct ClimatePanel: View {
     let controls: ComfortControls
     @Binding var draft: ClimateDraft
     @Environment(\.dynamicTypeSize) private var size
+    @Environment(\.colorScheme) private var scheme
     @State private var draftOnly = false
 
     private var measured: VehicleComfort { controls.measured }
@@ -43,7 +45,7 @@ struct ClimatePanel: View {
         }
         .font(.caption)
         .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+        .gwmGlass(radius: 18)
     }
 
     private func durationLabel(_ option: ClimateDuration) -> String {
@@ -127,9 +129,11 @@ struct ClimatePanel: View {
         }
     }
 
+    /// One switch tile: the tone colour plus a state symbol carry the reading, so nobody
+    /// has to read "开 / 关" to see what the vehicle is doing.
     private func tool(_ label: String, _ icon: String, _ sensor: ClimateSwitch, _ action: ComfortCommand?) -> some View {
-        let state = measured[sensor]
-        let status = VehicleText.state(state, yes: "开", no: "关")
+        let style = VehicleSwitchStyle(measured: measured[sensor])
+        let tint = style.tone.color(scheme)
         return Button {
             if let action {
                 if sensor == .airConditioner { draftOnly = false }
@@ -139,20 +143,33 @@ struct ClimatePanel: View {
             VStack(spacing: 3) {
                 HStack(spacing: 3) {
                     Image(systemName: icon).font(.body)
-                    Text(status).font(.caption2)
+                    Image(systemName: style.symbol).font(.caption2.weight(.bold))
                 }
                 Text(label).font(.caption2.weight(.medium))
             }
-            .foregroundStyle(state == true ? Color.accentColor : Color.primary)
+            .foregroundStyle(style.tone == .neutral ? Color.primary : tint)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(state == true ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.07),
-                        in: .rect(cornerRadius: 10))
+            .background(tint.opacity(fill(style.tone)), in: .rect(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(tint.opacity(style.tone == .unknown ? 0.45 : 0),
+                                  style: StrokeStyle(lineWidth: 1, dash: style.tone == .unknown ? [3, 3] : []))
+            }
+            .gwmGlass(radius: 10)
         }
         .buttonStyle(.plain)
         .disabled(action.map { controls.allowed($0) } != true)
         .accessibilityLabel(action?.title ?? label)
-        .accessibilityValue("实测\(status)")
+        .accessibilityValue("实测\(style.label)")
         .accessibilityIdentifier("climate.\(sensor.rawValue)")
+    }
+
+    private func fill(_ tone: VehicleStateTone) -> Double {
+        switch tone {
+        case .active: 0.16
+        case .neutral, .unknown: 0
+        case .safe, .attention: 0.12
+        }
     }
 
     private func preset(_ title: String, _ icon: String, _ temperature: ClimateTemperature, _ color: Color) -> some View {
@@ -165,7 +182,8 @@ struct ClimatePanel: View {
                 Text("\(title) \(temperature.rawValue)°").font(.caption2.weight(.medium))
             }
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(color.opacity(0.10), in: .rect(cornerRadius: 10))
+            .background(color.opacity(0.12), in: .rect(cornerRadius: 10))
+            .gwmGlass(radius: 10)
         }
         .buttonStyle(.plain)
         .accessibilityHint("空调已开启且能操作时提交，否则保留为草稿")

@@ -107,7 +107,7 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
                 status = needsRefresh ? "待刷新 · 打开 App" : nil
             }
             content = .vehicle(CarKeyVehicle(
-                modelName: display.modelName, status: status, projection: projection,
+                status: status, projection: projection,
                 controls: display.controls, artwork: display.artwork
             ))
         }
@@ -135,7 +135,7 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
             fuelRangeKm: 136
         )
         return Self(date: date, content: .vehicle(CarKeyVehicle(
-            modelName: "WEY 蓝山", status: "预览", projection: sample,
+            status: "预览", projection: sample,
             controls: WidgetSnapshot(state: .ready, projection: sample).controls
         )))
     }
@@ -145,33 +145,27 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
 struct CarKeyVehicle: Sendable, Equatable {
     typealias Control = WidgetSnapshot.Control
 
-    let modelName: String?
     let status: String?
     let artwork: Data?
     let rangeKm: Int?
     let evRangeKm: Int?
     let fuelRangeKm: Int?
-    let batteryPercent: Int?
-    let fuelLiters: Double?
     let tireNormal: Bool?
     let windowsClosed: Bool?
     let address: String?
     let sampledAt: Date?
     let controls: [Control]
 
-    init(modelName: String?, status: String?, projection: WidgetProjection, controls: [Control],
+    init(status: String?, projection: WidgetProjection, controls: [Control],
          artwork: Data? = nil) {
         func nonblank(_ value: String?) -> String? {
             guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
             return text
         }
-        self.modelName = nonblank(modelName)
         self.artwork = artwork
         rangeKm = projection.rangeKm
         evRangeKm = projection.evRangeKm
         fuelRangeKm = projection.fuelRangeKm
-        batteryPercent = projection.batteryPercent
-        fuelLiters = projection.fuelLiters
         tireNormal = projection.tireNormal
         windowsClosed = projection.windowsClosed
         address = nonblank(projection.address)

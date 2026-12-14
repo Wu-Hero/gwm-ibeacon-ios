@@ -1,4 +1,5 @@
 import GWMCore
+import GWMDesign
 @preconcurrency import MapKit
 import Network
 import SwiftUI
@@ -99,7 +100,7 @@ struct VehicleMapSurface: View {
                         Label("地图暂不可用，请刷新重试", systemImage: "map")
                     }
                 }
-                .font(.callout).padding(12).vehicleGlass(radius: 18)
+                .font(.callout).padding(12).gwmGlass(radius: 18)
                 .frame(maxWidth: max(1, viewport.size.width - 44))
                 .position(x: viewport.size.width / 2, y: viewport.focusY)
             }
@@ -150,7 +151,7 @@ struct VehicleMapSurface: View {
             marker.position(entry.point)
             Text("离线快照 · Apple 地图 · \(entry.created.formatted(date: .omitted, time: .standard))")
                 .font(.caption.weight(.medium)).monospacedDigit().multilineTextAlignment(.center)
-                .padding(.horizontal, 10).padding(.vertical, 6).vehicleGlass(radius: 14)
+                .padding(.horizontal, 10).padding(.vertical, 6).gwmGlass(radius: 14)
                 .frame(maxWidth: max(1, viewport.size.width - 28))
                 .position(x: viewport.size.width / 2, y: viewport.focusY + 55)
         }

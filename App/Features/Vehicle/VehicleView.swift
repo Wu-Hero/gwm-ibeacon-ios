@@ -1,4 +1,5 @@
 import GWMCore
+import GWMDesign
 import GWMKit
 import SwiftUI
 
@@ -23,20 +24,19 @@ struct VehicleView: View {
             ScrollView {
                 VStack(spacing: 8) {
                     header
-                    VehicleMetrics(snapshot: screen.snapshot)
-                    lockIndicator
+                    VehicleMetrics(snapshot: screen.snapshot, projection: screen.projection)
                     ZStack {
                         Color.clear
                         if VehiclePlace(screen) == nil {
                             Label("暂无车辆坐标", systemImage: "location.slash")
-                                .font(.callout).foregroundStyle(.secondary).padding(14).vehicleGlass(radius: 18)
+                                .font(.callout).foregroundStyle(.secondary).padding(14).gwmGlass(radius: 18)
                         }
                     }
                     .frame(minHeight: stageHeight, maxHeight: .infinity)
                     .anchorPreference(key: VehicleStage.self, value: .bounds) { $0 }
                     VehicleParkingButton(parking: model.parking, panel: $panel)
                         .disabled(!model.available)
-                    QuickControls(model: model, screen: screen, identity: identity, showsLock: false)
+                    QuickControls(model: model, screen: screen, identity: identity)
                 }
                 .frame(maxWidth: 680, minHeight: max(0, window.size.height - 18))
                 .padding(.top, 6).padding(.bottom, 12)
@@ -81,16 +81,6 @@ struct VehicleView: View {
         .onChange(of: identity) { panel = nil }
     }
 
-    private var lockIndicator: some View {
-        let locked = screen.projection?.locked ?? screen.snapshot?.locked
-        return Label(VehicleText.state(locked, yes: "已闭锁", no: "已解锁"),
-                     systemImage: locked.map { $0 ? "lock.fill" : "lock.open.fill" } ?? "questionmark.circle")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(locked == nil ? Color.secondary : (locked == true ? Color.primary : Color.orange))
-            .padding(.horizontal, 13).padding(.vertical, 6).vehicleGlass(radius: 18)
-            .accessibilityLabel(VehicleText.state(locked, yes: "车辆已闭锁", no: "车辆已解锁"))
-            .accessibilityValue(locked == nil ? "车锁状态未知" : "")
-    }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -124,7 +114,7 @@ struct VehicleView: View {
             }
             VehicleHeading(screen: screen, error: model.refreshError, showMileage: true)
         }
-        .padding(.horizontal, 13).padding(.bottom, 11).vehicleGlass(radius: 22)
+        .padding(.horizontal, 13).padding(.bottom, 11).gwmGlass(radius: 22)
     }
 }
 
@@ -142,7 +132,7 @@ struct VehicleParkingButton: View {
                     .lineLimit(1).truncationMode(.middle)
                 Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16).frame(minHeight: 44).vehicleGlass(radius: 24)
+            .padding(.horizontal, 16).frame(minHeight: 44).gwmGlass(radius: 24)
         }
         .buttonStyle(.plain).privacySensitive()
         .accessibilityLabel(parking.info?.parkingLabel.map { "\($0)，查看停车照片" } ?? "查看停车照片")

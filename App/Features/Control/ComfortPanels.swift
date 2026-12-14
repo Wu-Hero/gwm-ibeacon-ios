@@ -39,7 +39,7 @@ struct SeatPanel: View {
                         levelRow(corner, .ventilate)
                     }
                     .padding(.horizontal, 7).padding(.vertical, 4)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
+                    .gwmGlass(radius: 16)
                     .accessibilityIdentifier("seat.\(corner.rawValue)")
                 }
             }
@@ -63,7 +63,7 @@ struct SeatPanel: View {
         return HStack(spacing: 3) {
             Group {
                 if heat { VehicleGlyph(.heatedSeat, size: 19) }
-                else { Image(systemName: "fan.fill") }
+                else { VehicleGlyph(.ventilatedSeat, size: 19) }
             }
             .foregroundStyle(color).frame(minWidth: 19)
             .accessibilityLabel(heat ? "座椅加热" : "座椅通风")
@@ -74,9 +74,10 @@ struct SeatPanel: View {
                     controls.send(action)
                 } label: {
                     Text(level == .off ? "关" : String(level.rawValue))
-                        .font(.caption.weight(selected ? .bold : .regular)).underline(selected)
+                        .font(.caption.weight(selected ? .bold : .regular))
+                        .foregroundStyle(selected ? Color.white : Color.primary)
                         .frame(maxWidth: .infinity, minHeight: 35)
-                        .background(selected ? color.opacity(0.22) : Color.secondary.opacity(0.08),
+                        .background(selected ? color : Color.secondary.opacity(0.08),
                                     in: .rect(cornerRadius: 9))
                 }
                 .buttonStyle(.plain).disabled(selected || !controls.allowed(action))
@@ -111,13 +112,13 @@ struct WindowPanel: View {
     }
 
     private func window(_ corner: VehicleCorner, close: WindowAction, vent: WindowAction) -> some View {
-        let actual = VehicleText.state(controls.measured[windowOpen: corner], yes: "已打开", no: "已关闭")
         return VStack(spacing: 3) {
             HStack {
                 VehicleGlyph(.window, size: 17).foregroundStyle(.secondary).accessibilityHidden(true)
                 Text(corner.cornerName + "车窗").font(.subheadline.bold())
                 Spacer()
-                Text(actual).foregroundStyle(.secondary).font(.caption)
+                VehicleStateChip(VehicleFlagStyle.windows(controls.measured[windowOpen: corner].map { !$0 }),
+                                 size: .compact)
             }
             HStack(spacing: 6) {
                 windowButton(close, "关闭")
@@ -125,7 +126,7 @@ struct WindowPanel: View {
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
+        .gwmGlass(radius: 16)
     }
 
     private func windowButton(_ action: WindowAction, _ title: String) -> some View {
@@ -135,7 +136,8 @@ struct WindowPanel: View {
         } label: {
             Text(title).font(.caption.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 36)
-                .background(Color.accentColor.opacity(0.09), in: .rect(cornerRadius: 10))
+                .background(Color.accentColor.opacity(0.12), in: .rect(cornerRadius: 10))
+                .gwmGlass(radius: 10)
         }
         .disabled(!controls.allowed(command))
         .accessibilityLabel(command.title)

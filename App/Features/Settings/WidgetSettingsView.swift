@@ -189,16 +189,16 @@ struct WidgetSettingsView: View {
             VehicleWidgetCard(
                 rangeKm: value.rangeKm, evRangeKm: value.evRangeKm,
                 fuelRangeKm: value.fuelRangeKm,
-                batteryPercent: value.batteryPercent, fuelLiters: value.fuelLiters,
                 tireNormal: value.tireNormal, windowsClosed: value.windowsClosed, address: value.address,
                 sampledAt: value.sampleAtMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) },
-                modelName: snapshot.modelName, status: snapshot.state == .stale ? "待刷新" : nil,
+                status: snapshot.state == .stale ? "待刷新" : nil,
                 artwork: snapshot.artwork
             ) {
                 ForEach(snapshot.controls, id: \.symbol) { control in
                     VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active, compact: true)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color.primary.opacity(0.035), in: .rect(cornerRadius: 12))
+                        .background(Color.primary.opacity(0.03), in: .rect(cornerRadius: 12))
+                        .gwmGlass(radius: 12, mode: .emulated)
                         .accessibilityValue(Text(control.value))
                 }
             }

@@ -310,8 +310,18 @@ final class ScreenTests: XCTestCase {
         positioned.sampleTimesMs = ["position": stamp - 60_000]
         let located = VehicleScreen(session: .ready(owner), summary: summary, snapshot: positioned, projection: card)
         try await capture(VehicleLocationDetailsView(screen: located, identity: owner), "location", height: 530)
+        var alert = sample
+        alert.locked = false
+        alert.windowsClosed = false
+        alert.trunkOpen = true
+        alert.sentinelOn = true
+        alert.tires?.allNormal = false
+        try await capture(ScrollView {
+            VehicleMetrics(snapshot: alert).padding(.horizontal, 14).padding(.vertical, 8)
+        }, "vehicle-alert", height: 430)
         model.selectTab(.control)
         try await capture(RootView(model: model), "control")
+        try await capture(RootView(model: model), "control-dark", dark: true)
         try await capture(NavigationStack {
             ControlView(model: model, screen: screen, identity: owner, frontOnly: true, expanded: false)
         }, "front-seats", height: 1120)

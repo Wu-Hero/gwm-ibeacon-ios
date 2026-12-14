@@ -26,35 +26,6 @@ enum VehicleText {
         guard let number, number.isFinite else { return "—" }
         return number.formatted(.number.precision(.fractionLength(0...1)))
     }
-
-    static func state(_ flag: Bool?, yes: String, no: String) -> String {
-        flag.map { $0 ? yes : no } ?? "—"
-    }
-}
-
-extension View {
-    func vehicleGlass(radius: CGFloat) -> some View {
-        modifier(VehicleGlass(radius: radius))
-    }
-
-    func vehiclePanel() -> some View {
-        frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 22))
-    }
-}
-
-private struct VehicleGlass: ViewModifier {
-    let radius: CGFloat
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if reduceTransparency {
-            content.background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: radius))
-        } else {
-            content.glassEffect(.regular, in: .rect(cornerRadius: radius))
-        }
-    }
 }
 
 struct VehicleHeading: View {
@@ -111,7 +82,13 @@ struct VehicleHeading: View {
 
 struct VehicleMetrics: View {
     let snapshot: VehicleSnapshot?
+    let projection: WidgetProjection?
     @Environment(\.dynamicTypeSize) private var size
+
+    init(snapshot: VehicleSnapshot?, projection: WidgetProjection? = nil) {
+        self.snapshot = snapshot
+        self.projection = projection
+    }
 
     private var columns: [GridItem] {
         let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 4)
@@ -128,17 +105,16 @@ struct VehicleMetrics: View {
                 metric("油量", VehicleText.decimal(snapshot?.fuelLiters), "L", "续航 \(fuel) km", .orange)
                 metric("车辆温度", VehicleText.decimal(snapshot?.cabinTemperatureC), "℃", "车内", .cyan)
             }
-            let tires = snapshot?.tires
-            LazyVGrid(columns: columns, spacing: 10) {
-                wheel("左前", tires?.leftFrontKPa, tires?.leftFrontC)
-                wheel("右前", tires?.rightFrontKPa, tires?.rightFrontC)
-                wheel("左后", tires?.leftRearKPa, tires?.leftRearC)
-                wheel("右后", tires?.rightRearKPa, tires?.rightRearC)
+            LazyVGrid(columns: columns, spacing: 8) {
+                tire("左前", snapshot?.tires?.leftFrontKPa, snapshot?.tires?.leftFrontC)
+                tire("右前", snapshot?.tires?.rightFrontKPa, snapshot?.tires?.rightFrontC)
+                tire("左后", snapshot?.tires?.leftRearKPa, snapshot?.tires?.leftRearC)
+                tire("右后", snapshot?.tires?.rightRearKPa, snapshot?.tires?.rightRearC)
             }
-            .padding(.horizontal, 6).padding(.vertical, 8).vehicleGlass(radius: 15)
-            if tires?.allNormal == false {
+            VehicleStatusCard(snapshot: snapshot, projection: projection)
+            if snapshot?.tires?.allNormal == false {
                 Label("胎压异常，请检查轮胎", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption.bold()).padding(8).vehicleGlass(radius: 14)
+                    .font(.caption.bold()).padding(8).gwmGlass(radius: 14)
             }
         }
     }
@@ -160,24 +136,24 @@ struct VehicleMetrics: View {
                 .lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-        .padding(8).vehicleGlass(radius: 16)
+        .padding(8).gwmGlass(radius: 16)
         .accessibilityElement(children: .combine)
     }
 
-    private func wheel(_ title: String, _ kPa: Int?, _ degrees: Double?) -> some View {
+    /// One card per wheel, in the same language as the range cards above. The dot grades
+    /// the reading: green normal, orange when the vehicle reports a pressure problem,
+    /// grey when there is no sample at all.
+    private func tire(_ title: String, _ kPa: Int?, _ degrees: Double?) -> some View {
         let pressure = kPa?.formatted() ?? "—"
         let temperature = VehicleText.decimal(degrees)
-        return VStack(spacing: 3) {
-            Text(title + "轮").foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(pressure) kPa").fontWeight(.semibold)
-                Text("\(temperature)°C").foregroundStyle(.secondary)
-            }
-            .lineLimit(1).minimumScaleFactor(0.72)
-        }
-        .font(.caption2).monospacedDigit()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title)轮，胎压 \(pressure) 千帕，胎温 \(temperature) 摄氏度")
+        return metric(title + "轮", pressure, "kPa", "胎温 \(temperature)℃", tireTone(kPa))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(title)轮，胎压 \(pressure) 千帕，胎温 \(temperature) 摄氏度")
+    }
+
+    private func tireTone(_ kPa: Int?) -> Color {
+        if snapshot?.tires?.allNormal == false { return .orange }
+        return kPa == nil ? .secondary : .green
     }
 }
 
