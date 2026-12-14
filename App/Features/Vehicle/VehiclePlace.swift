@@ -10,8 +10,10 @@ struct VehiclePlace: Equatable, Sendable {
     let longitude: Double
     let locale = WidgetProjection.addressLanguage
 
-    var coordinate: CLLocationCoordinate2D {
-        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    /// Apple's China map data, vehicle snapshots, annotations and reverse geocoder all use GCJ-02.
+    var mapCoordinate: CLLocationCoordinate2D {
+        let shifted = ChinaCoordinate.gcj02(latitude: latitude, longitude: longitude)
+        return CLLocationCoordinate2D(latitude: shifted.latitude, longitude: shifted.longitude)
     }
 
     init?(_ screen: VehicleScreen) {
@@ -33,7 +35,7 @@ struct VehiclePlace: Equatable, Sendable {
 
     @MainActor
     func reverseGeocode() async throws -> String? {
-        let location = CLLocation(latitude: latitude, longitude: longitude)
+        let location = CLLocation(latitude: mapCoordinate.latitude, longitude: mapCoordinate.longitude)
         guard let request = MKReverseGeocodingRequest(location: location) else { return nil }
         request.preferredLocale = Locale(identifier: locale)
         let items = try await withTaskCancellationHandler {
@@ -77,7 +79,7 @@ final class VehicleAddresses {
     ) {
         guard let place = VehiclePlace(screen) else { stop(); return }
         if requested != place { stop() }
-        if screen.projection?.addressLocale == place.locale,
+        if screen.projection?.addressLocale == WidgetProjection.addressMarker,
            let address = screen.projection?.address, !address.isEmpty {
             stop()
             return

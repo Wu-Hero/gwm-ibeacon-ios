@@ -16,8 +16,8 @@ struct VehicleMapViewport: Equatable {
 
     // Use the actual glass-panel gap as the point of interest in both MapKit renderers.
     var rect: MKMapRect {
-        let point = MKMapPoint(place.coordinate)
-        let unit = MKMapPointsPerMeterAtLatitude(place.latitude) * 1.4
+        let point = MKMapPoint(place.mapCoordinate)
+        let unit = MKMapPointsPerMeterAtLatitude(place.mapCoordinate.latitude) * 1.4
         return MKMapRect(x: point.x - size.width * unit / 2, y: point.y - focusY * unit,
                          width: size.width * unit, height: size.height * unit)
     }
@@ -38,7 +38,7 @@ struct VehicleMapViewport: Equatable {
             Task { @MainActor in renderer.cancel() }
         }
         try Task.checkCancellation()
-        let point = result.point(for: place.coordinate)
+        let point = result.point(for: place.mapCoordinate)
         guard CGRect(origin: .zero, size: result.image.size).contains(point), result.image.cgImage != nil else {
             throw URLError(.cannotDecodeContentData)
         }
@@ -83,7 +83,7 @@ struct VehicleMapSurface: View {
         ZStack {
             if active, online == true, failed != viewport {
                 Map(position: .constant(.rect(viewport.rect)), interactionModes: []) {
-                    Annotation("车辆位置", coordinate: viewport.place.coordinate) { marker }
+                    Annotation("车辆位置", coordinate: viewport.place.mapCoordinate) { marker }
                         .annotationTitles(.hidden)
                 }
                 .id([viewport.place.latitude, viewport.place.longitude])

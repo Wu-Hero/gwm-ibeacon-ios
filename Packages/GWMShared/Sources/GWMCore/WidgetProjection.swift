@@ -90,6 +90,9 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     public var windowsClosed: Bool?
     public var address: String?
     public static let addressLanguage = "zh-CN"
+    /// Language and datum stamp of the saved address. Changing it forces exactly one new lookup
+    /// at the current sample, which is how a coordinate-datum fix reaches an existing install.
+    public static let addressMarker = "zh-CN@gcj02"
     public var addressLocale: String?
     public var locked: Bool?
     public var trunkOpen: Bool?

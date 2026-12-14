@@ -264,7 +264,7 @@ final class ScreenTests: XCTestCase {
         var card = WidgetProjection(version: 1, sampleAtMs: stamp, generatedAtMs: stamp, identity: owner,
             rangeKm: 262, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, tireNormal: true, windowsClosed: true,
             address: "示例公园 · 地下停车场", locked: true, trunkOpen: false, sentinelOn: false, fuelRangeKm: 136)
-        card.addressLocale = WidgetProjection.addressLanguage
+        card.addressLocale = WidgetProjection.addressMarker
         card.trunkSampleAtMs = stamp
         card.sentinelSampleAtMs = stamp
         let screen = VehicleScreen(session: .ready(owner), phone: "138****00", summary: summary,

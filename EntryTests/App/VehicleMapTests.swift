@@ -47,7 +47,7 @@ final class VehicleMapTests: XCTestCase {
 
     func testMapCentersOnGapAndKeepsOriginalPositionSample() throws {
         let view = try viewport(owner)
-        let point = MKMapPoint(view.place.coordinate)
+        let point = MKMapPoint(view.place.mapCoordinate)
         XCTAssertEqual((point.y - view.rect.origin.y) / view.rect.height * view.size.height, view.focusY, accuracy: 0.001)
         var sample = VehicleSnapshot(capturedAtMs: 500, latitude: 25, longitude: 40)
         sample.sampleTimesMs = ["position": 200]
@@ -114,7 +114,7 @@ final class VehicleMapTests: XCTestCase {
         stub.savePlace = { [weak stub] text, place in
             XCTAssertEqual(place.identity, owner)
             card.address = text
-            card.addressLocale = place.locale
+            card.addressLocale = WidgetProjection.addressMarker
             stub?.local = .init(session: .ready(owner), snapshot: sample, projection: card, revision: 2)
         }
         let model = stub.launch()
@@ -127,5 +127,56 @@ final class VehicleMapTests: XCTestCase {
         var disabled = sample
         disabled.gpsEnabled = false
         XCTAssertNil(VehiclePlace(.init(session: .ready(owner), snapshot: disabled, projection: card)))
+    }
+
+    /// Apple's China map data, snapshot, annotation and reverse geocoder share one conversion;
+    /// the stored sample keeps the reported WGS-84 value.
+    func testMapSnapshotAnnotationAndGeocoderUseGcj02WhileTheSampleKeepsWgs84() throws {
+        let inside = try XCTUnwrap(VehiclePlace(.init(
+            session: .ready(owner), snapshot: VehicleSnapshot(latitude: 39.908692, longitude: 116.397477))))
+        XCTAssertEqual(inside.latitude, 39.908692)
+        XCTAssertEqual(inside.longitude, 116.397477)
+        XCTAssertEqual(inside.mapCoordinate.latitude, 39.91009549393981, accuracy: 1e-6)
+        XCTAssertEqual(inside.mapCoordinate.longitude, 116.40372056710368, accuracy: 1e-6)
+        let view = VehicleMapViewport(place: inside, size: CGSize(width: 320, height: 700),
+                                      focusY: 400, dark: false)
+        XCTAssertEqual(Double(view.rect.midX), MKMapPoint(inside.mapCoordinate).x, accuracy: 0.5)
+        XCTAssertGreaterThan(abs(Double(view.rect.midX)
+            - MKMapPoint(CLLocationCoordinate2D(latitude: 39.908692, longitude: 116.397477)).x), 1_000)
+        XCTAssertEqual(view.place, inside)
+        let outside = try XCTUnwrap(VehiclePlace(.init(
+            session: .ready(owner), snapshot: VehicleSnapshot(latitude: 35.681236, longitude: 139.767125))))
+        XCTAssertEqual(outside.mapCoordinate.latitude, outside.latitude)
+        XCTAssertEqual(outside.mapCoordinate.longitude, outside.longitude)
+    }
+
+    @MainActor
+    func testAddressSavedUnderThePreviousMarkerIsRefreshedOnce() async throws {
+        let stub = EntryStub()
+        let owner = stub.owner
+        let sample = VehicleSnapshot(capturedAtMs: 500, latitude: 39.908692, longitude: 116.397477)
+        var card = WidgetProjection(version: 1, generatedAtMs: 500, identity: owner, address: "旧偏移地址")
+        card.addressLocale = WidgetProjection.addressLanguage
+        stub.local = .init(session: .ready(owner), snapshot: sample, projection: card, revision: 1)
+        var calls = 0
+        stub.geocode = { place in
+            calls += 1
+            XCTAssertEqual(place.mapCoordinate.latitude, 39.91009549393981, accuracy: 1e-6)
+            XCTAssertEqual(place.mapCoordinate.longitude, 116.40372056710368, accuracy: 1e-6)
+            return "示例公园"
+        }
+        stub.savePlace = { [weak stub] text, place in
+            XCTAssertEqual(place.identity, owner)
+            card.address = text
+            card.addressLocale = WidgetProjection.addressMarker
+            stub?.local = .init(session: .ready(owner), snapshot: sample, projection: card, revision: 2)
+        }
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        await waitForEntry { model.screen?.revision == 2 && !stub.handlers.isEmpty }
+        XCTAssertEqual(model.screen?.projection?.address, "示例公园")
+        for _ in 0..<4 { stub.handlers.first?(.updated(stub.local)) }
+        await Task.yield()
+        XCTAssertEqual(calls, 1)
     }
 }

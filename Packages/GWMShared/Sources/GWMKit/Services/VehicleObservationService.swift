@@ -138,7 +138,7 @@ public struct VehicleObservationService: Sendable {
             guard state.snapshot?.latitude == latitude, state.snapshot?.longitude == longitude,
                   state.observed?.identity == identity else { throw SessionIdentityFailure.stale }
             state.observed?.address = address
-            state.observed?.addressLocale = WidgetProjection.addressLanguage
+            state.observed?.addressLocale = WidgetProjection.addressMarker
         }
     }
 }

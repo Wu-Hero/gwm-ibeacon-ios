@@ -32,6 +32,7 @@ final class ObservationTests: ServiceTestCase {
         let current = try await observer.current()
         XCTAssertEqual(current.snapshot?.latitude, 12)
         XCTAssertEqual(current.projection?.address, "模拟停车场")
+        XCTAssertEqual(current.projection?.addressLocale, WidgetProjection.addressMarker)
         XCTAssertEqual(current.snapshot?.mileageKm, 1234)
         XCTAssertEqual(current.snapshot?.sampleTimesMs?["mileage"], initial.capturedAtMs)
         XCTAssertEqual(current.snapshot?.sampleTimesMs?["charge"], base)

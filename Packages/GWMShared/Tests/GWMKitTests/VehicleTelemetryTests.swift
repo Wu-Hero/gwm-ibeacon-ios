@@ -84,7 +84,7 @@ final class VehicleTelemetryTests: XCTestCase {
         ProjectionBuilder.merge(.init(capturedAtMs: stamp, latitude: 30, longitude: 120),
                                 into: &state, identity: owner, nowMs: stamp)
         state.observed?.address = "旧地址"
-        state.observed?.addressLocale = "zh-CN"
+        state.observed?.addressLocale = WidgetProjection.addressMarker
         let off = try parse(#"{"acquisitionTime":1760000000001,"gpsSwitchOn":false,"latitude":30,"longitude":120}"#)
         ProjectionBuilder.merge(off, into: &state, identity: owner, nowMs: stamp + 1)
         XCTAssertNil(state.observed?.address)
