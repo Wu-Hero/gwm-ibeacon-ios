@@ -338,18 +338,6 @@ final class LoginServiceTests: XCTestCase {
         XCTAssertEqual(result.ssoId, "USER-1")
     }
 
-    func testLegacyKeyEnvelopeIsDecrypted() async throws {
-        let json = #"{"userId":"USER-1","ssoToken":"SSO-TOKEN"}"#
-        let envelope = try GAEnvelope.encrypt(
-            json, password: GAEnvelope.legacyKey1Password, salt: salt, keyId: 1
-        )
-        let service = makeService { _ in
-            (200, #"{"code":0,"data":"\#(envelope)"}"#)
-        }
-        let result = try await service.login(phone: "1", code: "2", deviceToken: "3")
-        XCTAssertEqual(result.ssoId, "USER-1")
-    }
-
     func testFormatDiagnosticsRecordTheShapeOnly() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

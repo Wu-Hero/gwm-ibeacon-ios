@@ -10,23 +10,19 @@ public struct AccountCredentials: Sendable, Equatable {
     public var secret36: String
     /// `KEY_ID=2` AES password used by the `G_A` envelope.
     public var aesPassword: String
-    /// Published `KEY_ID=1` password, used only when a response envelope says so.
-    public var legacyPasswordKey1: String
 
     public init(
         appId: String = "GWM-APP-ANDROID-1100018",
         noteId: String = "145765423214576567716671",
         secret32: String,
         secret36: String,
-        aesPassword: String,
-        legacyPasswordKey1: String = GAEnvelope.legacyKey1Password
+        aesPassword: String
     ) {
         self.appId = appId
         self.noteId = noteId
         self.secret32 = secret32
         self.secret36 = secret36
         self.aesPassword = aesPassword
-        self.legacyPasswordKey1 = legacyPasswordKey1
     }
 }
 

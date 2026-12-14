@@ -206,10 +206,7 @@ public struct AccountGatewayClient: Sendable {
             return value.decodedJSONValue
         }
         do {
-            let plain = try GAEnvelope.decrypt(
-                text, password: credentials.aesPassword,
-                key1Password: credentials.legacyPasswordKey1
-            )
+            let plain = try GAEnvelope.decrypt(text, password: credentials.aesPassword)
             return try JSONValue.from(data: Data(plain.utf8))
         } catch let error as AccountCryptoError {
             throw AccountGatewayFailure.crypto(error)

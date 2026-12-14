@@ -13,32 +13,20 @@ public enum AccountCryptoError: Error, Sendable, Equatable {
 /// with an OpenSSL-style key/IV derivation (§5.1).
 public enum GAEnvelope {
     static let prefix = "G_A("
-    /// Published `keyId = 1` password; only the envelope's own key id selects it.
-    public static let legacyKey1Password = "Qin.1^0123456789abcdef0123456789abcdef0123456789abcdef012345cdef"
     private static let salted = Data("Salted__".utf8)
 
-    public static func encrypt(
-        _ plaintext: String,
-        password: String,
-        salt: Data,
-        keyId: Int = 2
-    ) throws -> String {
+    public static func encrypt(_ plaintext: String, password: String, salt: Data) throws -> String {
         guard salt.count == 8 else { throw AccountCryptoError.invalidEnvelope }
         let (key, iv) = keyAndIV(password: password, salt: salt)
         let cipher = try aes(key: key, iv: iv, encrypt: true, data: Data(plaintext.utf8))
         var payload = salted
         payload.append(salt)
         payload.append(cipher)
-        return "G_A(\(payload.base64EncodedString()),\(keyId))"
+        return "G_A(\(payload.base64EncodedString()),2)"
     }
 
-    /// Decrypts with the password selected by the envelope's key id. `keyId = 1`
-    /// uses the published legacy password; every other key uses `password`.
-    public static func decrypt(
-        _ envelope: String,
-        password: String,
-        key1Password: String? = legacyKey1Password
-    ) throws -> String {
+    /// Decrypts a `G_A` envelope with the account password (`keyId = 2`).
+    public static func decrypt(_ envelope: String, password: String) throws -> String {
         guard let payload = decodedPayload(envelope) else {
             throw AccountCryptoError.invalidEnvelope
         }
@@ -47,25 +35,12 @@ public enum GAEnvelope {
         }
         let salt = payload.subdata(in: salted.count..<(salted.count + 8))
         let cipher = payload.subdata(in: (salted.count + 8)..<payload.count)
-        var candidates = [password]
-        if keyId(in: envelope) == 1, let key1Password, !key1Password.isEmpty {
-            candidates = [key1Password, password]
+        let (key, iv) = keyAndIV(password: password, salt: salt)
+        let plain = try aes(key: key, iv: iv, encrypt: false, data: cipher)
+        guard let text = String(data: plain, encoding: .utf8) else {
+            throw AccountCryptoError.invalidUTF8
         }
-        var failure: AccountCryptoError = .invalidEnvelope
-        for candidate in candidates {
-            let (key, iv) = keyAndIV(password: candidate, salt: salt)
-            do {
-                let plain = try aes(key: key, iv: iv, encrypt: false, data: cipher)
-                guard let text = String(data: plain, encoding: .utf8) else {
-                    failure = .invalidUTF8
-                    continue
-                }
-                return text
-            } catch let error as AccountCryptoError {
-                failure = error
-            }
-        }
-        throw failure
+        return text
     }
 
     /// `G_A(<base64>,<keyId>)`; surrounding whitespace is tolerated.
@@ -74,7 +49,7 @@ public enum GAEnvelope {
         return trimmed.hasPrefix(prefix) && trimmed.hasSuffix(")")
     }
 
-    /// Trailing key id of the envelope, which selects its password (§5.1).
+    /// Trailing key id of the envelope, recorded by the login diagnostics.
     public static func keyId(in envelope: String) -> Int? {
         let trimmed = envelope.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isEnvelope(trimmed) else { return nil }
