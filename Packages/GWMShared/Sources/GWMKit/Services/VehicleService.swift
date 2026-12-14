@@ -159,11 +159,24 @@ public struct VehicleService: Sendable {
     }
 
     func refresh(for identity: ProjectionIdentity) async throws -> WidgetProjection {
-        _ = try await authorized(epoch: identity.identityEpoch)
-        guard let value = try await reconciler.read(identity: identity, foreground: true) else {
-            throw VehicleServiceFailure.invalidStatus
+        let result = try await refreshStatus(for: identity, trigger: .manual, previous: nil)
+        return try result.value()
+    }
+
+    func refreshStatus(for identity: ProjectionIdentity, trigger: StatusTrigger,
+                       previous: StatusReport?) async throws -> StatusReadResult {
+        do {
+            _ = try await authorized(epoch: identity.identityEpoch)
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError || (error as? SessionIdentityFailure) == .stale { throw error }
+            let state = try? reconciler.ledger.load()
+            let platform = StatusDiagnostics.Platform(state?.identity == identity ? state?.summary : nil)
+            let report = StatusReport(error: error, platform: platform, interface: .statusAuthorization)
+            reconciler.ledger.log(report, trigger: trigger, nowMs: clock().gwmMilliseconds)
+            return .init(projection: nil, report: report, failure: error)
         }
-        return value
+        return try await reconciler.readStatus(identity: identity, trigger: trigger, previous: previous)
     }
 
     /// Read only on demand. A picker change or sign-out invalidates even an in-flight response.

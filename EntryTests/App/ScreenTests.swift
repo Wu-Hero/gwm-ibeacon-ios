@@ -109,6 +109,8 @@ final class ScreenTests: XCTestCase {
         XCTAssertEqual(list.vehicles.count, 2)
         XCTAssertNil(list.selected)
         try await capture(RootView(model: model), "vehicle-picker")
+        let beforeSelection = await transport.requests
+        XCTAssertFalse(beforeSelection.contains("parkingInfoV2"))
         let car = try XCTUnwrap(list.vehicles.first)
         model.choose(car, from: list)
         try await waitForScreen { model.available && model.screen?.snapshot?.batteryPercent == 71 }
@@ -117,8 +119,10 @@ final class ScreenTests: XCTestCase {
         XCTAssertEqual(model.screen?.summary, car)
         XCTAssertEqual(model.tab, .vehicle)
         XCTAssertEqual(model.screen?.projection?.locked, true)
+        try await capture(RootView(model: model), "vehicle-numbered", ready: { model.parking.title == "B1-32" })
+        try await waitForScreen { model.parking.title == "B1-32" }
         let beforeParking = await transport.requests
-        XCTAssertFalse(beforeParking.contains("parkingInfoV2"))
+        XCTAssertEqual(beforeParking.filter { $0 == "parkingInfoV2" }.count, 1)
         try await capture(ParkingPhotosView(model: model, identity: owner), "parking")
         model.selectTab(.settings)
         try await capture(RootView(model: model), "settings-connected")
@@ -137,6 +141,102 @@ final class ScreenTests: XCTestCase {
             XCTAssertEqual(requests.filter { $0 == route }.count, 1, route)
         }
         XCTAssertTrue(requests.contains("getLastStatus"))
+    }
+
+    @MainActor
+    func testParkingRefreshSharesWorkAndClearsAnOldNumber() async throws {
+        let stub = EntryStub()
+        let owner = stub.owner
+        var now = Date(timeIntervalSince1970: 1_760_000_000)
+        stub.clock = { now }
+        var calls = 0
+        stub.parkingQuery = { identity in
+            XCTAssertEqual(identity, owner)
+            calls += 1
+            if calls == 3 { throw URLError(.notConnectedToInternet) }
+            let lot: JSONValue = calls == 2 ? .null : .string(" A-0150 ")
+            return try ParkingService.parse(.object(["parkingLot": lot]), vin: XCTUnwrap(identity.vin))
+        }
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        await waitForEntry { model.available && !stub.handlers.isEmpty }
+        XCTAssertEqual(model.parking.title, "停车照片")
+        model.loadParking(for: owner)
+        model.loadParking(for: owner, force: true)
+        await waitForEntry { !model.parking.loading }
+        XCTAssertEqual(model.parking.title, "A-0150")
+        for n in 2...6 { stub.handlers.first?(.updated(stub.screen(revision: n))) }
+        now.addTimeInterval(179)
+        model.loadParking(for: owner)
+        XCTAssertEqual(calls, 1)
+        XCTAssertFalse(model.parking.loading)
+        model.loadParking(for: owner, force: true)
+        await waitForEntry { !model.parking.loading }
+        XCTAssertEqual(model.parking.title, "停车照片")
+        now.addTimeInterval(180)
+        model.loadParking(for: owner)
+        await waitForEntry { model.parking.failed }
+        XCTAssertNil(model.refreshError)
+        now.addTimeInterval(59)
+        model.loadParking(for: owner)
+        XCTAssertFalse(model.parking.loading)
+        now.addTimeInterval(1)
+        model.loadParking(for: owner)
+        await waitForEntry { model.parking.title == "A-0150" }
+        XCTAssertEqual(calls, 4)
+        XCTAssertEqual(stub.commands, 0)
+        model.signOut()
+        await waitForEntry { model.available }
+        XCTAssertEqual(model.parking.title, "停车照片")
+    }
+
+    @MainActor
+    func testParkingButtonAlwaysOpensThePhotoSheet() async throws {
+        let stub = EntryStub()
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        await waitForEntry { model.available }
+        var panel: VehicleView.Panel?
+        let button = VehicleParkingButton(parking: model.parking, panel: Binding(get: { panel }, set: { panel = $0 }))
+        for (lot, expected) in [("车位 A-0150", "车位 A-0150"), ("--", "停车照片")] {
+            stub.parkingQuery = { owner in
+                try ParkingService.parse(.object(["parkingLot": .string(lot)]), vin: XCTUnwrap(owner.vin))
+            }
+            model.loadParking(for: stub.owner, force: true)
+            await waitForEntry { !model.parking.loading }
+            XCTAssertEqual(model.parking.title, expected)
+            XCTAssertEqual(model.parking.info?.parkingLabel, lot == "--" ? nil : expected)
+            panel = nil
+            button.open()
+            XCTAssertEqual(panel, .parking)
+        }
+        XCTAssertEqual(stub.photoDownloads, 0)
+    }
+
+    @MainActor
+    func testLateParkingResponseCannotCrossIdentity() async throws {
+        let stub = EntryStub()
+        let first = stub.owner
+        var resume: CheckedContinuation<Void, Never>?
+        var returned = false
+        stub.parkingQuery = { identity in
+            await withCheckedContinuation { resume = $0 }
+            returned = true
+            return try ParkingService.parse(.object(["parkingLot": .string("old")]), vin: XCTUnwrap(identity.vin))
+        }
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        await waitForEntry { model.available }
+        model.loadParking(for: first)
+        await waitForEntry { resume != nil }
+        stub.owner.identityEpoch = "next"
+        stub.local = stub.screen()
+        model.restore()
+        await waitForEntry { model.available && model.identity == stub.owner }
+        resume?.resume()
+        await waitForEntry { returned }
+        XCTAssertEqual(model.parking.title, "停车照片")
+        XCTAssertNil(model.parking.info)
     }
 
     @MainActor
@@ -160,10 +260,11 @@ final class ScreenTests: XCTestCase {
             trunkOpen: false, sentinelOn: false, windowsClosed: true,
             tires: .init(leftFrontKPa: 242, rightFrontKPa: 240, leftRearKPa: 244,
                          rightRearKPa: 246, leftFrontC: 24, rightFrontC: 24, leftRearC: 23, rightRearC: 22,
-                         allNormal: true))
+                         allNormal: true), latitude: 25, longitude: 40, fuelRangeKm: 136, fuelMileageKm: 6484)
         var card = WidgetProjection(version: 1, sampleAtMs: stamp, generatedAtMs: stamp, identity: owner,
-            evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, tireNormal: true, windowsClosed: true,
-            address: "示例公园 · 地下停车场", locked: true, trunkOpen: false, sentinelOn: false)
+            rangeKm: 262, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, tireNormal: true, windowsClosed: true,
+            address: "示例公园 · 地下停车场", locked: true, trunkOpen: false, sentinelOn: false, fuelRangeKm: 136)
+        card.addressLocale = WidgetProjection.addressLanguage
         card.trunkSampleAtMs = stamp
         card.sentinelSampleAtMs = stamp
         let screen = VehicleScreen(session: .ready(owner), phone: "138****00", summary: summary,
@@ -175,10 +276,34 @@ final class ScreenTests: XCTestCase {
         XCTAssertEqual(model.session, .signedOut)
         try await capture(RootView(model: model), "login")
         try await capture(RootView(model: model).dynamicTypeSize(.xxLarge), "login-small", width: 320, height: 640)
+        stub.parkingQuery = { current in
+            let attrs: JSONValue = .object(["images": .array([.string("https://example.invalid/parking")])])
+            return try ParkingService.parse(attrs, vin: XCTUnwrap(current.vin))
+        }
         stub.local = screen
         model.restore()
         await waitForEntry { model.available && model.identity == owner }
-        try await capture(RootView(model: model), "vehicle")
+        var canvas: VehicleMapViewport?
+        let vehicle = RootView(model: model, mapLayer: { _, viewport, _ in
+            canvas = viewport
+            return AnyView(ZStack {
+                Color.teal.opacity(0.23)
+                Image(systemName: "car.fill").font(.title).foregroundStyle(.white)
+                    .padding(12).background(.blue, in: Circle())
+                    .position(x: viewport.size.width / 2, y: viewport.focusY)
+            })
+        })
+        try await capture(vehicle, "vehicle", ready: { model.parking.info != nil && canvas != nil })
+        let full = try XCTUnwrap(canvas)
+        XCTAssertEqual(full.size.width, 393, accuracy: 1)
+        XCTAssertEqual(full.size.height, 852, accuracy: 1, "The tab bar must overlay the map")
+        XCTAssertGreaterThan(full.focusY, 100)
+        XCTAssertLessThan(full.focusY, full.size.height - 100)
+        XCTAssertEqual(model.parking.title, "停车照片")
+        XCTAssertEqual(stub.photoDownloads, 0)
+        try await capture(ParkingPhotosView(model: model, identity: owner), "parking-no-number",
+                          ready: { stub.photoDownloads > 0 })
+        XCTAssertEqual(stub.photoDownloads, 1)
         var positioned = sample
         positioned.latitude = 25
         positioned.longitude = 40
@@ -205,7 +330,8 @@ final class ScreenTests: XCTestCase {
 
     @MainActor
     private func capture<V: View>(_ view: V, _ name: String, width: CGFloat = 393, height: CGFloat = 852,
-                                  dark: Bool = false, widget: Bool = false) async throws {
+                                  dark: Bool = false, widget: Bool = false,
+                                  ready: (@MainActor () -> Bool)? = nil) async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let frame = CGRect(x: 0, y: 0, width: width, height: height)
@@ -223,6 +349,7 @@ final class ScreenTests: XCTestCase {
         host.didMove(toParent: container)
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
+        if let ready { try await waitForScreen(ready) }
         try await Task.sleep(for: .milliseconds(260))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1

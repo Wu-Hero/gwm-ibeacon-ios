@@ -8,7 +8,7 @@ struct VehiclePlace: Equatable, Sendable {
     let identity: ProjectionIdentity
     let latitude: Double
     let longitude: Double
-    private let locale = Locale.current.identifier
+    let locale = WidgetProjection.addressLanguage
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -17,6 +17,7 @@ struct VehiclePlace: Equatable, Sendable {
     init?(_ screen: VehicleScreen) {
         guard case let .ready(identity) = screen.session,
               identity.matches(identity), screen.projection?.identity.matches(identity) != false,
+              screen.snapshot?.gpsEnabled != false,
               let latitude = screen.snapshot?.latitude, let longitude = screen.snapshot?.longitude,
               CLLocationCoordinate2DIsValid(.init(latitude: latitude, longitude: longitude)),
               latitude != 0 || longitude != 0 else { return nil }
@@ -42,7 +43,10 @@ struct VehiclePlace: Equatable, Sendable {
             Task { @MainActor in request.cancel() }
         }
         try Task.checkCancellation()
-        return items.first?.address?.fullAddress
+        let addresses = items.compactMap { $0.address?.fullAddress }.filter { !$0.isEmpty }
+        return addresses.first { text in
+            text.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) }
+        } ?? addresses.first
     }
 }
 
@@ -73,7 +77,8 @@ final class VehicleAddresses {
     ) {
         guard let place = VehiclePlace(screen) else { stop(); return }
         if requested != place { stop() }
-        if let address = screen.projection?.address, !address.isEmpty {
+        if screen.projection?.addressLocale == place.locale,
+           let address = screen.projection?.address, !address.isEmpty {
             stop()
             return
         }

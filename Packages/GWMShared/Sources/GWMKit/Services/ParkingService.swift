@@ -3,6 +3,9 @@ import GWMCore
 
 public struct ParkingInfo: Sendable, Equatable {
     public let parkingLot: String?
+    public var parkingLabel: String? {
+        parkingLot.map { $0.contains("车位") ? $0 : "车位 \($0)" }
+    }
     public let parkingTimeMs: Int64?
     public let images: [ParkingPhoto]
     public let hasUnavailablePhotos: Bool
@@ -76,7 +79,11 @@ struct ParkingService: Sendable {
             photos.append(.init(direction: direction, caption: label(fields?["description"]), url: url))
         }
         photos.sort { $0.direction.rawValue < $1.direction.rawValue }
-        return ParkingInfo(parkingLot: label(data["parkingLot"]), parkingTimeMs: timestamp(data["parkingTime"]),
+        let lot = label(data["parkingLot"]).flatMap { number -> String? in
+            let placeholders = ["-", "--", "—", "–", "n/a", "nil", "(null)", "<null>", "未知", "暂无", "暂无车位", "暂无车位号", "无"]
+            return placeholders.contains(number.lowercased()) ? nil : number
+        }
+        return ParkingInfo(parkingLot: lot, parkingTimeMs: timestamp(data["parkingTime"]),
                            images: Array(photos.prefix(8)), hasUnavailablePhotos: incomplete || photos.count > 8 || items.count > 32)
     }
 

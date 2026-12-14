@@ -14,6 +14,7 @@ struct CarKeyWidgetView: View {
             case let .vehicle(vehicle):
                 VehicleWidgetCard(
                     rangeKm: vehicle.rangeKm, evRangeKm: vehicle.evRangeKm,
+                    fuelRangeKm: vehicle.fuelRangeKm,
                     batteryPercent: vehicle.batteryPercent, fuelLiters: vehicle.fuelLiters,
                     tireNormal: vehicle.tireNormal, windowsClosed: vehicle.windowsClosed,
                     address: vehicle.address, sampledAt: vehicle.sampledAt, modelName: vehicle.modelName,

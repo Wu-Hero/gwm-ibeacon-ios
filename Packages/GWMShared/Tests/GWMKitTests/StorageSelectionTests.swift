@@ -15,6 +15,122 @@ final class StorageSelectionTests: ServiceTestCase {
         try local.save(session, to: SessionStore.fileName)
     }
 
+    private let configured = "group.com.gwm.ibeacon"
+    private let renamed = "group.org.example.resigned"
+
+    private func grants(_ role: AppBootstrap.Role, _ groups: Set<String>, team: String = "TEAM123456") -> SharedContainer.Grants {
+        .init(bundleID: "org.example.resigned" + (role == .widget ? ".CarKeyWidget" : ""), team: team, groups: groups)
+    }
+
+    func testConfiguredGroupWinsAndAccessErrorsNeverTryAnotherGroup() throws {
+        let groups: Set = [configured, renamed, renamed + ".TEAM123456"]
+        let host = grants(.app, groups)
+        let widget = grants(.widget, groups)
+        var probes: [String] = []
+        let selected = try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
+            probes.append(name)
+            return layout.root
+        }
+        XCTAssertEqual(selected.root, layout.root)
+        XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
+            probes.append(name)
+            throw CocoaError(.fileReadNoPermission)
+        }) { XCTAssertEqual(BootstrapFailure.mapped($0), .protectedData) }
+        XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: host, widget: widget) { name in
+            probes.append(name)
+            return nil
+        }) { XCTAssertEqual($0 as? StorageError, .missingContainer) }
+        XCTAssertEqual(probes, [configured, configured, configured])
+        let onlyTeamSuffix = grants(.app, [configured + ".TEAM123456"])
+        _ = try SharedContainer.resolve(configured: configured, host: onlyTeamSuffix,
+                                        widget: grants(.widget, onlyTeamSuffix.groups)) { name in
+            XCTAssertEqual(name, configured + ".TEAM123456")
+            return layout.root
+        }
+    }
+
+    func testBothRolesChooseSameUniqueRenameAndOnlyHostMigratesAndReloadsOnce() throws {
+        try seedPrivate()
+        try store.db.save(true, to: WidgetReadReceipt.file)
+        let host = grants(.app, [renamed, configured, "group.foreign"])
+        let widget = grants(.widget, [renamed, "group.foreign", renamed + ".TEAM123456"])
+        var probes: [String] = []
+        var reloads = 0
+        func select(_ role: AppBootstrap.Role) throws -> StorageLayout {
+            try StorageSelection.resolve(role, group: configured, protectedDataAvailable: true,
+                privateRoot: privateLayout.root, onTransfer: {
+                    reloads += 1
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: self.layout.url(StorageSelection.pending).path))
+                }, resolveGroup: { group in
+                    try SharedContainer.resolve(configured: group, host: host, widget: widget) { name in
+                        probes.append(name)
+                        return layout.root
+                    }
+                })
+        }
+        XCTAssertEqual(try select(.widget).root, layout.root)
+        XCTAssertEqual(try local.session(), Fixture.session())
+        XCTAssertEqual(reloads, 0)
+        XCTAssertEqual(try select(.app).root, layout.root)
+        XCTAssertNil(try local.session())
+        XCTAssertNil(try store.db.load(Bool.self, from: WidgetReadReceipt.file))
+        XCTAssertEqual(try store.load(), Fixture.session())
+        XCTAssertEqual(try select(.app).root, layout.root)
+        XCTAssertEqual(reloads, 1)
+        XCTAssertEqual(probes, [renamed, renamed, renamed])
+    }
+
+    func testAmbiguousForeignOrUnpairedGrantsNeverProbeContainers() throws {
+        let related: Set = [renamed, configured + ".TEAM123456"]
+        let unrelated: Set = ["group.foreign", renamed + ".unrelated", renamed + "-copy", "group.*"]
+        let host = grants(.app, [renamed])
+        let widget = grants(.widget, [renamed])
+        let pairs: [(SharedContainer.Grants?, SharedContainer.Grants?)] = [
+            (grants(.app, related), grants(.widget, related)),
+            (grants(.app, unrelated), grants(.widget, unrelated)),
+            (host, grants(.widget, [configured])), (host, grants(.widget, [renamed], team: "OTHER12345")),
+            (host, host), (nil, widget), (host, nil), (host, grants(.widget, []))
+        ]
+        for (app, extensionGrants) in pairs {
+            XCTAssertThrowsError(try SharedContainer.resolve(configured: configured, host: app, widget: extensionGrants) { _ in
+                XCTFail("Unexpected group lookup")
+                return nil
+            }) { XCTAssertEqual(BootstrapFailure.mapped($0), .noCommonGroup) }
+        }
+        let privateStore = try StorageSelection.resolve(.app, group: configured, protectedDataAvailable: true,
+            privateRoot: privateLayout.root, resolveGroup: { _ in throw StorageError.noCommonGroup })
+        XCTAssertEqual(privateStore.location, .noCommonGroup)
+        XCTAssertTrue(privateStore.isStandalone)
+        XCTAssertThrowsError(try StorageSelection.resolve(.widget, group: configured, protectedDataAvailable: true,
+            privateRoot: privateLayout.root, resolveGroup: { _ in throw StorageError.noCommonGroup }))
+    }
+
+    func testSignedGroupEvidenceUsesOnlyBoundedEntitlementSlot() throws {
+        let bundle = "org.example.resigned"
+        let plist = try PropertyListSerialization.data(fromPropertyList: [
+            "application-identifier": "TEAM123456." + bundle,
+            "com.apple.developer.team-identifier": "TEAM123456",
+            "com.apple.security.application-groups": [renamed]
+        ] as [String: Any], format: .xml, options: 0)
+        let size = UInt32(28 + plist.count)
+        let header: [UInt32] = [0xfeedfacf, 0x0100000c, 0, 2, 1, 16, 0, 0, 0x1d, 16, 48, size]
+        let signature: [UInt32] = [0xfade0cc0, size, 1, 5, 20, 0xfade7171, size - 20]
+        var image = header.map(\.littleEndian).withUnsafeBytes { Data($0) }
+        image.append(signature.map(\.bigEndian).withUnsafeBytes { Data($0) })
+        image.append(plist)
+        let url = layout.url("synthetic-image")
+        try image.write(to: url)
+        let result = try XCTUnwrap(SharedContainer.signedGrants(at: url, bundleID: bundle))
+        XCTAssertEqual(result.groups, [renamed])
+        XCTAssertEqual(result.team, "TEAM123456")
+        XCTAssertThrowsError(try SharedContainer.signedGrants(at: url, bundleID: bundle + ".CarKeyWidget"))
+        image[64] = 0xff // Out-of-bounds offset to otherwise intact entitlements.
+        try image.write(to: url)
+        XCTAssertThrowsError(try SharedContainer.signedGrants(at: url, bundleID: bundle))
+        try image.prefix(20).write(to: url)
+        XCTAssertThrowsError(try SharedContainer.signedGrants(at: url, bundleID: bundle))
+    }
+
     func testFreshPrivateInstallNeedsNoNetworkAndKeepsItsID() async throws {
         let selected = try StorageSelection.resolve(.app, group: "group.test", protectedDataAvailable: true,
             privateRoot: privateLayout.root, resolveGroup: { _ in throw StorageError.missingContainer })
@@ -86,7 +202,9 @@ final class StorageSelectionTests: ServiceTestCase {
         let barrier = SessionFile(identityEpoch: "logout", sessionRevision: 2, status: .signedOut,
                                   deviceId: Fixture.session().deviceId, updatedAtMs: Fixture.now.gwmMilliseconds)
         try store.seed(barrier)
-        XCTAssertThrowsError(try StorageSelection.transfer(from: local, to: store.db))
+        XCTAssertThrowsError(try StorageSelection.resolve(.app, group: configured, protectedDataAvailable: true,
+            privateRoot: privateLayout.root, onTransfer: { XCTFail("Migration conflict requested a reload") },
+            resolveGroup: { _ in self.layout })) { XCTAssertEqual($0 as? BootstrapFailure, .corrupt) }
         XCTAssertEqual(try local.session(), Fixture.session())
         XCTAssertEqual(try store.db.session(), barrier)
         XCTAssertThrowsError(try store.load(), "A widget must not act during conflict")

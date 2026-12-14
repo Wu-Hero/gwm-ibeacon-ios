@@ -25,7 +25,8 @@ enum ProjectionBuilder {
         var full = ledger.snapshot ?? VehicleSnapshot(
             capturedAtMs: value.sampleAtMs, evRangeKm: value.evRangeKm, fuelLiters: value.fuelLiters,
             batteryPercent: value.batteryPercent, locked: value.locked, trunkOpen: value.trunkOpen,
-            sentinelOn: value.sentinelOn, windowsClosed: value.windowsClosed, comfort: value.comfort
+            sentinelOn: value.sentinelOn, windowsClosed: value.windowsClosed, comfort: value.comfort,
+            fuelRangeKm: value.fuelRangeKm
         )
         var times = full.sampleTimesMs ?? [:]
         func mergeReading<T>(_ key: String, _ path: WritableKeyPath<VehicleSnapshot, T?>) {
@@ -35,6 +36,9 @@ enum ProjectionBuilder {
         }
         mergeReading("mileage", \.mileageKm)
         mergeReading("range", \.evRangeKm)
+        mergeReading("fuelRange", \.fuelRangeKm)
+        mergeReading("fuelMileage", \.fuelMileageKm)
+        mergeReading("engine", \.engineRunning)
         mergeReading("fuel", \.fuelLiters)
         mergeReading("charge", \.batteryPercent)
         mergeReading("cabin", \.cabinTemperatureC)
@@ -74,10 +78,21 @@ enum ProjectionBuilder {
             full.tires = readings
             value.tireNormal = readings.allNormal
         }
-        if let lat = sample.latitude, let lon = sample.longitude,
-           (-90...90).contains(lat), (-180...180).contains(lon), lat != 0 || lon != 0,
-           captured > (times["position"] ?? 0) {
-            if lat != full.latitude || lon != full.longitude { value.address = nil }
+        if sample.gpsEnabled == false, captured >= (times["position"] ?? 0) {
+            full.latitude = nil
+            full.longitude = nil
+            full.gpsEnabled = false
+            times["position"] = captured
+            value.address = nil
+            value.addressLocale = nil
+        } else if let lat = sample.latitude, let lon = sample.longitude,
+                  (-90...90).contains(lat), (-180...180).contains(lon), lat != 0 || lon != 0,
+                  captured > (times["position"] ?? 0) {
+            if lat != full.latitude || lon != full.longitude {
+                value.address = nil
+                value.addressLocale = nil
+            }
+            full.gpsEnabled = sample.gpsEnabled
             full.latitude = lat
             full.longitude = lon
             times["position"] = captured
@@ -105,6 +120,8 @@ enum ProjectionBuilder {
         value.sampleAtMs = captured
         value.stale = false
         value.evRangeKm = full.evRangeKm
+        value.fuelRangeKm = full.fuelRangeKm
+        value.rangeKm = full.totalRangeKm
         value.fuelLiters = full.fuelLiters
         value.batteryPercent = full.batteryPercent
         value.windowsClosed = full.windowsClosed
@@ -117,12 +134,21 @@ enum ProjectionBuilder {
         let door = ledger.entries.last { $0.resource == .locked }
         let trunk = ledger.entries.last { $0.resource == .trunkOpen }
         let sentinel = ledger.entries.last { $0.resource == .sentinelOn }
-        guard ledger.observed != nil || door != nil || trunk != nil || sentinel != nil else { return nil }
+        let engine = ledger.acceptedEngine
+        guard ledger.observed != nil || door != nil || trunk != nil || sentinel != nil || engine != nil
+                || ledger.entries.contains(where: { $0.isOpen && $0.resource != .stateless }) else { return nil }
         var value = ledger.observed ?? WidgetProjection(
             version: 0, generatedAtMs: nowMs, identity: identity, stale: true
         )
         value.version = ledger.version
         value.generatedAtMs = nowMs
+        value.engineRunning = ledger.snapshot?.engineRunning
+        value.engineSampleAtMs = ledger.snapshot?.sampleTimesMs?["engine"]
+        value.engineTarget = nil
+        if let engine, let target = engine.engineTarget(at: nowMs),
+           (value.engineSampleAtMs ?? 0) <= max(target.acceptedAtMs, engine.baselineAtMs ?? 0) {
+            value.engineTarget = target
+        }
         value.stale = value.stale || ledger.refreshFailed == true || !fresh(value.sampleAtMs, at: nowMs)
         value.nextConfirmationAtMs = ledger.entries.filter(\.isOpen).compactMap(\.confirmDueAtMs).min()
         value.doorControl = control(door, target: door?.target?.locked, observationMs: value.lockSampleAtMs)

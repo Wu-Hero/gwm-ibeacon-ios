@@ -1,3 +1,4 @@
+import Foundation
 import GWMCore
 import GWMKit
 
@@ -16,13 +17,39 @@ struct ControlRequest: Equatable {
         projection?.sentinelOn.map { $0 ? .disableSentinel : .enableSentinel }
     }
 
+    func message(for outcome: CommandOutcome) -> String {
+        guard outcome.status == .rejected else { return message(for: outcome.status) }
+        let digits = outcome.code.flatMap { code -> String? in
+            guard (1...6).contains(code.utf8.count), code.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return code
+        }
+        let suffix = digits.map { "（\($0)）" } ?? ""
+        let text = outcome.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lower = text.lowercased()
+        if digits == "100000", ["远程", "远控", "remote"].contains(where: { lower.contains($0) }),
+           ["正在执行", "执行中", "in progress", "executing"].contains(where: { lower.contains($0) }) {
+            return "车辆正在执行其他远程操作，请稍后再试。" + suffix
+        }
+        let reason: String
+        if (1...72).contains(text.count), text.unicodeScalars.allSatisfy({
+            (0x3400...0x9fff).contains($0.value) || "，。！、：；（） ".unicodeScalars.contains($0)
+        }) {
+            reason = text
+        } else if digits == "551101" {
+            reason = "车控授权未通过，请检查账号授权。"
+        } else {
+            reason = "服务未提供可显示的原因。"
+        }
+        return "「\(command.title)」未获受理" + suffix + "。" + reason
+    }
+
     func message(for status: CommandOutcome.Status) -> String {
         switch status {
         case .accepted: "网关已受理「\(command.title)」，尚不能确认车辆已执行。"
         case .rejected: "网关拒绝了「\(command.title)」。"
         case .unknown: "「\(command.title)」结果未知，请核对车辆状态。操作不会自动重发。"
         case .busy: "已有操作尚未结束，请稍后再试。"
-        case .cancelled: "已取消「\(command.title)」。"
+        case .cancelled: "操作已取消，未发送「\(command.title)」。"
         }
     }
 }

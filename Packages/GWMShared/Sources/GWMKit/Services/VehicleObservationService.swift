@@ -5,6 +5,7 @@ import GWMCore
 
 public struct VehicleScreen: Sendable, Equatable {
     public struct Recent: Sendable, Equatable {
+        public let operationID: String
         public let command: VehicleCommand
         public let phase: WidgetProjection.Phase
         public let source: CommandLedgerEntry.Source
@@ -107,7 +108,8 @@ public struct VehicleObservationService: Sendable {
         CommandReconciler.advance(&state, nowMs: nowMs)
         let recent = state.entries.reversed().prefix(6).compactMap { entry -> VehicleScreen.Recent? in
             guard let command = VehicleCommand(rawValue: entry.command), let source = entry.source else { return nil }
-            return .init(command: command, phase: entry.phase, source: source, createdAtMs: entry.createdAtMs)
+            return .init(operationID: entry.id, command: command, phase: entry.phase,
+                         source: source, createdAtMs: entry.createdAtMs)
         }
         var events = 0
         if !state.entries.isEmpty {
@@ -136,6 +138,7 @@ public struct VehicleObservationService: Sendable {
             guard state.snapshot?.latitude == latitude, state.snapshot?.longitude == longitude,
                   state.observed?.identity == identity else { throw SessionIdentityFailure.stale }
             state.observed?.address = address
+            state.observed?.addressLocale = WidgetProjection.addressLanguage
         }
     }
 }

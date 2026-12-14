@@ -59,7 +59,7 @@ public struct WidgetSnapshot: Sendable, Equatable {
         result.projection = value
         if state == .ready && value.stale { result.state = .stale }
         result.actions = result.state == .ready ? actions.filter {
-            VehicleActionPolicy.allowed($0.command, in: value, at: date)
+            VehicleActionPolicy.allowed($0.command, in: value, at: date, source: .widget)
         } : []
         return result
     }
@@ -97,7 +97,7 @@ public struct WidgetSnapshot: Sendable, Equatable {
             Control(title: "后备箱", symbol: "car.side.rear.open.fill", active: trunk == true,
                     value: trunk == projection.trunkOpen ? trunkState : (trunk == true ? "目标打开" : "目标关闭"),
                     action: trunk == projection.trunkOpen ? trunkAction : nil),
-            Control(title: "哨兵", symbol: "shield.lefthalf.filled", active: sentinel == true,
+            Control(title: "哨兵", symbol: "sentinel", active: sentinel == true,
                     value: sentinel == projection.sentinelOn ? sentinelState : (sentinel == true ? "目标开启" : "目标关闭"),
                     action: sentinel == projection.sentinelOn ? sentinelAction : nil)
         ]
@@ -129,7 +129,8 @@ extension VehicleRuntime {
             }
             let availability: WidgetAvailability = canControl ? (value.stale ? .stale : .ready) : .controlUnavailable
             let actions = VehicleActionPolicy.widgetCommands.compactMap { command -> WidgetAction? in
-                guard availability == .ready, VehicleActionPolicy.allowed(command, in: value, at: now) else { return nil }
+                guard availability == .ready,
+                      VehicleActionPolicy.allowed(command, in: value, at: now, source: .widget) else { return nil }
                 let id = UUID()
                 return WidgetAction(command: command, binding: VehicleActionPolicy.card(command, id: id, in: state), id: id)
             }

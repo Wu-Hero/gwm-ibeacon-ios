@@ -4,6 +4,7 @@ import Foundation
 public enum StorageError: Error, Sendable, Equatable {
     case cannotCreateDirectory
     case missingContainer
+    case noCommonGroup
     case protectedData
     case migrationRequired
     case corruptedFile(String)
@@ -12,18 +13,23 @@ public enum StorageError: Error, Sendable, Equatable {
 /// Resolves the App Group container. Tests pass an explicit temporary root.
 public struct StorageLayout: Sendable {
     public let root: URL
-    public let isStandalone: Bool
+    enum Location: Sendable { case shared, standalone, noCommonGroup }
+    let location: Location
+    let packageDate: Date?
+    public var isStandalone: Bool { location != .shared }
 
     public init(root: URL, isStandalone: Bool = false) {
+        self.init(root: root, location: isStandalone ? .standalone : .shared)
+    }
+
+    init(root: URL, location: Location, packageDate: Date? = nil) {
         self.root = root
-        self.isStandalone = isStandalone
+        self.location = location
+        self.packageDate = packageDate
     }
 
     public static func appGroup(_ identifier: String = "group.com.gwm.ibeacon") throws -> StorageLayout {
-        guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier) else {
-            throw StorageError.missingContainer
-        }
-        return StorageLayout(root: url)
+        try SharedContainer.resolve(configured: identifier, main: .main)
     }
 
     public func url(_ name: String) -> URL {
@@ -174,4 +180,31 @@ public final class FileLock: @unchecked Sendable {
 public func withFileLock<T>(_ url: URL, _ body: () throws -> T) throws -> T {
     let lock = try FileLock(url: url)
     return try withExtendedLifetime(lock) { try body() }
+}
+
+/// A successful provider read acknowledges the two timestamps captured at boot.
+/// Replacing the package or installation file invalidates a previous read. No
+/// bundle/group, device, account or vehicle identifier is written to this file.
+struct WidgetReadReceipt: Codable, Equatable, Sendable {
+    static let file = ".widget-read.json"
+    let packageDate: Date?
+    let installedAt: Date
+
+    init(_ files: AtomicJSONStore) throws {
+        let url = files.layout.url(StorageSelection.installation)
+        let attributes = try url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+        guard attributes.isRegularFile == true, let date = attributes.contentModificationDate else {
+            throw StorageError.migrationRequired
+        }
+        installedAt = date
+        packageDate = files.layout.packageDate
+    }
+
+    func isRecorded(in files: AtomicJSONStore) throws -> Bool {
+        do {
+            return try files.load(Self.self, from: Self.file) == self
+        } catch StorageError.corruptedFile {
+            return false
+        }
+    }
 }

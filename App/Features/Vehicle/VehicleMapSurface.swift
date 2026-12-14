@@ -9,6 +9,11 @@ struct VehicleMapViewport: Equatable {
     let focusY: CGFloat
     let dark: Bool
 
+    static func focus(stage: CGRect, height: CGFloat) -> CGFloat {
+        let margin = min(56, height / 2)
+        return min(max(stage.midY, margin), height - margin)
+    }
+
     // Use the actual glass-panel gap as the point of interest in both MapKit renderers.
     var rect: MKMapRect {
         let point = MKMapPoint(place.coordinate)
@@ -51,7 +56,8 @@ struct VehicleMapSnapshot {
 
     func valid(for target: VehicleMapViewport, at now: Date) -> Bool {
         let age = now.timeIntervalSince(created)
-        return viewport.place == target.place && viewport.dark == target.dark && age >= 0 && age < Self.lifetime
+        return viewport.place == target.place && viewport.dark == target.dark && viewport.size == target.size
+            && age >= 0 && age < Self.lifetime
     }
 }
 
@@ -138,13 +144,10 @@ struct VehicleMapSurface: View {
     }
 
     private func fallback(_ entry: VehicleMapSnapshot) -> some View {
-        // Fit the complete snapshot (including MapKit's logo) even if a refresh error changed the header height.
-        let fit = min(viewport.size.width / entry.image.size.width, viewport.size.height / entry.image.size.height)
-        let x = (viewport.size.width - entry.image.size.width * fit) / 2 + entry.point.x * fit
-        let y = viewport.size.height - (entry.image.size.height - entry.point.y) * fit
+        // Exact-size snapshots preserve MapKit attribution and the pin's pixel position.
         return ZStack(alignment: .bottom) {
-            Image(uiImage: entry.image).resizable().scaledToFit().accessibilityHidden(true)
-            marker.position(x: x, y: y)
+            Image(uiImage: entry.image).resizable().accessibilityHidden(true)
+            marker.position(entry.point)
             Text("离线快照 · Apple 地图 · \(entry.created.formatted(date: .omitted, time: .standard))")
                 .font(.caption.weight(.medium)).monospacedDigit().multilineTextAlignment(.center)
                 .padding(.horizontal, 10).padding(.vertical, 6).vehicleGlass(radius: 14)

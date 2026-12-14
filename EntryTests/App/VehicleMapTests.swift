@@ -38,6 +38,13 @@ final class VehicleMapTests: XCTestCase {
         XCTAssertFalse(cached.valid(for: try viewport(other), at: date))
     }
 
+    func testVisibleMapFocusClampsOverscrollAndMatchesTheCardGap() {
+        let stage = CGRect(x: 16, y: 300, width: 358, height: 220)
+        XCTAssertEqual(VehicleMapViewport.focus(stage: stage, height: 852), 410)
+        XCTAssertEqual(VehicleMapViewport.focus(stage: stage.offsetBy(dx: 0, dy: -500), height: 852), 56)
+        XCTAssertEqual(VehicleMapViewport.focus(stage: stage.offsetBy(dx: 0, dy: 500), height: 852), 796)
+    }
+
     func testMapCentersOnGapAndKeepsOriginalPositionSample() throws {
         let view = try viewport(owner)
         let point = MKMapPoint(view.place.coordinate)
@@ -89,5 +96,36 @@ final class VehicleMapTests: XCTestCase {
         let result = await ParkingImageDecoder.shared.decode(data)
         let photo = try XCTUnwrap(result)
         XCTAssertLessThanOrEqual(photo.width, 1_440)
+    }
+
+    @MainActor
+    func testExistingEnglishAddressGetsOneChineseLookupAtSameCoordinates() async throws {
+        let stub = EntryStub()
+        let owner = stub.owner
+        let sample = VehicleSnapshot(capturedAtMs: 500, latitude: 25, longitude: 40)
+        var card = WidgetProjection(version: 1, generatedAtMs: 500, identity: owner, address: "Old street")
+        stub.local = .init(session: .ready(owner), snapshot: sample, projection: card, revision: 1)
+        var calls = 0
+        stub.geocode = { place in
+            XCTAssertEqual(place.locale, "zh-CN")
+            calls += 1
+            return "  示例公园  "
+        }
+        stub.savePlace = { [weak stub] text, place in
+            XCTAssertEqual(place.identity, owner)
+            card.address = text
+            card.addressLocale = place.locale
+            stub?.local = .init(session: .ready(owner), snapshot: sample, projection: card, revision: 2)
+        }
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        await waitForEntry { model.screen?.revision == 2 && !stub.handlers.isEmpty }
+        XCTAssertEqual(model.screen?.projection?.address, "示例公园")
+        for _ in 0..<4 { stub.handlers.first?(.updated(stub.local)) }
+        await Task.yield()
+        XCTAssertEqual(calls, 1)
+        var disabled = sample
+        disabled.gpsEnabled = false
+        XCTAssertNil(VehiclePlace(.init(session: .ready(owner), snapshot: disabled, projection: card)))
     }
 }

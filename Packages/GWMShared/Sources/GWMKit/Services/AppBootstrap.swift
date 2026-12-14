@@ -1,8 +1,11 @@
 import Foundation
 import GWMCore
+#if os(iOS)
+import WidgetKit
+#endif
 
 public enum BootstrapFailure: Error, LocalizedError, Sendable, Equatable {
-    case configuration, protectedData, migrationRequired, container, corrupt, unavailable
+    case configuration, protectedData, migrationRequired, container, noCommonGroup, corrupt, unavailable
 
     public var errorDescription: String? {
         switch self {
@@ -10,6 +13,7 @@ public enum BootstrapFailure: Error, LocalizedError, Sendable, Equatable {
         case .protectedData: "请先解锁设备，再重试。"
         case .migrationRequired: "请打开主 App 完成车辆数据更新。"
         case .container: "无法访问共享空间，请检查主 App 与小组件的签名及 App Group。"
+        case .noCommonGroup: "无法确认共同授权。请用同一团队为主 App 和小组件启用相同的 App Group 后重新签名。"
         case .corrupt: "车辆数据无法读取，已暂停控制。请检查数据后重试。"
         case .unavailable: "车辆服务暂不可用，请稍后重试。"
         }
@@ -22,6 +26,7 @@ public enum BootstrapFailure: Error, LocalizedError, Sendable, Equatable {
         case StorageError.protectedData, CocoaError.fileReadNoPermission, CocoaError.fileWriteNoPermission: return .protectedData
         case StorageError.migrationRequired: return .migrationRequired
         case StorageError.missingContainer: return .container
+        case StorageError.noCommonGroup: return .noCommonGroup
         case StorageError.corruptedFile: return .corrupt
         case VehicleServiceFailure.missingConfiguration: return .configuration
         default: return .unavailable
@@ -103,7 +108,7 @@ public enum AppBootstrap {
     static func application(config: RuntimeConfiguration, db: AtomicJSONStore,
                             transport: any HTTPTransporting) async throws -> ApplicationAccess {
         if config.signing == nil {
-            let device = try install(.app, db: db)
+            let device = try install(.app, db: db).id
             let lifecycle = SessionIdentityService(store: SessionStore(layout: db.layout))
             _ = try await lifecycle.restore()
             // SMS delivery uses only the account gateway and this installation's identity.
@@ -130,7 +135,12 @@ public enum AppBootstrap {
 
     private static func storage(_ role: Role, config: RuntimeConfiguration, available: Bool) throws -> StorageLayout {
         try StorageSelection.resolve(role, group: config.group, protectedDataAvailable: available,
-            privateRoot: URL.applicationSupportDirectory.appendingPathComponent("VehicleStore", isDirectory: true))
+            privateRoot: URL.applicationSupportDirectory.appendingPathComponent("VehicleStore", isDirectory: true),
+            onTransfer: {
+                #if os(iOS)
+                Task { @MainActor in WidgetCenter.shared.reloadTimelines(ofKind: "CarKeyWidget") }
+                #endif
+            }, resolveGroup: { try SharedContainer.resolve(configured: $0, main: .main, role: role) })
     }
 
     public static func live(_ role: Role) async throws -> VehicleRuntime {
@@ -141,9 +151,9 @@ public enum AppBootstrap {
         } catch { throw BootstrapFailure.mapped(error) }
     }
 
-    private static func install(_ role: Role, db: AtomicJSONStore) throws -> String {
+    private static func install(_ role: Role, db: AtomicJSONStore) throws -> (id: String, stamp: WidgetReadReceipt?) {
         guard role == .app || !db.layout.isStandalone else { throw BootstrapFailure.container }
-        return try db.transaction { files -> String in
+        return try db.transaction { files in
             let session = try files.session()
             if let session, session.schemaVersion != 1 { throw BootstrapFailure.migrationRequired }
             if role == .widget, let session, session.isActive,
@@ -161,11 +171,15 @@ public enum AppBootstrap {
             let identifier = [existing, installed].compactMap { $0 }.first { !$0.isEmpty }
             if role == .widget {
                 guard let identifier else { throw BootstrapFailure.migrationRequired }
-                return identifier
+                let stamp = installed == identifier ? (try? WidgetReadReceipt(files)) : nil
+                return (identifier, stamp)
             }
             let id = identifier ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            if installed != id { try files.save(id, to: deviceFile) }
-            return id
+            if installed != id {
+                if !files.layout.isStandalone { try files.remove(WidgetReadReceipt.file) }
+                try files.save(id, to: deviceFile)
+            }
+            return (id, files.layout.isStandalone ? nil : (try? WidgetReadReceipt(files)))
         }
     }
 
@@ -174,17 +188,17 @@ public enum AppBootstrap {
         clock: @escaping @Sendable () -> Date = { Date() }
     ) async throws -> VehicleRuntime {
         do {
-            let device = try install(role, db: db)
+            let installation = try install(role, db: db)
             guard let signing = config.signing else { throw BootstrapFailure.configuration }
             let traced = DiagnosticTransport(base: transport, layout: db.layout, clock: clock)
             let service = try VehicleService(
                 layout: db.layout, transport: traced, account: role == .app ? config.account : nil,
-                signing: signing, deviceId: device, securityCredential: { _ in config.control }, clock: clock
+                signing: signing, deviceId: installation.id, securityCredential: { _ in config.control }, clock: clock
             )
             if role == .app { try await service.prepareApp() }
             let observations = VehicleObservationService(layout: db.layout, clock: clock)
             return VehicleRuntime(
-                service: service, role: role,
+                service: service, role: role, installationStamp: installation.stamp,
                 canLogin: role == .app && config.loginIssue == nil,
                 canControl: config.control != nil, observations: observations,
                 polling: PollingCoordinator(service: service, observations: observations),
@@ -216,6 +230,7 @@ extension AtomicJSONStore {
 public struct VehicleRuntime: Sendable {
     public let service: VehicleService
     let role: AppBootstrap.Role
+    let installationStamp: WidgetReadReceipt?
     public let canLogin: Bool
     public let canControl: Bool
     public let observations: VehicleObservationService
@@ -226,5 +241,47 @@ public struct VehicleRuntime: Sendable {
     public func login(phone: String, code: String) async throws -> VehicleChoices {
         guard canLogin, let deviceToken else { throw BootstrapFailure.configuration }
         return try await service.login(phone: phone, code: code, deviceToken: deviceToken)
+    }
+}
+
+public enum WidgetSharingStatus: Sendable, Equatable {
+    case standalone, noCommonGroup, hostOnly, connected, protectedData, migrationRequired, unavailable
+}
+
+extension VehicleRuntime {
+    /// A status check reads only the transfer fence, file metadata and optional receipt.
+    public func widgetSharingStatus(protectedDataAvailable: Bool = true) async -> WidgetSharingStatus {
+        guard protectedDataAvailable else { return .protectedData }
+        let db = observations.store.db
+        switch db.layout.location {
+        case .standalone: return .standalone
+        case .noCommonGroup: return .noCommonGroup
+        case .shared: break
+        }
+        do {
+            return try db.transaction { files in
+                guard let installationStamp, try WidgetReadReceipt(files) == installationStamp else { return .hostOnly }
+                return try installationStamp.isRecorded(in: files) ? .connected : .hostOnly
+            }
+        } catch {
+            switch BootstrapFailure.mapped(error) {
+            case .protectedData: return .protectedData
+            case .migrationRequired: return .migrationRequired
+            default: return .unavailable
+            }
+        }
+    }
+
+    /// Only a successful, non-preview provider read can acknowledge this installation.
+    /// Failure to persist this optional receipt must never hide a valid snapshot.
+    public func readForWidgetProvider(allowDueReadback: Bool) async throws -> WidgetSnapshot {
+        let snapshot = try await widgetSnapshot(allowDueReadback: allowDueReadback)
+        guard !Task.isCancelled, let installationStamp else { return snapshot }
+        try? observations.store.db.transaction { files in
+            guard try WidgetReadReceipt(files) == installationStamp,
+                  try !installationStamp.isRecorded(in: files) else { return }
+            try files.save(installationStamp, to: WidgetReadReceipt.file)
+        }
+        return snapshot
     }
 }

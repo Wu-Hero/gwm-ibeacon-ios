@@ -7,9 +7,7 @@ struct ParkingPhotosView: View {
     let model: AppModel
     let identity: ProjectionIdentity
     @Environment(\.dismiss) private var dismiss
-    @State private var request = UUID()
-    @State private var info: ParkingInfo?
-    @State private var failed = false
+    private var parking: VehicleParking { model.parking }
     @State private var preview: ParkingPreview?
 
     private var current: Bool {
@@ -21,16 +19,17 @@ struct ParkingPhotosView: View {
             ScrollView {
                 if current {
                     VStack(alignment: .leading, spacing: 16) {
-                        if let info {
+                        if let info = parking.info {
+                            if parking.failed { Text("停车信息更新失败，正在显示上次查询结果。") }
                             gallery(info)
-                        } else if failed {
+                        } else if parking.failed {
                             unavailable("无法查询停车信息", message: "请检查网络连接后重试。")
                         } else {
                             ProgressView("正在查询停车信息…").frame(maxWidth: .infinity).padding(.top, 80)
                         }
                     }
                     .frame(maxWidth: 680).padding().privacySensitive()
-                    .task(id: request) { await load(request) }
+                    .onAppear { model.loadParking(for: identity) }
                     .sheet(item: $preview) { item in
                         if current { ParkingZoom(preview: item) }
                     }
@@ -42,19 +41,19 @@ struct ParkingPhotosView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     Button("重新查询", systemImage: "arrow.clockwise", action: reload)
-                        .disabled(!current || (info == nil && !failed))
+                        .disabled(!current || parking.loading)
                 }
             }
         }
         .onChange(of: current) { _, active in
-            if !active { preview = nil; info = nil; dismiss() }
+            if !active { preview = nil; dismiss() }
         }
     }
 
     @ViewBuilder private func gallery(_ info: ParkingInfo) -> some View {
         if info.parkingLot != nil || info.parkingTimeMs != nil || !info.images.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Label("车位 \(VehicleText.value(info.parkingLot))", systemImage: "parkingsign.square.fill")
+                Label(info.parkingLabel ?? "车位 —", systemImage: "parkingsign.square.fill")
                     .font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Label("停车时间 \(VehicleText.time(info.parkingTimeMs))", systemImage: "clock")
                     .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
@@ -75,7 +74,7 @@ struct ParkingPhotosView: View {
             ForEach(info.images.indices, id: \.self) { index in
                 ParkingPhotoCard(photo: info.images[index], model: model, identity: identity) { preview = $0 }
             }
-            .id(request)
+            .id(parking.revision)
         }
     }
 
@@ -90,22 +89,8 @@ struct ParkingPhotosView: View {
     }
 
     private func reload() {
-        info = nil
-        failed = false
-        request = UUID()
-    }
-
-    private func load(_ id: UUID) async {
-        guard current, info == nil, !failed, !Task.isCancelled else { return }
-        guard let service = model.runtime?.service else { failed = true; return }
-        do {
-            let response = try await service.parkingInfo(for: identity)
-            guard !Task.isCancelled, current, request == id else { return }
-            info = response
-        } catch {
-            guard !Task.isCancelled, current, request == id else { return }
-            failed = true
-        }
+        preview = nil
+        model.loadParking(for: identity, force: true)
     }
 }
 
@@ -158,7 +143,7 @@ private struct ParkingPhotoCard: View {
 
     private func load(_ id: UUID) async {
         guard image == nil, !failed, model.identity?.matches(identity) == true, !Task.isCancelled else { return }
-        let data = try? await photo.imageData()
+        let data = try? await model.parkingImage(photo, for: identity)
         guard !Task.isCancelled, let owner = model.identity, owner.matches(identity), request == id else { return }
         let decoded = await ParkingImageDecoder.shared.decode(data)
         guard !Task.isCancelled, model.identity?.matches(identity) == true, model.foreground, request == id else { return }

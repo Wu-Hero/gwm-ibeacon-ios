@@ -16,6 +16,12 @@ enum VehicleText {
             .formatted(date: .numeric, time: .standard)
     }
 
+    static func reportTime(_ milliseconds: Int64?) -> String {
+        guard let milliseconds, milliseconds > 0 else { return "—" }
+        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000)
+        return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .numeric, time: .shortened)
+    }
+
     static func decimal(_ number: Double?) -> String {
         guard let number, number.isFinite else { return "—" }
         return number.formatted(.number.precision(.fractionLength(0...1)))
@@ -95,7 +101,9 @@ struct VehicleHeading: View {
         VStack(alignment: .trailing, spacing: 2) {
             Text("\(screen.snapshot?.mileageKm?.formatted() ?? "—") km")
                 .font(.headline).monospacedDigit()
-            Text("总里程").font(.caption).foregroundStyle(.secondary)
+                .accessibilityLabel("总里程 \(screen.snapshot?.mileageKm?.formatted() ?? "—") 公里")
+            Text("燃油 \(screen.snapshot?.fuelMileageKm?.formatted() ?? "—") km")
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
     }
@@ -113,10 +121,12 @@ struct VehicleMetrics: View {
     var body: some View {
         VStack(spacing: 8) {
             LazyVGrid(columns: columns, spacing: 8) {
-                metric("纯电续航", snapshot?.evRangeKm?.formatted() ?? "—", "km", "bolt.car.fill", .blue)
-                metric("动力电量", snapshot?.batteryPercent?.formatted() ?? "—", "%", "battery.75percent", .green)
-                metric("油量", VehicleText.decimal(snapshot?.fuelLiters), "L", "fuelpump.fill", .orange)
-                metric("车内温度", VehicleText.decimal(snapshot?.cabinTemperatureC), "°C", "thermometer.medium", .cyan)
+                let electric = snapshot?.evRangeKm.map { String($0) } ?? "—"
+                let fuel = snapshot?.fuelRangeKm.map { String($0) } ?? "—"
+                metric("可续航", snapshot?.totalRangeKm?.formatted() ?? "—", "km", "电\(electric)·油\(fuel)", .blue)
+                metric("电量", snapshot?.batteryPercent?.formatted() ?? "—", "%", "电 \(electric) km", .green)
+                metric("油量", VehicleText.decimal(snapshot?.fuelLiters), "L", "续航 \(fuel) km", .orange)
+                metric("车辆温度", VehicleText.decimal(snapshot?.cabinTemperatureC), "℃", "车内", .cyan)
             }
             let tires = snapshot?.tires
             LazyVGrid(columns: columns, spacing: 10) {
@@ -134,18 +144,20 @@ struct VehicleMetrics: View {
     }
 
     private func metric(_ title: String, _ value: String, _ unit: String,
-                        _ symbol: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 3) {
-                Image(systemName: symbol).foregroundStyle(color).accessibilityHidden(true)
-                Text(title)
+                        _ detail: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 5, height: 5).accessibilityHidden(true)
+                Text(title).font(.caption.weight(.medium))
             }
-            .font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+            .lineLimit(1).minimumScaleFactor(0.8)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value).font(.title3.bold()).monospacedDigit()
                 Text(unit).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             }
             .lineLimit(1).minimumScaleFactor(0.7)
+            Text(detail).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
         .padding(8).vehicleGlass(radius: 16)
@@ -156,7 +168,7 @@ struct VehicleMetrics: View {
         let pressure = kPa?.formatted() ?? "—"
         let temperature = VehicleText.decimal(degrees)
         return VStack(spacing: 3) {
-            Text(title).foregroundStyle(.secondary)
+            Text(title + "轮").foregroundStyle(.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text("\(pressure) kPa").fontWeight(.semibold)
                 Text("\(temperature)°C").foregroundStyle(.secondary)
@@ -172,9 +184,9 @@ struct VehicleMetrics: View {
 #Preview("合成车况") {
     ScrollView {
         VehicleMetrics(snapshot: VehicleSnapshot(
-            evRangeKm: 262, fuelLiters: 11, batteryPercent: 70, cabinTemperatureC: 17,
+            capturedAtMs: 1_760_000_000_000, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, cabinTemperatureC: 17,
             tires: TireReadings(leftFrontKPa: 242, rightFrontKPa: 240, leftRearKPa: 245, rightRearKPa: 244,
-                               leftFrontC: 23, rightFrontC: 22, leftRearC: 21, rightRearC: 22)
+                               leftFrontC: 23, rightFrontC: 22, leftRearC: 21, rightRearC: 22), fuelRangeKm: 136
         )).padding()
     }
     .background(Color(uiColor: .systemGroupedBackground))

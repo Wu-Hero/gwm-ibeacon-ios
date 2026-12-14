@@ -37,11 +37,17 @@ public enum VehicleStatusParser {
                 }
             }
         }
+        let rootTime = timestamp(payload["acquisitionTime"])
+        let coordinates = (payload["latitude"] != nil || payload["longitude"] != nil) ? payload : (nested ?? [:])
+        let gps = payload["gpsSwitchOn"] ?? nested?["gpsSwitchOn"]
+        let gpsEnabled = gps?.boolValue ?? onOff(gps) ?? gps?.stringValue.flatMap {
+            Bool($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
         if let nested {
-            // Root-level location/acquisition fields stay alongside status.
+            // Do not erase root readings when the nested response omits a value.
             var merged = payload
             merged.removeValue(forKey: "vehicleStatusInfo")
-            for (key, value) in nested { merged[key] = value }
+            for (key, value) in nested where value != .null { merged[key] = value }
             payload = merged
         }
         guard !payload.isEmpty else {
@@ -50,22 +56,36 @@ public enum VehicleStatusParser {
 
         let comfort = comfortReadings(payload)
         let windows = VehicleCorner.allCases.compactMap { comfort[windowOpen: $0] }
+        let charge = payload["charge"]?.decodedJSONValue?.objectValue
+        func energy(_ key: String) -> JSONValue? {
+            if let main = payload[key], main != .null { return main }
+            return charge?[key]
+        }
+        let engine = UnitNumber.double(from: payload["engineSts"])
+        let off = engine == 0 || (engine == 4 && UnitNumber.double(from: payload["power"]) == 0)
+        let lat = UnitNumber.double(from: coordinates["latitude"])
+        let lon = UnitNumber.double(from: coordinates["longitude"])
+        let validPosition = gpsEnabled != false && lat.map { (-90...90).contains($0) } == true
+            && lon.map { (-180...180).contains($0) } == true && (lat != 0 || lon != 0)
         let snapshot = VehicleSnapshot(
-            capturedAtMs: int64(payload["acquisitionTime"]),
-            mileageKm: UnitNumber.int(from: payload["mileage"]),
-            evRangeKm: UnitNumber.int(from: payload["evContnsDistance"]),
-            fuelLiters: UnitNumber.double(from: payload["remainOil"]),
-            batteryPercent: UnitNumber.int(from: payload["powerBatteryPercent"]),
-            cabinTemperatureC: UnitNumber.double(from: payload["cbnTemp"]),
-            speedKmh: UnitNumber.double(from: payload["vehicleSpeed"]),
+            capturedAtMs: rootTime ?? timestamp(nested?["acquisitionTime"]),
+            mileageKm: reading(payload["mileage"], ["km"], 0...10_000_000).map { Int($0.rounded()) },
+            evRangeKm: reading(energy("evContnsDistance"), ["km"], 0...10_000).map { Int($0.rounded()) },
+            fuelLiters: reading(payload["remainOil"], ["L"], 0...300),
+            batteryPercent: reading(energy("powerBatteryPercent"), ["%"], 0...100).map { Int($0.rounded()) },
+            cabinTemperatureC: reading(payload["cbnTemp"], ["℃", "°C", "C"], -60...100),
+            speedKmh: reading(payload["vehicleSpeed"], ["km/h"], 0...500),
             locked: lockState(field(payload, "door", "mainDrveDoorLockSts")),
             trunkOpen: onOff(field(payload, "door", "backDoorSts")),
             sentinelOn: sentinelState(payload["sentinelModests"]),
             windowsClosed: windows.count == 4 ? !windows.contains(true) : nil,
             tires: tires(payload),
-            latitude: UnitNumber.double(from: payload["latitude"]),
-            longitude: UnitNumber.double(from: payload["longitude"]),
-            comfort: comfort.isEmpty ? nil : comfort
+            latitude: validPosition ? lat : nil,
+            longitude: validPosition ? lon : nil,
+            comfort: comfort.isEmpty ? nil : comfort,
+            fuelRangeKm: reading(energy("preMileage"), ["km"], 0...10_000).map { Int($0.rounded()) },
+            fuelMileageKm: reading(payload["vehFuelTotDistance"], ["km"], 0...10_000_000).map { Int($0.rounded()) },
+            engineRunning: off ? false : nil, gpsEnabled: gpsEnabled
         )
         return VehicleStatusParseResult(code: code, snapshot: snapshot, issue: nil)
     }
@@ -92,9 +112,29 @@ public enum VehicleStatusParser {
         }
     }
 
-    private static func int64(_ value: JSONValue?) -> Int64? {
-        guard let number = UnitNumber.double(from: value) else { return nil }
-        return Int64(exactly: number)
+    private static func timestamp(_ value: JSONValue?) -> Int64? {
+        guard let raw = value?.numberValue ?? value?.stringValue.flatMap({
+            Double($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }), let milliseconds = Int64(exactly: raw),
+              (100_000_000_000...253_402_300_799_999).contains(milliseconds) else { return nil }
+        return milliseconds
+    }
+
+    /// Accept a bare number or a matching explicit unit. Never strip an unrelated unit.
+    private static func reading(_ value: JSONValue?, _ units: [String], _ bounds: ClosedRange<Double>) -> Double? {
+        var number = value?.numberValue
+        if var text = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if let comma = text.firstIndex(of: ",") {
+                let unit = text[text.index(after: comma)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard units.contains(unit) else { return nil }
+                text = String(text[..<comma])
+            } else if let unit = units.first(where: { text.hasSuffix($0) }) {
+                text.removeLast(unit.count)
+            }
+            number = Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        guard let number, number.isFinite, bounds.contains(number) else { return nil }
+        return number
     }
 
     private static func lockState(_ value: JSONValue?) -> Bool? {
@@ -163,25 +203,22 @@ public enum VehicleStatusParser {
         }
 
         let indicators = indicatorKeys.compactMap { UnitNumber.int(from: press($0)) }
-        let pressures = pressKeys.compactMap { UnitNumber.int(from: press($0)) }
+        let pressures = pressKeys.map { reading(press($0), ["kPa"], 0...600).map { Int($0.rounded()) } }
+        let temperatures = tempKeys.map { reading(temp($0), ["℃", "°C", "C"], -40...125) }
         let allNormal: Bool?
         if indicators.contains(where: { $0 != 0 }) {
             allNormal = false
-        } else if indicators.count == 4 || (pressures.count == 4 && !indicators.isEmpty) {
-            allNormal = pressures.allSatisfy { (220...280).contains($0) }
+        } else if pressures.compactMap({ $0 }).count == 4 && !indicators.isEmpty {
+            allNormal = pressures.compactMap { $0 }.allSatisfy { (220...280).contains($0) }
         } else {
             allNormal = nil
         }
 
         return TireReadings(
-            leftFrontKPa: UnitNumber.int(from: press("lfTirePressVal")),
-            rightFrontKPa: UnitNumber.int(from: press("rfTirePressVal")),
-            leftRearKPa: UnitNumber.int(from: press("lbTirePressVal")),
-            rightRearKPa: UnitNumber.int(from: press("rbTirePressVal")),
-            leftFrontC: UnitNumber.double(from: temp("lfTireTempVal")),
-            rightFrontC: UnitNumber.double(from: temp("rfTireTempVal")),
-            leftRearC: UnitNumber.double(from: temp("lbTireTempVal")),
-            rightRearC: UnitNumber.double(from: temp("rbTireTempVal")),
+            leftFrontKPa: pressures[0], rightFrontKPa: pressures[1],
+            leftRearKPa: pressures[2], rightRearKPa: pressures[3],
+            leftFrontC: temperatures[0], rightFrontC: temperatures[1],
+            leftRearC: temperatures[2], rightRearC: temperatures[3],
             allNormal: allNormal
         )
     }

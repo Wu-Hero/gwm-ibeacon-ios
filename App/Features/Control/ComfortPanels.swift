@@ -1,4 +1,5 @@
 import GWMCore
+import GWMDesign
 import GWMKit
 import SwiftUI
 
@@ -60,9 +61,12 @@ struct SeatPanel: View {
         let color = heat ? Color.orange : Color.blue
         let measured = controls.measured[corner, mode]
         return HStack(spacing: 3) {
-            Image(systemName: heat ? "flame.fill" : "fan.fill")
-                .foregroundStyle(color).frame(minWidth: 18)
-                .accessibilityLabel(heat ? "加热" : "通风")
+            Group {
+                if heat { VehicleGlyph(.heatedSeat, size: 19) }
+                else { Image(systemName: "fan.fill") }
+            }
+            .foregroundStyle(color).frame(minWidth: 19)
+            .accessibilityLabel(heat ? "座椅加热" : "座椅通风")
             ForEach(SeatLevel.allCases, id: \.self) { level in
                 let action = ComfortCommand.seat(corner, mode: mode, level: level, duration: duration)
                 let selected = measured == level
@@ -93,11 +97,10 @@ struct WindowPanel: View {
             : AnyLayout(HStackLayout(spacing: 7))
         VStack(alignment: .leading, spacing: 4) {
             layout {
-                Text("车窗").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("车窗控制").font(.headline).accessibilityAddTraits(.isHeader).fixedSize()
                 HStack(spacing: 6) {
                     windowButton(.closePair, "双窗关闭")
                     windowButton(.ventPair, "双窗通风")
-                    moreWindows
                 }
             }
             layout {
@@ -111,7 +114,8 @@ struct WindowPanel: View {
         let actual = VehicleText.state(controls.measured[windowOpen: corner], yes: "已打开", no: "已关闭")
         return VStack(spacing: 3) {
             HStack {
-                Text(corner.cornerName).font(.subheadline.bold())
+                VehicleGlyph(.window, size: 17).foregroundStyle(.secondary).accessibilityHidden(true)
+                Text(corner.cornerName + "车窗").font(.subheadline.bold())
                 Spacer()
                 Text(actual).foregroundStyle(.secondary).font(.caption)
             }
@@ -136,20 +140,5 @@ struct WindowPanel: View {
         .disabled(!controls.allowed(command))
         .accessibilityLabel(command.title)
         .accessibilityIdentifier("window.\(action.rawValue)")
-    }
-
-    private var moreWindows: some View {
-        Menu {
-            ForEach([WindowAction.closeRightFront, .closeLeftBack], id: \.self) { action in
-                let command = ComfortCommand.windows(action)
-                let corner = action == .closeRightFront ? VehicleCorner.rightFront : .leftBack
-                let actual = VehicleText.state(controls.measured[windowOpen: corner], yes: "已打开", no: "已关闭")
-                Button("\(command.title) · \(actual)") { controls.send(command) }
-                    .disabled(!controls.allowed(command))
-            }
-        } label: {
-            Image(systemName: "ellipsis.circle").font(.title3).frame(minWidth: 40, minHeight: 36)
-        }
-        .accessibilityLabel("其他车窗，只支持关闭右前窗或左后窗")
     }
 }

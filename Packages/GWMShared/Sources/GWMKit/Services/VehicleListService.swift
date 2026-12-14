@@ -83,16 +83,29 @@ public struct VehicleListService: Sendable {
             if case let .bool(flag) = row["defaultVehicle"] {
                 isDefault = flag
             }
+            func text(_ key: String) -> String? {
+                guard let name = row[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty, name.lowercased() != "null" else { return nil }
+                return name
+            }
+            let name = text("commonModelName") ?? text("appShowSeriesName") ?? text("modelName")
+            let platform = text("belongPlatform")?.lowercased()
+            let network = row["vehicleNetworkType"]?.numberValue.flatMap { Int(exactly: $0) }
+                ?? text("vehicleNetworkType").flatMap { Int($0) }
             if let index = vehicles.firstIndex(where: { $0.vin == vin }) {
                 vehicles[index].isDefault = vehicles[index].isDefault || isDefault
+                if vehicles[index].modelName == nil { vehicles[index].modelName = name }
+                if vehicles[index].belongPlatform == nil { vehicles[index].belongPlatform = platform }
+                if vehicles[index].vehicleNetworkType == nil { vehicles[index].vehicleNetworkType = network }
                 continue
             }
             vehicles.append(VehicleSummary(
                 vin: vin,
                 isDefault: isDefault,
                 licenseNumber: row["licenseNumber"]?.stringValue,
-                modelName: row["commonModelName"]?.stringValue,
-                bleMacAddress: row["bleMacAddress"]?.stringValue
+                modelName: name,
+                bleMacAddress: row["bleMacAddress"]?.stringValue,
+                belongPlatform: platform, vehicleNetworkType: network
             ))
         }
         guard array.isEmpty || !vehicles.isEmpty else { throw VehicleListFailure.invalidResponse }

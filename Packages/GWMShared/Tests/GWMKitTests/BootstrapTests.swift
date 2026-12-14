@@ -34,6 +34,75 @@ final class BootstrapTests: ServiceTestCase {
         XCTAssertEqual(try store.db.load(String.self, from: "installation.json"), Fixture.session().deviceId)
     }
 
+    func testProviderReadAloneAcknowledgesCurrentPackageAndInstallationWithoutIdentifiers() async throws {
+        let db = AtomicJSONStore(layout: StorageLayout(root: layout.root, location: .shared, packageDate: Fixture.now))
+        try db.save("synthetic-installation", to: StorageSelection.installation)
+        try FileManager.default.setAttributes([.modificationDate: Fixture.now],
+                                              ofItemAtPath: layout.url(StorageSelection.installation).path)
+        let app = try await boot(db: db)
+        let widget = try await boot(.widget, db: db)
+        _ = try await widget.widgetSnapshot(allowDueReadback: false)
+        let before = await app.widgetSharingStatus()
+        XCTAssertEqual(before, .hostOnly)
+        XCTAssertNil(try db.load(WidgetReadReceipt.self, from: WidgetReadReceipt.file))
+        do {
+            _ = try await app.readForWidgetProvider(allowDueReadback: false)
+            XCTFail("Host acknowledged a widget read")
+        } catch { XCTAssertEqual(error as? BootstrapFailure, .configuration) }
+        XCTAssertNil(try db.load(WidgetReadReceipt.self, from: WidgetReadReceipt.file))
+        let snapshot = try await widget.readForWidgetProvider(allowDueReadback: false)
+        XCTAssertEqual(snapshot.state, .signedOut)
+        let connected = await app.widgetSharingStatus()
+        XCTAssertEqual(connected, .connected)
+        let data = try Data(contentsOf: layout.url(WidgetReadReceipt.file))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Double])
+        XCTAssertEqual(Set(fields.keys), ["installedAt", "packageDate"])
+        let package = StorageLayout(root: layout.root, location: .shared, packageDate: Fixture.now.addingTimeInterval(1))
+        let replacement = try await boot(db: AtomicJSONStore(layout: package))
+        let replaced = await replacement.widgetSharingStatus()
+        XCTAssertEqual(replaced, .hostOnly)
+
+        try store.seed(Fixture.session())
+        let nextApp = try await boot(db: db)
+        XCTAssertNil(try db.load(WidgetReadReceipt.self, from: WidgetReadReceipt.file))
+        _ = try await widget.readForWidgetProvider(allowDueReadback: false)
+        let stale = await nextApp.widgetSharingStatus()
+        XCTAssertEqual(stale, .hostOnly, "An old runtime cannot confirm the replacement installation")
+        let nextWidget = try await boot(.widget, db: db)
+        _ = try await nextWidget.readForWidgetProvider(allowDueReadback: false)
+        let confirmed = await nextApp.widgetSharingStatus()
+        XCTAssertEqual(confirmed, .connected)
+    }
+
+    func testFailedReadProtectionAndMigrationNeverClaimSharing() async throws {
+        let app = try await boot()
+        let widget = try await boot(.widget)
+        let locked = await app.widgetSharingStatus(protectedDataAvailable: false)
+        XCTAssertEqual(locked, .protectedData)
+        try store.db.save(true, to: StorageSelection.pending)
+        do {
+            _ = try await widget.readForWidgetProvider(allowDueReadback: true)
+            XCTFail("Widget read an incomplete transfer")
+        } catch { XCTAssertEqual(error as? BootstrapFailure, .migrationRequired) }
+        let migration = await app.widgetSharingStatus()
+        XCTAssertEqual(migration, .migrationRequired)
+        XCTAssertNil(try store.db.load(WidgetReadReceipt.self, from: WidgetReadReceipt.file))
+        try store.db.remove(StorageSelection.pending)
+        try store.db.save(true, to: WidgetReadReceipt.file)
+        let malformed = await app.widgetSharingStatus()
+        XCTAssertEqual(malformed, .hostOnly)
+        _ = try await widget.readForWidgetProvider(allowDueReadback: true)
+        let repaired = await app.widgetSharingStatus()
+        XCTAssertEqual(repaired, .connected)
+        for location in [StorageLayout.Location.standalone, .noCommonGroup] {
+            let local = StorageLayout(root: layout.directory("local"), location: location)
+            let runtime = try await boot(db: AtomicJSONStore(layout: local))
+            let status = await runtime.widgetSharingStatus()
+            XCTAssertEqual(status, location == .noCommonGroup ? .noCommonGroup : .standalone)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: local.url(WidgetReadReceipt.file).path))
+        }
+    }
+
     func testConfigurationSeparatesAccountAndControl() throws {
         XCTAssertThrowsError(try RuntimeConfiguration([:]))
         let values = ["GWMGroupID": "fixture", "GWMBusinessKey": "test", "GWMBusinessSecret": "test",

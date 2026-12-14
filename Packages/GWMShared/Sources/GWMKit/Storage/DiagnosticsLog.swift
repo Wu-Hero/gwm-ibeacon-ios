@@ -12,6 +12,8 @@ public struct DiagnosticEvent: Codable, Sendable, Equatable {
     public var changed: Bool?
     public var version: Int?
     public var operationID: UUID?
+    public internal(set) var interface: DiagnosticInterface?
+    public internal(set) var status: StatusDiagnostics?
 
     public init(
         ts: Int64,
@@ -60,16 +62,43 @@ public struct DiagnosticsReport: Sendable, Equatable {
     public let p95LatencyMs: Int?
     public let eventCount: Int
     public let recent: [DiagnosticEvent]
+    public internal(set) var latestStatus: DiagnosticEvent?
 }
 
 private extension DiagnosticEvent {
+    mutating func attach(_ report: StatusReport) {
+        interface = report.interface
+        status = report.details
+        code = report.code
+        http = report.http
+        changed = report.details.hasNewSample
+    }
+
     // Apply the same allowlist to old files, new writes, previews and exports.
     func sanitized(includeID: Bool) -> DiagnosticEvent {
         if kind == "network" {
             let status = http.flatMap { (100...599).contains($0) ? $0 : nil }
             let duration = latencyMs.flatMap { (0...86_400_000).contains($0) ? $0 : nil }
-            return DiagnosticEvent(ts: ts, kind: "network", http: status, latencyMs: duration,
-                                   outcome: status.map { (200..<300).contains($0) ? "ok" : "httpError" } ?? "transportError")
+            var event = DiagnosticEvent(ts: ts, kind: "network", http: status, latencyMs: duration,
+                                        outcome: status.map { (200..<300).contains($0) ? "ok" : "httpError" } ?? "transportError")
+            if interface == .getLastStatus { event.interface = .getLastStatus }
+            return event
+        }
+        if let status, kind == "status_poll" || kind == "readReturned" || kind == "readFailed" {
+            let poll = kind == "status_poll"
+            let trigger = source.flatMap { StatusTrigger(rawValue: $0)?.rawValue }
+            let origin = source.flatMap { CommandLedgerEntry.Source(rawValue: $0)?.rawValue }
+            let phase = WidgetProjection.Phase(rawValue: outcome)?.rawValue ?? "unknown"
+            var event = DiagnosticEvent(
+                ts: ts, kind: kind, source: poll ? trigger : origin,
+                http: http.flatMap { (100...599).contains($0) ? $0 : nil }, code: StatusReport.validCode(code),
+                outcome: poll ? status.outcome.rawValue : phase, changed: status.hasNewSample,
+                operationID: !poll && includeID ? operationID : nil
+            )
+            event.interface = interface
+            let fields = status.present.map { present in StatusDiagnostics.Field.allCases.filter { present.contains($0) } }
+            event.status = .init(outcome: status.outcome, platform: status.platform, age: status.age, present: fields)
+            return event
         }
         if kind == "loginSign" {
             let status = http.flatMap { $0 == 200 ? $0 : nil }
@@ -114,7 +143,7 @@ private extension DiagnosticEvent {
         let origin = source.flatMap { CommandLedgerEntry.Source(rawValue: $0)?.rawValue }
         let result = WidgetProjection.Phase(rawValue: outcome)?.rawValue ?? (outcome == "ok" ? "ok" : "unknown")
         return DiagnosticEvent(ts: ts, kind: label, source: origin, outcome: result,
-                               operationID: includeID ? operationID : nil)
+                               operationID: includeID && CommandEvent(rawValue: kind) != nil ? operationID : nil)
     }
 }
 
@@ -142,9 +171,9 @@ public struct DiagnosticsLog: Sendable {
 
     public func append(_ event: DiagnosticEvent) throws {
         let instant = now()
-        // Legacy non-request events may carry relative counters. Newly generated
-        // command and HTTP events are always timestamped wall-clock milliseconds.
-        let dated = event.kind == "network" || CommandEvent(rawValue: event.kind) != nil
+        // Legacy events may carry relative counters. Structured reads, commands and
+        // HTTP events always use wall-clock milliseconds.
+        let dated = event.kind == "network" || event.status != nil || CommandEvent(rawValue: event.kind) != nil
         if dated, !(instant.addingTimeInterval(-Self.day).gwmMilliseconds...instant.gwmMilliseconds).contains(event.ts) {
             return
         }
@@ -295,8 +324,10 @@ public struct DiagnosticsLog: Sendable {
         var count = 0, attempts = 0, failures = 0, limited = 0
         var latencies: [Int] = []
         var recent: [DiagnosticEvent] = []
+        var latestStatus: DiagnosticEvent?
         try forEachEvent(at: instant) { event in
             count += 1
+            if event.status != nil, event.ts >= (latestStatus?.ts ?? .min) { latestStatus = event }
             recent.append(event)
             if recent.count == 200 {
                 recent.sort { $0.ts < $1.ts }
@@ -314,7 +345,7 @@ public struct DiagnosticsLog: Sendable {
             generatedAtMs: instant.gwmMilliseconds, attempts: attempts, failures: failures, rateLimited: limited,
             averageLatencyMs: latencies.isEmpty ? nil : latencies.reduce(0, +) / latencies.count,
             p95LatencyMs: latencies.isEmpty ? nil : latencies[(latencies.count * 95 - 1) / 100],
-            eventCount: count, recent: Array(recent.suffix(100).reversed())
+            eventCount: count, recent: Array(recent.suffix(100).reversed()), latestStatus: latestStatus
         )
     }
 
@@ -378,9 +409,17 @@ enum CommandEvent: String {
 extension CommandLedgerStore {
     /// Restrict diagnostic values to a UUID and closed enums. Never copy payloads,
     /// vehicle identity, credentials, transport errors or server descriptions.
-    func log(_ entry: CommandLedgerEntry, event: CommandEvent, nowMs: Int64) {
+    func log(_ entry: CommandLedgerEntry, event: CommandEvent, nowMs: Int64, status: StatusReport? = nil) {
         guard let id = UUID(uuidString: entry.id), let source = entry.source else { return }
-        log(id: id, source: source, event: event, phase: entry.phase, nowMs: nowMs)
+        log(id: id, source: source, event: event, phase: entry.phase, nowMs: nowMs, status: status)
+    }
+
+    func log(_ report: StatusReport, trigger: StatusTrigger, nowMs: Int64) {
+        let log = DiagnosticsLog(layout: db.layout, now: { Date(timeIntervalSince1970: Double(nowMs) / 1000) })
+        var event = DiagnosticEvent(ts: nowMs, kind: "status_poll", source: trigger.rawValue,
+                                    outcome: report.details.outcome.rawValue)
+        event.attach(report)
+        try? log.append(event)
     }
 
     func log(_ operation: VehicleOperation, event: CommandEvent, phase: WidgetProjection.Phase, nowMs: Int64) {
@@ -389,12 +428,12 @@ extension CommandLedgerStore {
 
     private func log(
         id: UUID, source: CommandLedgerEntry.Source, event: CommandEvent,
-        phase: WidgetProjection.Phase, nowMs: Int64
+        phase: WidgetProjection.Phase, nowMs: Int64, status: StatusReport? = nil
     ) {
         let log = DiagnosticsLog(layout: db.layout, now: { Date(timeIntervalSince1970: Double(nowMs) / 1000) })
-        try? log.append(DiagnosticEvent(
-            ts: nowMs, kind: event.rawValue, source: source.rawValue,
-            outcome: phase.rawValue, operationID: id
-        ))
+        var record = DiagnosticEvent(ts: nowMs, kind: event.rawValue, source: source.rawValue,
+                                     outcome: phase.rawValue, operationID: id)
+        if let status { record.attach(status) }
+        try? log.append(record)
     }
 }

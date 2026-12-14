@@ -43,6 +43,9 @@ private struct DiagnosticsList: View {
             }
             if let report {
                 summary(report)
+                if let event = report.latestStatus, let status = event.status {
+                    statusSummary(event, status)
+                }
                 Section {
                     if preparing {
                         ProgressView("正在生成脱敏文件…")
@@ -53,7 +56,7 @@ private struct DiagnosticsList: View {
                         .disabled(report.eventCount == 0 || loading || !model.available)
                     }
                 } footer: {
-                    Text("本机最多保留 24 小时、20 MB 的诊断记录。导出文件每行一条 JSON，不含账号、车辆标识、位置、凭证或请求正文。")
+                    Text("本机最多保留 24 小时、20 MB 的诊断记录。导出文件每行一条 JSON，不含账号、车辆标识、位置、车位、链接、凭证、流水号或原始报文。")
                 }
                 Section {
                     if report.recent.isEmpty {
@@ -98,7 +101,28 @@ private struct DiagnosticsList: View {
         } header: {
             Text("最近 1 小时")
         } footer: {
-            Text("按本机实际请求统计，每次重试单独计数。网络异常和非 2xx 响应计为失败。下拉可刷新。")
+            Text("按实际请求统计，每次重试单独计数。网络异常和非 2xx 响应计为失败。业务拒绝和采样问题另见车况记录。")
+        }
+    }
+
+    private func statusSummary(_ event: DiagnosticEvent, _ status: StatusDiagnostics) -> some View {
+        Section {
+            LabeledContent("记录时间", value: VehicleText.time(event.ts))
+            LabeledContent("接口", value: event.interface == .statusAuthorization ? "车况鉴权" : "车况查询 · getLastStatus")
+            LabeledContent("结果", value: status.resultLabel)
+            if let http = event.http { LabeledContent("HTTP 状态码", value: String(http)) }
+            if let code = event.code { LabeledContent("业务码", value: code) }
+            LabeledContent("平台", value: status.platform == .unknown ? "未知" : status.platform.rawValue)
+            if let fields = status.present {
+                LabeledContent("查询时的采样年龄", value: status.ageLabel)
+                let missing = StatusDiagnostics.Field.allCases.filter { !fields.contains($0) }
+                if !fields.isEmpty { LabeledContent("已上报", value: fields.map(\.label).joined(separator: "、")) }
+                if !missing.isEmpty { LabeledContent("未获取到", value: missing.map(\.label).joined(separator: "、")) }
+            }
+        } header: {
+            Text("本机最近一条车况记录")
+        } footer: {
+            Text("记录首次查询、手动刷新、结果变化及失败。字段仅反映当次响应，部分车型可能不提供某些数据。")
         }
     }
 
@@ -137,10 +161,64 @@ private struct DiagnosticsList: View {
     }
 }
 
+private extension StatusDiagnostics {
+    var resultLabel: String {
+        switch outcome {
+        case .ok: "收到新采样"
+        case .partial: "部分信息缺失"
+        case .repeated: "采样时间未变化"
+        case .older: "早于上次采样，已保留原数据"
+        case .stale: "采样已过期"
+        case .missingStatus: "未收到车况"
+        case .missingTime: "缺少有效上报时间"
+        case .future: "上报时间晚于当前时间"
+        case .invalidResponse: "车况响应无效"
+        case .transportError: "网络传输失败"
+        case .httpError: "HTTP 请求失败"
+        case .rateLimited: "请求被限流"
+        case .sessionExpired: "登录会话失效"
+        case .authorizationFailed: "车况鉴权失败"
+        case .businessRefused: "服务端拒绝查询"
+        case .unavailable: "暂时无法读取"
+        }
+    }
+
+    var ageLabel: String {
+        switch age {
+        case .missing: "未知"
+        case .future: "时间异常"
+        case .underOneMinute: "不足 1 分钟"
+        case .oneToFiveMinutes: "1 至不足 5 分钟"
+        case .fiveToSixtyMinutes: "5 至不足 60 分钟"
+        case .hourOrMore: "1 小时及以上"
+        }
+    }
+}
+
+private extension StatusDiagnostics.Field {
+    var label: String {
+        switch self {
+        case .mileage: "里程"
+        case .electricRange: "纯电续航"
+        case .fuelRange: "燃油续航"
+        case .battery: "动力电量"
+        case .fuelLevel: "油量"
+        case .cabinTemperature: "车内温度"
+        case .lock: "车锁"
+        case .trunk: "尾门"
+        case .sentinel: "哨兵"
+        case .engine: "发动机"
+        case .airConditioner: "空调"
+        case .frontDefrost: "前除霜"
+        case .rearDefrost: "后除霜"
+        }
+    }
+}
+
 private extension DiagnosticEvent {
     var label: String {
         switch kind {
-        case "network": "网络请求"
+        case "network": interface == .getLastStatus ? "车况网络请求" : "网络请求"
         case "loginSign": "登录签名校验"
         case "signKeys": "登录密钥指纹"
         case "loginFormat": "登录响应解析"
@@ -153,12 +231,15 @@ private extension DiagnosticEvent {
         case "readFailed": "核对车况失败"
         case "readReturned": "已读取车况"
         case "finished": "操作结束"
+        case "status_poll" where source == "manual": "手动刷新车况"
+        case "status_poll" where source == "initial": "首次查询车况"
         case "status_poll", "read": "车况查询"
         default: "其他事件"
         }
     }
 
     var resultText: String {
+        if let status { return status.resultLabel + (code.map { " · \($0)" } ?? "") }
         if kind == "network" {
             let status = http.map { "HTTP \($0)" } ?? "传输失败"
             return status + (latencyMs.map { " · \($0) 毫秒" } ?? "")

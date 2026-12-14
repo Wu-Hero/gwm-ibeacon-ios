@@ -4,6 +4,9 @@ import SwiftUI
 
 struct RootView: View {
     let model: AppModel
+    var mapLayer: VehicleMapLayer = { model, viewport, retry in
+        AnyView(VehicleMapSurface(model: model, viewport: viewport, retry: retry))
+    }
 
     var body: some View {
         if let message = model.startupFailure {
@@ -48,7 +51,8 @@ struct RootView: View {
         TabView(selection: Binding(get: { model.tab }, set: { model.selectTab($0) })) {
             Tab("车辆", systemImage: "car.fill", value: AppTab.vehicle) {
                 NavigationStack {
-                    VehicleView(model: model, screen: screen, identity: identity)
+                    VehicleView(model: model, screen: screen, identity: identity, mapLayer: mapLayer)
+                        .toolbarBackground(.hidden, for: .tabBar)
                 }
             }
             Tab("车控", systemImage: "slider.horizontal.3", value: AppTab.control) {

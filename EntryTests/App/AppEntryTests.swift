@@ -268,11 +268,19 @@ final class EntryStub {
     var reads = 0
     var stops = 0
     var commands = 0
+    var performed: [VehicleCommand] = []
+    var commandResult: @MainActor (VehicleCommand) -> CommandOutcome = { _ in .init(status: .rejected) }
+    var manualReads = 0
+    var photoDownloads = 0
+    var geocode: @MainActor (VehiclePlace) async throws -> String? = { _ in throw CancellationError() }
+    var savePlace: @MainActor (String, VehiclePlace) -> Void = { _, _ in XCTFail("Unexpected address") }
     var reloads = 0
     var sms = 0
     var failSignOut = false
     var handlers: [AppServices.PollHandler] = []
     var notify: AsyncStream<Void>.Continuation?
+    var parkingQuery: @MainActor (ProjectionIdentity) async throws -> ParkingInfo = { _ in throw CancellationError() }
+    var clock: @MainActor () -> Date = { Date() }
 
     func screen(revision: Int = 1) -> VehicleScreen {
         VehicleScreen(
@@ -302,9 +310,10 @@ final class EntryStub {
             signOut: {
                 if self.failSignOut { throw CocoaError(.fileWriteNoPermission) }
             },
-            perform: { _, _ in
+            perform: { command, _ in
                 self.commands += 1
-                return CommandOutcome(status: .rejected)
+                self.performed.append(command)
+                return self.commandResult(command)
             },
             changes: {
                 let pair = AsyncStream<Void>.makeStream()
@@ -313,14 +322,16 @@ final class EntryStub {
             },
             startPolling: { _, receive in self.handlers.append(receive) },
             stopPolling: { self.stops += 1 },
-            manualRefresh: { XCTFail("Unexpected refresh") },
-            geocode: { _ in throw CancellationError() },
-            saveAddress: { _, _ in XCTFail("Unexpected address") },
+            manualRefresh: { self.manualReads += 1 },
+            geocode: { try await self.geocode($0) },
+            saveAddress: { self.savePlace($0, $1) },
+            parkingInfo: { try await self.parkingQuery($0) },
+            parkingImage: { _ in self.photoDownloads += 1; throw URLError(.cannotDecodeContentData) },
             loginIssue: configured ? nil : issue, isStandalone: standalone, canQuery: configured
         )
         let model = AppModel(
             bootstrap: { services },
-            widgets: WidgetUpdates { self.reloads += 1 }
+            widgets: WidgetUpdates { self.reloads += 1 }, now: { self.clock() }
         )
         model.setForeground(true)
         return model

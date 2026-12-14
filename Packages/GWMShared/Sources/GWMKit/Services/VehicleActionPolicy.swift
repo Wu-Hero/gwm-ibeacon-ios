@@ -7,26 +7,55 @@ public enum VehicleActionPolicy {
         .unlock, .lock, .find, .openTrunk, .closeTrunk, .enableSentinel, .disableSentinel
     ]
 
-    public static func allowed(_ command: VehicleCommand, in value: WidgetProjection, at date: Date) -> Bool {
+    public static func engineCommand(in value: WidgetProjection?, at date: Date) -> VehicleCommand {
         let now = date.gwmMilliseconds
-        guard value.identity.matches(value.identity), !value.stale,
-              ProjectionBuilder.fresh(value.sampleAtMs, at: now) else { return false }
+        if let target = value?.engineTarget, target.valid(at: now),
+           (value?.engineSampleAtMs ?? 0) <= target.acceptedAtMs {
+            return target.running ? .stopEngine : .startEngine
+        }
+        if value?.engineRunning == true, ProjectionBuilder.fresh(value?.engineSampleAtMs, at: now) { return .stopEngine }
+        return .startEngine
+    }
+
+    public static func hasDirection(for command: VehicleCommand, in value: WidgetProjection?, at date: Date) -> Bool {
+        guard let value, !value.stale, ProjectionBuilder.fresh(value.sampleAtMs, at: date.gwmMilliseconds) else { return false }
+        switch command {
+        case .openTrunk, .closeTrunk:
+            return ProjectionBuilder.fresh(value.trunkSampleAtMs, at: date.gwmMilliseconds)
+                && value.trunkOpen == (command == .closeTrunk)
+        case .enableSentinel, .disableSentinel:
+            return ProjectionBuilder.fresh(value.sentinelSampleAtMs, at: date.gwmMilliseconds)
+                && value.sentinelOn == (command == .disableSentinel)
+        default: return false
+        }
+    }
+
+    /// A missing observation cannot tell us which way to toggle a resource. Explicit
+    /// manual targets can still be submitted under the current session and ledger.
+    public static func allowed(_ command: VehicleCommand, in value: WidgetProjection?, at date: Date,
+                               source: CommandLedgerEntry.Source = .app) -> Bool {
+        let now = date.gwmMilliseconds
+        if let value, !value.identity.matches(value.identity) { return false }
+        if source == .widget {
+            guard widgetCommands.contains(command), let value, !value.stale,
+                  ProjectionBuilder.fresh(value.sampleAtMs, at: now) else { return false }
+        }
         func available(_ control: WidgetProjection.Control?) -> Bool {
             guard let control, control.deadlineMs > now else { return true }
             return ![.pending, .sending, .accepted, .unknown].contains(control.phase)
         }
         switch command {
         case .lock, .unlock:
-            return available(value.doorControl)
+            return available(value?.doorControl)
         case .openTrunk, .closeTrunk:
-            return available(value.trunkControl) && ProjectionBuilder.fresh(value.trunkSampleAtMs, at: now)
-                && value.trunkOpen == (command == .closeTrunk)
+            return available(value?.trunkControl) && hasDirection(for: command, in: value, at: date)
         case .enableSentinel, .disableSentinel:
-            return available(value.sentinelControl) && ProjectionBuilder.fresh(value.sentinelSampleAtMs, at: now)
-                && value.sentinelOn == (command == .disableSentinel)
+            return available(value?.sentinelControl) && hasDirection(for: command, in: value, at: date)
         case let .comfort(action):
             return action.allowed(in: value, at: date)
-        case .find, .startEngine, .stopEngine:
+        case .startEngine, .stopEngine:
+            return engineCommand(in: value, at: date) == command
+        case .find:
             return true
         }
     }
@@ -61,9 +90,16 @@ public enum VehicleActionPolicy {
             guard operation.source == .app, operation.observationBinding != nil else { return false }
         }
         guard let binding = operation.observationBinding else { return true }
-        guard state.refreshFailed != true, let measured = state.observed,
-              binding == observation(operation.command, in: state) else { return false }
-        return allowed(operation.command, in: measured, at: now)
+        guard state.identity == operation.identity, binding == observation(operation.command, in: state) else { return false }
+        if operation.command == .startEngine || operation.command == .stopEngine {
+            let current = ProjectionBuilder.build(state, nowMs: now.gwmMilliseconds)
+            return allowed(operation.command, in: current, at: now, source: operation.source)
+        }
+        // Use the raw measurements here. Including our own pending reservation would
+        // block the handoff. CommandGate holds the same ledger lock for conflicts.
+        var measured = state.observed
+        if state.refreshFailed == true { measured?.stale = true }
+        return allowed(operation.command, in: measured, at: now, source: operation.source)
     }
 }
 
@@ -84,7 +120,8 @@ extension VehicleRuntime {
         let started = clock()
         guard role == .app, canControl, !Task.isCancelled else { return .init(status: .cancelled) }
         let state = try observations.store.load()
-        guard state.identity == owner, let value = ProjectionBuilder.build(state, nowMs: started.gwmMilliseconds),
+        let value = ProjectionBuilder.build(state, nowMs: started.gwmMilliseconds)
+        guard state.identity == owner,
               VehicleActionPolicy.allowed(command, in: value, at: started) else { return .init(status: .cancelled) }
         let operation = try service.operation(command, for: owner, source: .app, started: started,
                                               id: UUID(), binding: VehicleActionPolicy.observation(command, in: state))
@@ -106,7 +143,7 @@ extension VehicleRuntime {
             guard !Task.isCancelled,
                   action.binding == VehicleActionPolicy.card(action.command, id: action.id, in: state),
                   let value = ProjectionBuilder.build(state, nowMs: now.gwmMilliseconds),
-                  VehicleActionPolicy.allowed(action.command, in: value, at: now) else { return nil }
+                  VehicleActionPolicy.allowed(action.command, in: value, at: now, source: .widget) else { return nil }
             var consumed = state.lastWidgetActions ?? [:]
             consumed[action.command.rawValue] = action.id.uuidString
             state.lastWidgetActions = consumed

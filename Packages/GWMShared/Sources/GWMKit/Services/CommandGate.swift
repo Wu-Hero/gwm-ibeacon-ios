@@ -33,6 +33,11 @@ struct CommandGate: Sendable {
             let command = operation.command
             let id = operation.id.uuidString
             guard !ledger.entries.contains(where: { $0.id == id }) else { return .busy }
+            // Engine commands have receipt-only outcomes. Serialize both directions until
+            // settlement, independently of unrelated receipt-only commands such as find.
+            if command == .startEngine || command == .stopEngine {
+                guard !ledger.entries.contains(where: { $0.isEngineOperation && $0.isOpen }) else { return .busy }
+            }
             for resource in command.blockingResources {
                 if ledger.active(resource: resource, nowMs: now.gwmMilliseconds) != nil { return .busy }
             }

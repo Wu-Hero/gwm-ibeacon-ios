@@ -66,7 +66,7 @@ final class CarKeyWidgetTests: XCTestCase {
         let states: [WidgetAvailability] = [.signedOut, .needsVehicle, .noData]
         let failures: [BootstrapFailure] = [
             .configuration, .protectedData, .migrationRequired,
-            .container, .corrupt, .unavailable
+            .container, .noCommonGroup, .corrupt, .unavailable
         ]
         let entries = states.map {
             CarKeyEntry(snapshot: WidgetSnapshot(state: $0), at: now)
@@ -79,6 +79,20 @@ final class CarKeyWidgetTests: XCTestCase {
             }
             XCTAssertTrue(titles.insert(title).inserted)
             XCTAssertFalse(recovery.isEmpty)
+        }
+    }
+
+    func testSharingFailureShowsSigningAdviceOnlyForRealReads() async throws {
+        let provider = CarKeyProvider(read: { _ in throw BootstrapFailure.noCommonGroup })
+        for timeline in [false, true] {
+            let preview = await provider.load(preview: true, timeline: timeline)
+            XCTAssertEqual(try vehicle(preview.current).status, "预览")
+            let plan = await provider.load(preview: false, timeline: timeline)
+            guard case let .notice(title, help) = plan.current.content else { return XCTFail("Expected signing advice") }
+            XCTAssertTrue(title.contains("共同授权"))
+            XCTAssertTrue(help.contains("App Group"))
+            XCTAssertTrue(help.contains("重新签名"))
+            XCTAssertTrue(plan.future.isEmpty)
         }
     }
 

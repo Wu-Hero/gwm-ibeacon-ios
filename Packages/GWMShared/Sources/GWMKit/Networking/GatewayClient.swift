@@ -180,7 +180,7 @@ public struct GatewayClient: Sendable {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         case let .number(number):
-            return String(Int(number))
+            return Int(exactly: number).map { String($0) }
         default:
             return nil
         }

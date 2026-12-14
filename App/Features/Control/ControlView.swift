@@ -1,4 +1,5 @@
 import GWMCore
+import GWMDesign
 import GWMKit
 import SwiftUI
 
@@ -55,9 +56,10 @@ private struct ControlPage: View {
                     } else if let error = model.refreshError {
                         Text(error)
                     } else if screen.projection?.stale != false {
-                        Text("请刷新车况后再操作。")
+                        Text("车况尚未更新。调温、除霜等操作需要最新的空调状态。")
+                            .foregroundStyle(.secondary)
                     }
-                    scenes
+                    TimelineView(.periodic(from: .now, by: 5)) { _ in scenes }
                     if let target = screen.projection?.sentinelControl?.optimisticValue {
                         Text(target ? "哨兵目标为开启，等待车况确认" : "哨兵目标为关闭，等待车况确认")
                     }
@@ -146,27 +148,50 @@ private struct ControlPage: View {
 
     private var scenes: some View {
         let projection = screen.projection
-        let sentinel = ControlRequest.sentinel(projection)
-        let layout = size >= .xxLarge ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
+        let engine = model.engineCommand
+        let sentinel = model.direction(ControlRequest.sentinel(projection))
+        let layout = size >= .xxLarge ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 8))
         return layout {
-            scene(.startEngine, title: "远程启动", icon: "engine.combustion")
-            scene(.stopEngine, title: "远程熄火", icon: "power")
-            scene(sentinel, title: sentinel?.title ?? "哨兵 —", icon: "shield.lefthalf.filled")
-                .accessibilityValue(VehicleText.state(projection?.sentinelOn, yes: "实测已开", no: "实测已关"))
+            scene(engine, title: engine == .stopEngine ? "远程熄火" : "远程启动",
+                  detail: model.engineDetail, active: engine == .stopEngine, engine: true)
+            scene(sentinel, title: "哨兵模式",
+                  detail: sentinel == nil ? (model.checkingDirection ? "刷新中…" : "状态未知 · 点按刷新")
+                      : (sentinel == .disableSentinel ? "已开启 · 点按关闭" : "已关闭 · 点按开启"),
+                  active: projection?.displaySentinelOn() == true, engine: false)
         }
     }
 
-    private func scene(_ command: VehicleCommand?, title: String, icon: String) -> some View {
+    private func scene(_ command: VehicleCommand?, title: String, detail: String,
+                       active: Bool, engine: Bool) -> some View {
         let request = command.map { ControlRequest(command: $0, identity: identity) }
+        let tint = engine ? Color.orange : Color.teal
         return Button {
             if let request { model.request(request) }
+            else { model.refreshDirection(for: identity) }
         } label: {
-            Label(title, systemImage: icon).font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 34)
+            HStack(spacing: 8) {
+                Group {
+                    if engine { Image(systemName: "power").font(.body.bold()) }
+                    else { VehicleGlyph(.sentinel, size: 21) }
+                }
+                .foregroundStyle(active ? Color.white : tint).frame(width: 34, height: 34)
+                .background(active ? tint : tint.opacity(0.13), in: Circle()).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    Text(detail).font(.caption2).foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.leading)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 17))
         }
-        .buttonStyle(.bordered).controlSize(.small)
-        .disabled(request.map { model.allowed($0) } != true)
-        .accessibilityHint(request?.needsConfirmation == true ? "需要再次确认" : "根据哨兵实测状态操作")
+        .buttonStyle(.plain)
+        .disabled(!(request.map { model.allowed($0) } ?? model.canRefreshDirection))
+        .accessibilityIdentifier(engine ? "engine.toggle" : "sentinel.toggle")
+        .accessibilityLabel(title)
+        .accessibilityValue(detail)
+        .accessibilityHint(engine ? "需要再次确认" : (command?.title ?? "仅刷新哨兵状态"))
     }
 
     @ViewBuilder private var feedback: some View {

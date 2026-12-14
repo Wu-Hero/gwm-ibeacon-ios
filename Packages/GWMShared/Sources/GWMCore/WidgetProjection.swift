@@ -45,6 +45,25 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         }
     }
 
+    /// An accepted remote operation can drive a button, never a measured sensor.
+    public struct EngineTarget: Codable, Sendable, Equatable {
+        public let running: Bool
+        public let acceptedAtMs: Int64
+
+        public init(running: Bool, acceptedAtMs: Int64) {
+            self.running = running
+            self.acceptedAtMs = acceptedAtMs
+        }
+
+        public func valid(at nowMs: Int64) -> Bool {
+            acceptedAtMs > 0 && acceptedAtMs <= nowMs && nowMs - acceptedAtMs < 1_800_000
+        }
+    }
+
+    public var engineTarget: EngineTarget?
+    public var engineRunning: Bool?
+    public var engineSampleAtMs: Int64?
+
     public var doorControl: Control?
     public var trunkControl: Control?
     public var sentinelControl: Control?
@@ -64,11 +83,14 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     public var identity: ProjectionIdentity
     public var rangeKm: Int?
     public var evRangeKm: Int?
+    public var fuelRangeKm: Int?
     public var fuelLiters: Double?
     public var batteryPercent: Int?
     public var tireNormal: Bool?
     public var windowsClosed: Bool?
     public var address: String?
+    public static let addressLanguage = "zh-CN"
+    public var addressLocale: String?
     public var locked: Bool?
     public var trunkOpen: Bool?
     public var sentinelOn: Bool?
@@ -98,7 +120,8 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         target: Target? = nil,
         owner: String? = nil,
         stale: Bool = false,
-        comfort: VehicleComfort? = nil
+        comfort: VehicleComfort? = nil,
+        fuelRangeKm: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.version = version
@@ -108,6 +131,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         self.identity = identity
         self.rangeKm = rangeKm
         self.evRangeKm = evRangeKm
+        self.fuelRangeKm = fuelRangeKm
         self.fuelLiters = fuelLiters
         self.batteryPercent = batteryPercent
         self.tireNormal = tireNormal

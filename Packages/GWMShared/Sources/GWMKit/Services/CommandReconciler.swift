@@ -85,6 +85,8 @@ struct CommandReconciler: Sendable {
         let vin: String
         let entries: [CommandLedgerEntry]
         let timeout: TimeInterval
+        let previousSample: Int64?
+        let platform: StatusDiagnostics.Platform
     }
 
     private enum Admission {
@@ -95,6 +97,14 @@ struct CommandReconciler: Sendable {
 
     /// Normal refresh and due confirmations share one in-flight GET across both processes.
     func read(identity: ProjectionIdentity, foreground: Bool = false) async throws -> WidgetProjection? {
+        let result = try await readStatus(identity: identity, trigger: foreground ? .manual : nil)
+        if foreground, let failure = result.failure { throw failure }
+        return result.projection
+    }
+
+    func readStatus(identity: ProjectionIdentity, trigger: StatusTrigger?,
+                    previous: StatusReport? = nil) async throws -> StatusReadResult {
+        let foreground = trigger != nil
         try Task.checkCancellation()
         let instant = clock()
         let now = instant.gwmMilliseconds
@@ -122,38 +132,55 @@ struct CommandReconciler: Sendable {
             let lease = StatusReadLease(id: UUID(), expiresAtMs: now + budget)
             state.lastRead = lease
             return .owner(Readback(lease: lease, headers: SessionHeaders(accessToken: session.accessToken, vin: vin),
-                                   vin: vin, entries: due, timeout: TimeInterval(budget) / 1000))
+                                   vin: vin, entries: due, timeout: TimeInterval(budget) / 1000,
+                                   previousSample: state.observed?.sampleAtMs, platform: .init(state.summary)))
         }
         switch claim {
-        case .cached: return cached
-        case let .join(lease): return try await joinedResult(for: lease, identity: identity)
+        case .cached: return .init(projection: cached)
+        case let .join(lease): return .init(projection: try await joinedResult(for: lease, identity: identity))
         case let .owner(read):
             for entry in read.entries { ledger.log(entry, event: .readStarted, nowMs: now) }
             let service = VehicleStatusService(gateway: gateway, policy: .init(maxAttempts: 1))
-            let sample: VehicleSnapshot
+            let sample: VehicleSnapshot?
+            let report: StatusReport
+            let failure: (any Error)?
             do {
                 let result = try await service.fetchStatus(vin: read.vin, session: read.headers, timeout: read.timeout)
-                guard let snapshot = result.snapshot, let stamp = snapshot.capturedAtMs,
-                      stamp > 0, stamp <= clock().gwmMilliseconds else { throw VehicleServiceFailure.invalidStatus }
-                sample = snapshot
+                sample = result.snapshot
+                report = StatusReport(result, previous: read.previousSample, platform: read.platform,
+                                      nowMs: clock().gwmMilliseconds)
+                failure = nil
             } catch {
-                let failure = error
+                sample = nil
+                report = StatusReport(error: error, platform: read.platform)
+                failure = error
+            }
+            guard let sample, !report.details.outcome.isFailure else {
                 let end = clock().gwmMilliseconds
-                let (_, fallback) = try ledger.updateAndProject(identity: identity, nowMs: end) { state, _ in
-                    guard state.lastRead == read.lease else { return }
+                let (owned, fallback) = try ledger.updateAndProject(identity: identity, nowMs: end) { state, _ in
+                    guard state.lastRead == read.lease else { return false }
                     state.lastRead = nil
                     if !Task.isCancelled { state.refreshFailed = true }
+                    return true
                 }
-                for entry in read.entries { ledger.log(entry, event: .readFailed, nowMs: end) }
+                // Due confirmations already have one event per operation. Do not add a second event for them.
+                for entry in read.entries {
+                    ledger.log(entry, event: .readFailed, nowMs: end, status: foreground ? nil : report)
+                }
                 try Task.checkCancellation()
-                if foreground { throw failure }
-                return fallback
+                if owned, let trigger { ledger.log(report, trigger: trigger, nowMs: end) }
+                return .init(projection: fallback, report: report, failure: failure ?? VehicleServiceFailure.invalidStatus)
             }
-            for entry in read.entries { ledger.log(entry, event: .readReturned, nowMs: clock().gwmMilliseconds) }
+            for entry in read.entries {
+                ledger.log(entry, event: .readReturned, nowMs: clock().gwmMilliseconds, status: foreground ? nil : report)
+            }
             // Persist returned evidence even if the system cancelled the extension meanwhile.
             let projection = try observe(sample, identity: identity, lease: read.lease)
+            if let trigger, report.shouldRecord(trigger: trigger, previous: previous) {
+                ledger.log(report, trigger: trigger, nowMs: clock().gwmMilliseconds)
+            }
             try Task.checkCancellation()
-            return projection
+            return .init(projection: projection, report: report)
         }
     }
 

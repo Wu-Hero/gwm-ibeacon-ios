@@ -25,6 +25,8 @@ struct AppServices {
     var manualRefresh: @MainActor () async -> Void
     var geocode: @MainActor (VehiclePlace) async throws -> String?
     var saveAddress: @MainActor (String, VehiclePlace) async throws -> Void
+    var parkingInfo: @MainActor (ProjectionIdentity) async throws -> ParkingInfo
+    var parkingImage: @MainActor (ParkingPhoto) async throws -> Data = { try await $0.imageData() }
     var runtime: VehicleRuntime?
     var loginIssue: String?
     var isStandalone = false
@@ -69,6 +71,7 @@ struct AppServices {
                     text, for: place.identity, latitude: place.latitude, longitude: place.longitude
                 )
             },
+            parkingInfo: { try await online().service.parkingInfo(for: $0) },
             runtime: runtime, loginIssue: access.loginIssue, isStandalone: access.isStandalone,
             canQuery: runtime != nil
         )
@@ -89,6 +92,9 @@ struct WidgetContent: Equatable {
         // App-only sensors update frequently and are not rendered by the card.
         value?.comfort = nil
         value?.comfortControls = nil
+        value?.engineTarget = nil
+        value?.engineRunning = nil
+        value?.engineSampleAtMs = nil
         value?.lockSampleAtMs = screen?.projection?.lockSampleAtMs.map { $0 / 60_000 }
         value?.trunkSampleAtMs = screen?.projection?.trunkSampleAtMs.map { $0 / 60_000 }
         value?.sentinelSampleAtMs = screen?.projection?.sentinelSampleAtMs.map { $0 / 60_000 }

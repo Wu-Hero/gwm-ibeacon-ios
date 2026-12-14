@@ -33,12 +33,19 @@ extension ComfortCommand {
         }
     }
 
-    func allowed(in value: WidgetProjection, at date: Date) -> Bool {
+    func allowed(in value: WidgetProjection?, at date: Date) -> Bool {
         let now = date.gwmMilliseconds
-        guard blockingResources.allSatisfy({ (value.comfortControls?[$0]?.deadlineMs ?? 0) <= now }) else {
+        guard blockingResources.allSatisfy({ (value?.comfortControls?[$0]?.deadlineMs ?? 0) <= now }) else {
             return false
         }
         let measured = VehicleActionPolicy.measuredComfort(in: value, at: date)
+        let current = value?.stale == false && ProjectionBuilder.fresh(value?.sampleAtMs, at: now)
+        if !current {
+            switch self {
+            case .seat, .windows: return true
+            default: return false
+            }
+        }
         let airOn = measured[.airConditioner] == true
         guard !requiresAir || airOn else { return false }
         switch self {

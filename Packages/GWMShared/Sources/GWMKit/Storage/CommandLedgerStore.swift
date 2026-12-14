@@ -55,13 +55,33 @@ public struct CommandLedger: Codable, Sendable, Equatable {
         entries.last { $0.resource == resource && $0.isOpen && ($0.deadlineMs ?? 0) > nowMs }
     }
 
+    var acceptedEngine: CommandLedgerEntry? {
+        entries.last { $0.isEngineOperation && $0.phase == .accepted && $0.source == .app && $0.identity == identity }
+    }
+
     mutating func trim(nowMs: Int64) {
         let cutoff = entries.count - 50
         guard cutoff > 0 else { return }
         // Also keep recent tombstones until their originating operation can no longer be admitted.
-        entries = entries.enumerated().compactMap { index, entry in
-            index >= cutoff || entry.isOpen || (entry.deadlineMs ?? 0) > nowMs ? entry : nil
+        let keepEngine = acceptedEngine.flatMap { entry in
+            entry.engineTarget(at: nowMs) == nil ? nil : entry.id
         }
+        entries = entries.enumerated().compactMap { index, entry in
+            index >= cutoff || entry.id == keepEngine || entry.isOpen || (entry.deadlineMs ?? 0) > nowMs ? entry : nil
+        }
+    }
+}
+
+extension CommandLedgerEntry {
+    var isEngineOperation: Bool {
+        command == VehicleCommand.startEngine.rawValue || command == VehicleCommand.stopEngine.rawValue
+    }
+
+    func engineTarget(at nowMs: Int64) -> WidgetProjection.EngineTarget? {
+        guard let receiptAtMs, let sentAtMs, sentAtMs <= receiptAtMs else { return nil }
+        let target = WidgetProjection.EngineTarget(running: command == VehicleCommand.startEngine.rawValue,
+                                                   acceptedAtMs: receiptAtMs)
+        return target.valid(at: nowMs) ? target : nil
     }
 }
 

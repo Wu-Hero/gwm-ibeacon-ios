@@ -86,11 +86,15 @@ final class ComfortCommandTests: XCTestCase {
     }
 
     func testOnlySupportedWindowDirectionsAndExactlyRequestedFields() throws {
-        XCTAssertEqual(WindowAction.allCases.count, 8)
+        XCTAssertEqual(WindowAction.allCases.count, 6)
+        XCTAssertNil(VehicleCommand(rawValue: "comfort.windows.closeRightFront"))
+        XCTAssertNil(VehicleCommand(rawValue: "comfort.windows.closeLeftBack"))
+        for key in ["rightFrontWindow", "leftBackWindow"] {
+            let legacy = try JSONDecoder().decode(CommandLedgerEntry.Resource.self, from: JSONEncoder().encode(key))
+            XCTAssertEqual(legacy.rawValue, key)
+        }
         try check(.windows(.closeLeftFront), #"{"0x08":{"window":{"leftFront":0}}}"#)
         try check(.windows(.closeRightBack), #"{"0x08":{"window":{"rightBack":0}}}"#)
-        try check(.windows(.closeLeftBack), #"{"0x08":{"window":{"leftBack":0}}}"#)
-        try check(.windows(.closeRightFront), #"{"0x08":{"window":{"rightFront":0}}}"#)
         try check(.windows(.ventLeftFront), #"{"0x08":{"window":{"leftFront":4}}}"#)
         try check(.windows(.ventRightBack), #"{"0x08":{"window":{"rightBack":4}}}"#)
         try check(.windows(.ventPair), #"{"0x08":{"window":{"leftFront":4,"rightBack":4}}}"#)

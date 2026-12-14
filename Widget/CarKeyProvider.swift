@@ -6,7 +6,7 @@ import WidgetKit
 struct CarKeyProvider: TimelineProvider, Sendable {
     var read: @Sendable (Bool) async throws -> WidgetSnapshot = { allowDueReadback in
         let runtime = try await AppBootstrap.live(.widget)
-        return try await runtime.widgetSnapshot(allowDueReadback: allowDueReadback)
+        return try await runtime.readForWidgetProvider(allowDueReadback: allowDueReadback)
     }
 
     func placeholder(in context: Context) -> CarKeyEntry { .preview(at: .now) }
@@ -119,6 +119,7 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
         case .protectedData: .notice("设备保护中", "请解锁设备后查看车况")
         case .migrationRequired: .notice("车辆数据待迁移", "打开 App 完成数据迁移")
         case .container: .notice("共享空间不可用", "打开 App 检查共享配置")
+        case .noCommonGroup: .notice("无法确认共同授权", "请为 App 和小组件配置同一 App Group 后重新签名")
         case .corrupt: .notice("车辆数据损坏", "打开 App 恢复车辆数据")
         case .unavailable, nil: .notice("车况暂不可用", "打开 App 检查并刷新车况")
         }
@@ -130,7 +131,8 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
         let sample = WidgetProjection(
             version: 0, sampleAtMs: time, generatedAtMs: time, identity: .init(vin: nil, ssoId: nil),
             rangeKm: 262, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, tireNormal: true,
-            windowsClosed: true, address: "示例公园停车场", locked: true, trunkOpen: false, sentinelOn: true
+            windowsClosed: true, address: "示例公园停车场", locked: true, trunkOpen: false, sentinelOn: true,
+            fuelRangeKm: 136
         )
         return Self(date: date, content: .vehicle(CarKeyVehicle(
             modelName: "WEY 蓝山", status: "预览", projection: sample,
@@ -148,6 +150,7 @@ struct CarKeyVehicle: Sendable, Equatable {
     let artwork: Data?
     let rangeKm: Int?
     let evRangeKm: Int?
+    let fuelRangeKm: Int?
     let batteryPercent: Int?
     let fuelLiters: Double?
     let tireNormal: Bool?
@@ -166,6 +169,7 @@ struct CarKeyVehicle: Sendable, Equatable {
         self.artwork = artwork
         rangeKm = projection.rangeKm
         evRangeKm = projection.evRangeKm
+        fuelRangeKm = projection.fuelRangeKm
         batteryPercent = projection.batteryPercent
         fuelLiters = projection.fuelLiters
         tireNormal = projection.tireNormal

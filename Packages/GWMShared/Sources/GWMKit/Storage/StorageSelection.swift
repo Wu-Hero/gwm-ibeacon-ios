@@ -11,14 +11,15 @@ enum StorageSelection {
 
     static func resolve(
         _ role: AppBootstrap.Role, group: String, protectedDataAvailable: Bool,
-        privateRoot: URL, resolveGroup: (String) throws -> StorageLayout = StorageLayout.appGroup
+        privateRoot: URL, onTransfer: (() -> Void)? = nil,
+        resolveGroup: (String) throws -> StorageLayout = StorageLayout.appGroup
     ) throws -> StorageLayout {
         guard protectedDataAvailable else { throw StorageError.protectedData }
         let shared: StorageLayout
         do {
             shared = try resolveGroup(group)
-        } catch StorageError.missingContainer where role == .app {
-            let local = StorageLayout(root: privateRoot, isStandalone: true)
+        } catch let error as StorageError where role == .app && (error == .missingContainer || error == .noCommonGroup) {
+            let local = StorageLayout(root: privateRoot, location: error == .noCommonGroup ? .noCommonGroup : .standalone)
             try AtomicJSONStore(layout: local).exclusively { files in
                 guard try files.load(Bool.self, from: retired) == nil,
                       try files.load(Bool.self, from: pending) == nil else {
@@ -27,9 +28,12 @@ enum StorageSelection {
             }
             return local
         }
+        guard !shared.isStandalone else { throw StorageError.missingContainer }
         if role == .app {
             let local = StorageLayout(root: privateRoot, isStandalone: true)
-            try transfer(from: AtomicJSONStore(layout: local), to: AtomicJSONStore(layout: shared))
+            if try transfer(from: AtomicJSONStore(layout: local), to: AtomicJSONStore(layout: shared)) {
+                onTransfer?()
+            }
         }
         return shared
     }
@@ -66,15 +70,16 @@ enum StorageSelection {
 
     /// Private lock, then shared lock. Both stores are fenced while copying.
     /// Publishing the session last also protects readers of the older format.
-    static func transfer(from source: AtomicJSONStore, to target: AtomicJSONStore) throws {
+    @discardableResult
+    static func transfer(from source: AtomicJSONStore, to target: AtomicJSONStore) throws -> Bool {
         guard source.layout.root.standardizedFileURL != target.layout.root.standardizedFileURL else {
             throw BootstrapFailure.corrupt
         }
-        try source.exclusively { local in
+        return try source.exclusively { local in
             try target.exclusively { shared in
                 if try local.load(Bool.self, from: retired) == true {
                     try finish(local, shared)
-                    return
+                    return true
                 }
                 let original = try Archive(local)
                 let inProgress = try shared.load(Bool.self, from: pending) != nil
@@ -82,7 +87,7 @@ enum StorageSelection {
                     guard !inProgress, try local.load(Bool.self, from: pending) == nil else {
                         throw StorageError.migrationRequired
                     }
-                    return
+                    return false
                 }
                 if !inProgress { try shared.save(true, to: pending) }
                 try local.save(true, to: pending)
@@ -95,6 +100,7 @@ enum StorageSelection {
                       destination.state == nil || destination.state == original.state else { throw BootstrapFailure.corrupt }
 
                 for name in auxiliary { try copyDirectory(name, from: local, to: shared) }
+                try shared.remove(WidgetReadReceipt.file)
                 if let id = original.installationID { try shared.save(id, to: installation) }
                 if let state = original.state { try shared.save(state, to: CommandLedgerStore.fileName) }
                 if let session = original.session { try shared.save(session, to: SessionStore.fileName) }
@@ -102,6 +108,7 @@ enum StorageSelection {
                 try shared.remove(ProjectionStore.fileName)
                 try local.save(true, to: retired)
                 try finish(local, shared)
+                return true
             }
         }
     }

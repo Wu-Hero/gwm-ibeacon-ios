@@ -26,16 +26,14 @@ public enum DefrostSide: String, CaseIterable, Sendable {
     public var otherSensor: ClimateSwitch { self == .front ? .rearDefrost : .frontDefrost }
 }
 
-/// The protocol only verifies venting the front left and rear right windows.
+/// Only the diagonal pair is remotely controllable. Four-window sensors remain readable.
 public enum WindowAction: String, CaseIterable, Sendable {
-    case closeLeftFront, closeRightFront, closeLeftBack, closeRightBack, closePair
+    case closeLeftFront, closeRightBack, closePair
     case ventLeftFront, ventRightBack, ventPair
 
     public var corners: [VehicleCorner] {
         switch self {
         case .closeLeftFront, .ventLeftFront: [.leftFront]
-        case .closeRightFront: [.rightFront]
-        case .closeLeftBack: [.leftBack]
         case .closeRightBack, .ventRightBack: [.rightBack]
         case .closePair, .ventPair: [.leftFront, .rightBack]
         }
@@ -117,8 +115,6 @@ public enum ComfortCommand: Hashable, Sendable, CaseIterable {
         case let .windows(action):
             switch action {
             case .closeLeftFront, .ventLeftFront: .leftFrontWindow
-            case .closeRightFront: .rightFrontWindow
-            case .closeLeftBack: .leftBackWindow
             case .closeRightBack, .ventRightBack: .rightBackWindow
             case .closePair, .ventPair: .windowPair
             }

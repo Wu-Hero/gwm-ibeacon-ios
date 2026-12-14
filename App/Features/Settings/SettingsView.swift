@@ -81,8 +81,8 @@ struct SettingsView: View {
     }
 
     private var widgetStatus: String {
-        guard let projection = screen.projection, projection.sampleAtMs != nil else { return "尚无数据" }
-        return projection.stale ? "已过期" : "已保存"
+        guard let projection = screen.projection, projection.sampleAtMs != nil else { return "本机暂无车况 · 查看共享状态" }
+        return projection.stale ? "本机车况已过期 · 查看共享状态" : "本机车况已保存 · 查看共享状态"
     }
 }
 

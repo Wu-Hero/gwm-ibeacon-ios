@@ -6,6 +6,7 @@ import UIKit
 public struct VehicleWidgetCard<Controls: View>: View {
     private let rangeKm: Int?
     private let evRangeKm: Int?
+    private let fuelRangeKm: Int?
     private let batteryPercent: Int?
     private let fuelLiters: Double?
     private let tireNormal: Bool?
@@ -19,11 +20,12 @@ public struct VehicleWidgetCard<Controls: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.redactionReasons) private var redaction
 
-    public init(rangeKm: Int?, evRangeKm: Int?, batteryPercent: Int?, fuelLiters: Double?,
+    public init(rangeKm: Int?, evRangeKm: Int?, fuelRangeKm: Int?, batteryPercent: Int?, fuelLiters: Double?,
                 tireNormal: Bool?, windowsClosed: Bool?, address: String?, sampledAt: Date?,
                 modelName: String?, status: String?, artwork: Data?, @ViewBuilder controls: () -> Controls) {
         self.rangeKm = rangeKm
         self.evRangeKm = evRangeKm
+        self.fuelRangeKm = fuelRangeKm
         self.batteryPercent = batteryPercent
         self.fuelLiters = fuelLiters
         self.tireNormal = tireNormal
@@ -74,8 +76,8 @@ public struct VehicleWidgetCard<Controls: View>: View {
     }
 
     private func metrics(height: CGFloat) -> some View {
-        let distance = (rangeKm ?? evRangeKm).map { String($0) } ?? "—"
-        let title = rangeKm == nil ? "纯电续航" : "可续航"
+        let distance = (rangeKm ?? evRangeKm ?? fuelRangeKm).map { String($0) } ?? "—"
+        let title = rangeKm != nil ? "可续航" : (evRangeKm != nil ? "纯电续航" : (fuelRangeKm != nil ? "燃油续航" : "可续航"))
         let fuel = fuelLiters.map { $0.formatted(.number.precision(.fractionLength(0...1))) + " L" } ?? "—"
         let battery = batteryPercent.map { "\($0)%" } ?? "—"
         return VStack(alignment: .leading, spacing: 1) {
@@ -85,16 +87,12 @@ public struct VehicleWidgetCard<Controls: View>: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(title) \(distance) 公里")
-            HStack(spacing: 9) {
-                Text("油 \(fuel)").accessibilityLabel("油量 \(fuel)")
-                if rangeKm != nil, let evRangeKm {
-                    Text("电 \(evRangeKm) km").accessibilityLabel("纯电续航 \(evRangeKm) 公里")
-                    Text(battery).accessibilityLabel("电量 \(battery)")
-                } else {
-                    Text("电 \(battery)").accessibilityLabel("电量 \(battery)")
-                }
+            HStack(spacing: 7) {
+                Text("电 \(evRangeKm.map { String($0) } ?? "—") km · \(battery)")
+                Text("油 \(fuelRangeKm.map { String($0) } ?? "—") km · \(fuel)")
             }
-            .font(.caption.weight(.medium))
+            .font(.caption2.weight(.medium)).minimumScaleFactor(0.67)
+            .accessibilityElement(children: .combine)
             HStack(spacing: 5) {
                 badge(tireNormal.map { $0 ? "胎压 正常" : "胎压 异常" } ?? "胎压 —", state: tireNormal)
                 badge(windowsClosed.map { $0 ? "车窗 已关" : "车窗 未关" } ?? "车窗 —", state: windowsClosed)

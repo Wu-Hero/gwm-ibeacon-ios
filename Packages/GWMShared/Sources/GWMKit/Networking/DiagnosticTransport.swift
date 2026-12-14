@@ -19,11 +19,14 @@ struct DiagnosticTransport: HTTPTransporting {
         defer {
             let end = clock()
             let duration = max(0, end.timeIntervalSince(start))
-            let event = DiagnosticEvent(
+            var event = DiagnosticEvent(
                 ts: end.gwmMilliseconds, kind: "network", http: status,
                 latencyMs: Int((min(duration, 86_400) * 1_000).rounded()),
                 outcome: status.map { (200..<300).contains($0) ? "ok" : "httpError" } ?? "transportError"
             )
+            if request.httpMethod == "GET", request.url?.lastPathComponent == DiagnosticInterface.getLastStatus.rawValue {
+                event.interface = .getLastStatus
+            }
             try? DiagnosticsLog(layout: layout, now: { end }).append(event)
         }
         let response = try await base.send(request)

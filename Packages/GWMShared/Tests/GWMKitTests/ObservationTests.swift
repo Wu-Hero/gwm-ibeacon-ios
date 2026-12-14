@@ -114,6 +114,135 @@ final class ObservationTests: ServiceTestCase {
         await poller.manualRefresh()
         let count = await mock.count()
         XCTAssertEqual(count, 2)
+        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
+        let events = try diagnosticEvents(log.export())
+        XCTAssertEqual(events.map(\.source), ["initial", "manual"])
+        XCTAssertEqual(events.compactMap { $0.status?.outcome }, [.partial, .repeated])
+    }
+
+    func testStatusSamplesKeepTheLatestTrustedMeasurementsAndTheirTimes() async throws {
+        let identity = try XCTUnwrap(store.load()?.vehicleIdentity)
+        let cases: [(String, StatusDiagnostics.Outcome)] = [
+            (#"{"acquisitionTime":1759992800000,"powerBatteryPercent":40}"#, .stale),
+            (#"{"acquisitionTime":1759999999000,"powerBatteryPercent":50}"#, .partial),
+            (#"{"acquisitionTime":1759999999000,"powerBatteryPercent":2}"#, .repeated),
+            (#"{"acquisitionTime":1759999998000,"powerBatteryPercent":3}"#, .older),
+            (#"{"powerBatteryPercent":4}"#, .missingTime),
+            (#"{"acquisitionTime":1760000001000,"powerBatteryPercent":5}"#, .future),
+            ("null", .missingStatus),
+            (#"{"acquisitionTime":1760000000000}"#, .missingStatus),
+            (#"{"acquisitionTime":1760000000000,"mainDrveDoorLockSts":0}"#, .partial)
+        ]
+        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
+        var previous: StatusReport?
+        for (payload, expected) in cases {
+            let mock = MockTransport { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(request.url?.lastPathComponent, "getLastStatus")
+                return (200, #"{"code":0,"data":\#(payload)}"#)
+            }
+            let result = try await makeService(mock).refreshStatus(for: identity, trigger: .automatic, previous: previous)
+            previous = result.report
+            XCTAssertEqual(result.report?.details.outcome, expected)
+            let saved = try ledger.load()
+            XCTAssertNil(saved.lastRead)
+            if [.missingTime, .future, .missingStatus].contains(expected) {
+                XCTAssertEqual(result.failure as? VehicleServiceFailure, .invalidStatus)
+                XCTAssertEqual(saved.refreshFailed, true)
+                XCTAssertEqual(saved.snapshot?.capturedAtMs, base - 1_000)
+            } else {
+                XCTAssertNoThrow(try result.value())
+                XCTAssertNotEqual(saved.refreshFailed, true)
+            }
+            if expected == .stale {
+                XCTAssertEqual(result.projection?.stale, true)
+                XCTAssertEqual(result.report?.details.age, .hourOrMore)
+                XCTAssertEqual(saved.snapshot?.capturedAtMs, base - 7_200_000)
+            } else {
+                XCTAssertEqual(saved.snapshot?.batteryPercent, 50)
+                XCTAssertEqual(saved.snapshot?.sampleTimesMs?["charge"], base - 1_000)
+            }
+            let calls = await mock.count()
+            XCTAssertEqual(calls, 1)
+        }
+        let events = try diagnosticEvents(log.export())
+        XCTAssertEqual(events.compactMap { $0.status?.outcome }, cases.map { $0.1 })
+        XCTAssertEqual(events.compactMap(\.changed), [true, true, false, false, false, false, false, false, true])
+        XCTAssertEqual(events.last?.status?.present, [.lock])
+        XCTAssertEqual(try ledger.load().snapshot?.capturedAtMs, base)
+    }
+
+    func testUnchangedAutomaticReadsAreQuietUntilAgeChangesOrManualRefresh() async throws {
+        let identity = try XCTUnwrap(store.load()?.vehicleIdentity)
+        let mock = MockTransport { _ in
+            (200, #"{"code":0,"data":{"acquisitionTime":1760000000000,"mileage":35017}}"#)
+        }
+        let clock = TestClock()
+        let service = try makeService(mock, clock: { clock.now })
+        var previous: StatusReport?
+        let triggers: [StatusTrigger] = [.initial, .automatic, .automatic, .manual, .automatic, .automatic]
+        for (index, trigger) in triggers.enumerated() {
+            if index == 4 { clock.advance(300) }
+            let result = try await service.refreshStatus(for: identity, trigger: trigger, previous: previous)
+            previous = result.report
+            let projection = try result.value()
+            XCTAssertEqual(projection.sampleAtMs, base)
+            XCTAssertEqual(projection.stale, index >= 4)
+        }
+        let events = try diagnosticEvents(DiagnosticsLog(layout: layout, now: { clock.now }).export())
+        XCTAssertEqual(events.map(\.source), ["initial", "automatic", "manual", "automatic"])
+        XCTAssertEqual(events.last?.status?.age, .fiveToSixtyMinutes)
+        let calls = await mock.count("getLastStatus")
+        let commands = await mock.count("sendCmd")
+        XCTAssertEqual(calls, triggers.count)
+        XCTAssertEqual(commands, 0)
+    }
+
+    func testPollerSeparatesBusinessSessionRateLimitAndInvalidTimeFailures() async throws {
+        let identity = try XCTUnwrap(store.load()?.vehicleIdentity)
+        let cases: [(Int, String, String)] = [
+            (200, #"{"code":"999999","message":"private-reason"}"#, "拒绝"),
+            (401, "private-session", "会话"),
+            (429, "private-rate", "频繁"),
+            (200, #"{"code":0,"data":{"mileage":1}}"#, "缺少"),
+            (200, #"{"code":0,"data":{"acquisitionTime":1760000001000,"mileage":2}}"#, "晚于")
+        ]
+        for (http, body, explanation) in cases {
+            let sleeping = TestLatch()
+            let mock = MockTransport { _ in (http, body) }
+            let poller = PollingCoordinator(service: try makeService(mock), observations: observer) { seconds in
+                XCTAssertEqual(seconds, http == 429 ? 2 : 1)
+                await sleeping.signal()
+                try await Task.sleep(for: .seconds(20))
+            }
+            await poller.start(for: identity, lowPower: { false }) { event in
+                guard case let .failed(message) = event else { return XCTFail("Expected failure") }
+                XCTAssertTrue(message.contains(explanation))
+                XCTAssertFalse(message.contains("private-"))
+            }
+            await sleeping.wait()
+            await poller.stop()
+            let calls = await mock.count()
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
+    func testBlockedRenewalClassifiesAuthorizationWithoutSendingARequest() async throws {
+        var session = Fixture.session()
+        session.accessTokenExpiresAt = base / 1000 - 1
+        session.accessRefreshBlockedUntilMs = base + 60_000
+        try store.seed(session)
+        let mock = MockTransport { _ in XCTFail("Unexpected request"); return (500, "") }
+        do {
+            _ = try await makeService(mock).refresh()
+            XCTFail("Expected blocked authorization")
+        } catch VehicleServiceFailure.renewalBlocked { }
+        let report = try DiagnosticsLog(layout: layout, now: { Fixture.now }).report()
+        XCTAssertEqual(report.latestStatus?.interface, .statusAuthorization)
+        XCTAssertEqual(report.latestStatus?.status?.outcome, .authorizationFailed)
+        XCTAssertEqual(report.attempts, 0)
+        let count = await mock.count()
+        XCTAssertEqual(count, 0)
     }
 
     func testPartialTireIndicatorCannotClaimAllNormal() {

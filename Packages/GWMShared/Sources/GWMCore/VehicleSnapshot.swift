@@ -42,6 +42,20 @@ public struct VehicleSnapshot: Codable, Sendable, Equatable {
     /// Vehicle sample time for each retained reading, never the HTTP completion time.
     public var sampleTimesMs: [String: Int64]?
     public var evRangeKm: Int?
+    public var fuelRangeKm: Int?
+    public var fuelMileageKm: Int?
+    public var engineRunning: Bool?
+    public var gpsEnabled: Bool?
+
+    /// Grouped readings kept from different samples must never be added together.
+    public var totalRangeKm: Int? {
+        guard let evRangeKm, let fuelRangeKm, (0...10_000).contains(evRangeKm),
+              (0...10_000).contains(fuelRangeKm), let capturedAtMs, capturedAtMs > 0 else { return nil }
+        if let times = sampleTimesMs {
+            guard times["range"] == capturedAtMs, times["fuelRange"] == capturedAtMs else { return nil }
+        }
+        return evRangeKm + fuelRangeKm
+    }
     public var fuelLiters: Double?
     public var batteryPercent: Int?
     public var cabinTemperatureC: Double?
@@ -70,11 +84,19 @@ public struct VehicleSnapshot: Codable, Sendable, Equatable {
         tires: TireReadings? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
-        comfort: VehicleComfort? = nil
+        comfort: VehicleComfort? = nil,
+        fuelRangeKm: Int? = nil,
+        fuelMileageKm: Int? = nil,
+        engineRunning: Bool? = nil,
+        gpsEnabled: Bool? = nil
     ) {
         self.capturedAtMs = capturedAtMs
         self.mileageKm = mileageKm
         self.evRangeKm = evRangeKm
+        self.fuelRangeKm = fuelRangeKm
+        self.fuelMileageKm = fuelMileageKm
+        self.engineRunning = engineRunning
+        self.gpsEnabled = gpsEnabled
         self.fuelLiters = fuelLiters
         self.batteryPercent = batteryPercent
         self.cabinTemperatureC = cabinTemperatureC

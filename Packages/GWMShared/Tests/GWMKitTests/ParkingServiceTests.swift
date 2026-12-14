@@ -4,6 +4,21 @@ import XCTest
 @testable import GWMKit
 
 final class ParkingServiceTests: ServiceTestCase {
+    func testParkingLotKeepsFormattingAndIsIndependentOfPhotos() throws {
+        for raw in ["", "  ", "NULL", "(null)", "--", "—", "N/A", "暂无车位号"] {
+            let info = try ParkingService.parse(.object([
+                "parkingLot": .string(raw), "images": .array([.string("https://example.invalid/photo")])
+            ]), vin: Fixture.vin)
+            XCTAssertNil(info.parkingLot)
+            XCTAssertEqual(info.images.count, 1)
+        }
+        for text in ["0012", "B2-A-0150", "车位 A-0150", String(repeating: "车库", count: 35) + "-0123"] {
+            let info = try ParkingService.parse(.object(["parkingLot": .string(" \(text)\n")]), vin: Fixture.vin)
+            XCTAssertEqual(info.parkingLot, text)
+            XCTAssertTrue(info.images.isEmpty)
+        }
+    }
+
     func testOnDemandAuthenticatedGETWithoutControlCredential() async throws {
         let session = Fixture.session()
         try store.seed(session)

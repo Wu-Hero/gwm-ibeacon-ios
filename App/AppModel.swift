@@ -28,7 +28,10 @@ final class AppModel {
     private(set) var sending: VehicleCommand?
     private(set) var confirmation: ControlRequest?
     private(set) var receipt: String?
+    @ObservationIgnored private var receiptID: String?
+    private(set) var checkingDirection = false
     private(set) var imageRevision = 0
+    let parking = VehicleParking()
 
     private let bootstrap: @MainActor () async throws -> AppServices
     private let widgets: WidgetUpdates
@@ -117,6 +120,7 @@ final class AppModel {
     func selectTab(_ value: AppTab) {
         guard tab != value else { return }
         tab = value
+        checkingDirection = false
         confirmation = nil
         updatePolling()
     }
@@ -267,18 +271,21 @@ final class AppModel {
             if session == nextSession, let next, let screen, next.revision < screen.revision { return }
         }
         if session != nextSession {
+            parking.reset()
             tab = .vehicle
             imageRevision &+= 1
             choices = nil
             choosingVehicle = false
             refreshError = nil
             receipt = nil
+            receiptID = nil
             accountError = nil
             cooldown = CodeCooldown()
             addresses.stop(clearCache: true)
         }
         prepared = true
         screen = next
+        updateFeedback()
         if !isStandalone { widgets.observe(next, force: forceWidget) }
     }
 
@@ -297,6 +304,8 @@ final class AppModel {
         commandTask = nil
         sending = nil
         confirmation = nil
+        parking.cancel()
+        checkingDirection = false
         addresses.stop()
         if let services { polling.stop(services) }
     }
@@ -324,6 +333,7 @@ final class AppModel {
         let ticket = generation
         polling.start(identity, services: services) { [weak self] event in
             guard let self, valid(ticket), self.identity == identity else { return }
+            checkingDirection = false
             switch event {
             case let .updated(next):
                 guard accept(next, for: identity) else { return }
@@ -339,6 +349,32 @@ final class AppModel {
         guard available, let services else { return }
         guard canQuery else { refreshError = "当前仅能查看缓存，未配置车辆查询服务。"; return }
         polling.requestRefresh(services)
+        if let identity { loadParking(for: identity, force: true) }
+    }
+
+    var canRefreshDirection: Bool {
+        available && canControl && canQuery && !choosingVehicle && tab != .settings && !checkingDirection && sending == nil
+    }
+
+    func refreshDirection(for owner: ProjectionIdentity) {
+        guard let services, owner == identity, canRefreshDirection else { return }
+        checkingDirection = true
+        polling.requestRefresh(services)
+    }
+
+    func loadParking(for owner: ProjectionIdentity, force: Bool = false) {
+        guard available, tab == .vehicle, identity == owner, !choosingVehicle, let services else { return }
+        parking.load(owner: owner, now: now, force: force, fetch: services.parkingInfo)
+    }
+
+    func parkingImage(_ photo: ParkingPhoto, for owner: ProjectionIdentity) async throws -> Data {
+        guard let services, identity == owner, foreground, tab == .vehicle,
+              parking.info?.images.contains(photo) == true else { throw CancellationError() }
+        let revision = parking.revision
+        let data = try await services.parkingImage(photo)
+        guard !Task.isCancelled, identity == owner, foreground, tab == .vehicle,
+              parking.revision == revision else { throw CancellationError() }
+        return data
     }
 
     private func reread() {
@@ -370,6 +406,7 @@ final class AppModel {
               next.projection.map({ owner.matches($0.identity) }) != false,
               next.summary.map({ $0.vin == owner.vin }) != false else { return false }
         screen = next
+        updateFeedback()
         if !isStandalone { widgets.observe(next) }
         resolveAddress()
         return true
@@ -384,15 +421,49 @@ final class AppModel {
         }
     }
 
+    private func updateFeedback() {
+        if let confirmation, !eligible(confirmation) {
+            self.confirmation = nil
+            receiptID = nil
+            receipt = "操作条件已变化，未发送指令。"
+        }
+        guard let receiptID, let entry = screen?.recent.first(where: { $0.operationID == receiptID }) else { return }
+        switch entry.phase {
+        case .confirmed: receipt = "车况已确认「\(entry.command.title)」。"
+        case .unconfirmed: receipt = "尚未收到「\(entry.command.title)」的车况确认。操作不会自动重发。"
+        default: return
+        }
+        self.receiptID = nil
+    }
+
+    var engineCommand: VehicleCommand { VehicleActionPolicy.engineCommand(in: screen?.projection, at: now()) }
+
+    var engineDetail: String {
+        let time = Int64(now().timeIntervalSince1970 * 1000)
+        if let target = screen?.projection?.engineTarget, target.valid(at: time) { return "已受理 · 执行待核实" }
+        if let sample = screen?.projection?.engineSampleAtMs, sample > 0, sample <= time, time - sample < 300_000,
+           let running = screen?.projection?.engineRunning {
+            return running ? "实测运行中" : "已熄火 · 启动 30 分钟"
+        }
+        return "状态未知 · 启动 30 分钟"
+    }
+
+    func direction(_ command: VehicleCommand?) -> VehicleCommand? {
+        guard let command, VehicleActionPolicy.hasDirection(for: command, in: screen?.projection, at: now()) else {
+            return nil
+        }
+        return command
+    }
+
     func allowed(_ request: ControlRequest) -> Bool {
         sending == nil && eligible(request)
     }
 
     private func eligible(_ request: ControlRequest) -> Bool {
         guard available, canControl, !choosingVehicle, tab != .settings,
-              let identity, identity.matches(request.identity), let projection = screen?.projection,
-              identity.matches(projection.identity) else { return false }
-        return VehicleActionPolicy.allowed(request.command, in: projection, at: now())
+              let identity, identity.matches(request.identity),
+              screen?.projection.map({ identity.matches($0.identity) }) != false else { return false }
+        return VehicleActionPolicy.allowed(request.command, in: screen?.projection, at: now())
     }
 
     func request(_ request: ControlRequest) {
@@ -405,17 +476,24 @@ final class AppModel {
     func confirm(_ request: ControlRequest) {
         guard confirmation == request else { return }
         confirmation = nil
-        guard allowed(request) else { return }
+        guard allowed(request) else {
+            receiptID = nil
+            receipt = "操作条件已变化，未发送指令。"
+            return
+        }
         dispatch(request)
     }
 
-    func dismissReceipt() { receipt = nil }
+    func dismissReceipt() {
+        receipt = nil
+        receiptID = nil
+    }
 
     private func dispatch(_ request: ControlRequest) {
         guard let services else { return }
         let ticket = generation
         sending = request.command
-        receipt = nil
+        dismissReceipt()
         commandTask = Task { [weak self] in
             guard let self, valid(ticket), identity == request.identity else { return }
             guard eligible(request) else {
@@ -427,7 +505,21 @@ final class AppModel {
             let result: String
             do {
                 let outcome = try await services.perform(request.command, request.identity)
-                result = request.message(for: outcome.status)
+                guard valid(ticket), identity == request.identity else { return }
+                result = request.message(for: outcome)
+                if outcome.status == .accepted || outcome.status == .unknown {
+                    receiptID = outcome.entryId
+                }
+                if request.needsConfirmation, outcome.status == .accepted,
+                   let next = try? await services.current(), valid(ticket), identity == request.identity {
+                    _ = accept(next, for: request.identity)
+                }
+            } catch SessionIdentityFailure.stale {
+                result = "当前车辆已变化，未发送指令。"
+            } catch is SessionRefreshFailure {
+                result = "未能更新车控授权，未发送指令。请检查登录状态。"
+            } catch is VehicleServiceFailure {
+                result = "无法验证车辆或车控授权，未发送指令。"
             } catch {
                 result = "未能确认\(request.command.title)的结果，请核对车况，操作不会自动重发。"
             }
@@ -435,6 +527,7 @@ final class AppModel {
             sending = nil
             commandTask = nil
             receipt = result
+            updateFeedback()
             reread()
         }
     }

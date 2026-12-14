@@ -91,4 +91,79 @@ final class ComfortEntryTests: XCTestCase {
         XCTAssertEqual(stub.commands, 1)
         XCTAssertEqual(stub.sms, 0)
     }
+
+    @MainActor
+    func testSingleEngineButtonConfirmationDirectionAndRollback() async throws {
+        let stub = EntryStub()
+        let owner = stub.owner
+        let stamp: Int64 = 1_760_000_000_000
+        stub.clock = { Date(timeIntervalSince1970: 1_760_000_000) }
+        stub.commandResult = { command in
+            guard command == .startEngine else { return .init(status: .rejected, code: "100001", message: "车辆状态不满足") }
+            var projection = WidgetProjection(version: 2, generatedAtMs: stamp, identity: owner, stale: true)
+            projection.engineTarget = .init(running: true, acceptedAtMs: stamp)
+            stub.local = VehicleScreen(session: .ready(owner), projection: projection, revision: 2)
+            return .init(status: .accepted)
+        }
+        let model = stub.launch()
+        defer { model.setForeground(false); stub.commandResult = { _ in .init(status: .cancelled) } }
+        await waitForEntry { model.available && !stub.handlers.isEmpty }
+        model.selectTab(.control)
+        let start = ControlRequest(command: .startEngine, identity: owner)
+        let stop = ControlRequest(command: .stopEngine, identity: owner)
+        XCTAssertEqual(model.engineCommand, .startEngine)
+        XCTAssertTrue(model.engineDetail.contains("状态未知"))
+        model.request(start)
+        model.cancelConfirmation()
+        model.confirm(start)
+        XCTAssertEqual(stub.commands, 0)
+        model.request(start)
+        XCTAssertEqual(model.confirmation, start)
+        model.confirm(start)
+        model.confirm(start)
+        await waitForEntry { model.sending == nil && model.engineCommand == .stopEngine }
+        XCTAssertEqual(stub.performed, [.startEngine])
+        XCTAssertFalse(model.allowed(start))
+        model.request(stop)
+        model.confirm(stop)
+        await waitForEntry { model.sending == nil }
+        XCTAssertEqual(model.engineCommand, .stopEngine)
+        XCTAssertTrue(model.receipt?.contains("车辆状态不满足") == true)
+        model.request(stop)
+        stub.handlers.first?(.updated(stub.screen(revision: 3)))
+        XCTAssertNil(model.confirmation)
+        model.confirm(stop)
+        XCTAssertEqual(stub.performed, [.startEngine, .stopEngine])
+        XCTAssertEqual(model.engineCommand, .startEngine)
+    }
+
+    @MainActor
+    func testUnknownDirectionRefreshNeverDispatchesAndManualButtonsStayUsable() async {
+        let stub = EntryStub()
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        await waitForEntry { model.available && !stub.handlers.isEmpty }
+        for command in [VehicleCommand.unlock, .lock, .find, .comfort(.windows(.ventPair))] {
+            XCTAssertTrue(model.allowed(.init(command: command, identity: stub.owner)))
+        }
+        XCTAssertFalse(model.allowed(.init(command: .openTrunk, identity: stub.owner)))
+        for _ in 0..<5 { model.refreshDirection(for: stub.owner) }
+        await waitForEntry { stub.manualReads == 1 }
+        stub.handlers.first?(.updated(stub.screen(revision: 2)))
+        XCTAssertFalse(model.checkingDirection)
+        XCTAssertEqual(stub.commands, 0)
+        XCTAssertEqual(stub.manualReads, 1)
+    }
+
+    func testRejectionReasonsRequireEvidenceAndDoNotEchoPrivateText() {
+        let request = ControlRequest(command: .lock, identity: .init(vin: nil, ssoId: nil))
+        let busy = request.message(for: CommandOutcome(status: .rejected, code: "100000", message: "远控正在执行"))
+        XCTAssertTrue(busy.contains("其他远程操作"))
+        let refused = request.message(for: CommandOutcome(status: .rejected, code: "100000", message: "指令有误"))
+        XCTAssertFalse(refused.contains("其他远程操作"))
+        XCTAssertTrue(refused.contains("100000"))
+        XCTAssertTrue(refused.contains("指令有误"))
+        let hidden = request.message(for: CommandOutcome(status: .rejected, code: "private", message: "token=private"))
+        XCTAssertFalse(hidden.contains("private"))
+    }
 }

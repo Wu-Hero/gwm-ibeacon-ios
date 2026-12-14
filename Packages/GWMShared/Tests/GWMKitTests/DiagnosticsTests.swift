@@ -176,6 +176,167 @@ final class DiagnosticsTests: ServiceTestCase {
         XCTAssertEqual(count, 1)
     }
 
+    func testStatusErrorsPreserveHTTPCountsAndDropMessagesAndUntrustedCodes() async throws {
+        try store.seed(Fixture.session())
+        let responses: [(Int, String, StatusDiagnostics.Outcome, String?)] = [
+            (200, #"{"code":"551021","message":"private-reason"}"#, .businessRefused, "551021"),
+            (200, #"{"code":"13800000000","message":"private-phone"}"#, .businessRefused, nil),
+            (200, #"{"code":"private-code"}"#, .businessRefused, nil),
+            (200, #"{"code":"UNAUTHORIZED"}"#, .sessionExpired, "UNAUTHORIZED"),
+            (200, "private-malformed", .invalidResponse, nil),
+            (401, "private-auth", .sessionExpired, nil),
+            (429, "private-busy", .rateLimited, nil),
+            (503, "private-offline", .httpError, nil),
+            (0, "private-transport", .transportError, nil)
+        ]
+        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
+        for (http, body, outcome, code) in responses {
+            let fake = MockTransport { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(request.url?.lastPathComponent, "getLastStatus")
+                if http == 0 { throw HTTPTransportError.transport(body) }
+                return (http, body)
+            }
+            let traced = DiagnosticTransport(base: fake, layout: layout, clock: { Fixture.now })
+            let service = try VehicleService(layout: layout, transport: traced, account: nil, signing: Fixture.signing,
+                                             deviceId: "test-device-id", clock: { Fixture.now })
+            do {
+                _ = try await service.refresh()
+                XCTFail("A refused or failed request returned a projection")
+            } catch VehicleStatusFailure.upstream { }
+            let count = await fake.count()
+            XCTAssertEqual(count, 1)
+            let event = try XCTUnwrap(log.report().latestStatus)
+            XCTAssertEqual(event.status?.outcome, outcome)
+            XCTAssertEqual(event.code, code)
+            XCTAssertNil(event.status?.present)
+            XCTAssertEqual(event.status?.platform, .unknown)
+        }
+        let report = try log.report()
+        XCTAssertEqual(report.attempts, responses.count)
+        XCTAssertEqual(report.failures, 4)
+        XCTAssertEqual(report.rateLimited, 1)
+        XCTAssertEqual(report.eventCount, responses.count * 2)
+        XCTAssertTrue(report.recent.allSatisfy { $0.interface == .getLastStatus })
+        for data in [try Data(contentsOf: log.fileURL(for: Fixture.now)), try log.export()] {
+            let text = String(decoding: data, as: UTF8.self)
+            for value in ["private-", "13800000000", Fixture.vin, "test-device-id", "operationID", "vin="] {
+                XCTAssertFalse(text.contains(value))
+            }
+        }
+    }
+
+    func testStatusPresenceAndPlatformUseClosedValuesOnDiskAndOnReexport() async throws {
+        try store.seed(Fixture.session())
+        let identity = try XCTUnwrap(store.load()?.vehicleIdentity)
+        var summary = VehicleSummary(vin: Fixture.vin, isDefault: true, licenseNumber: "private-plate")
+        summary.belongPlatform = "private-platform"
+        summary.vehicleNetworkType = 987654321
+        XCTAssertEqual(StatusDiagnostics.Platform(summary), .unknown)
+        summary.belongPlatform = "gtsp"
+        try ledger.update(identity: identity, nowMs: now) { state, _ in state.summary = summary }
+        let fake = MockTransport { _ in
+            (200, #"""
+            {"code":"000000","data":{"acquisitionTime":1759999999000,"mileage":98765,
+            "powerBatteryPercent":0,"mainDrveDoorLockSts":1,"latitude":23.4123,"longitude":112.1278,
+            "address":"private-address","parkingLot":"A-0150","url":"https://example.invalid/photo",
+            "seqNo":"private-sequence","accessToken":"private-token","vin":"ABC12345678901234"}}
+            """#)
+        }
+        _ = try await makeService(fake).refresh()
+        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
+        var event = try XCTUnwrap(log.report().latestStatus)
+        XCTAssertEqual(event.code, "000000")
+        XCTAssertEqual(event.status?.age, .underOneMinute)
+        XCTAssertEqual(event.status?.platform, .gtsp)
+        XCTAssertEqual(event.status?.present, [.mileage, .battery, .lock])
+        XCTAssertEqual(event.changed, true)
+        let url = log.fileURL(for: Fixture.now)
+        let id = UUID()
+        event.source = "private-source"
+        event.code = "１２３"
+        event.operationID = id
+        event.outcome = "private-result"
+        event.version = 987654321
+        event.http = 98765
+        try log.append(event)
+        var disk = try Data(contentsOf: url)
+        let forbidden = [Fixture.vin, "private-", "A-0150", "example.invalid", "latitude", "longitude", "parkingLot",
+                         "23.4123", "112.1278", "seqNo", "accessToken", "1759999999000", "98765", "１２３", id.uuidString]
+        for value in forbidden { XCTAssertFalse(String(decoding: disk, as: UTF8.self).contains(value)) }
+        // Simulate a record written before redaction, bypassing append's allowlist.
+        disk.append(try JSONEncoder().encode(event))
+        disk.append(0x0A)
+        try disk.write(to: url)
+        for data in [try log.export(), try JSONEncoder().encode(log.report().recent)] {
+            let text = String(decoding: data, as: UTF8.self)
+            for value in forbidden { XCTAssertFalse(text.contains(value)) }
+        }
+        let events = try diagnosticEvents(log.export())
+        XCTAssertEqual(events.map(\.code), ["000000", nil, nil])
+        XCTAssertTrue(events.allSatisfy { $0.status?.platform == .gtsp && $0.operationID == nil })
+    }
+
+    func testLostReceiptAndConcurrentReadbackShareOneGETWithoutReplayingCommand() async throws {
+        try store.seed(Fixture.session())
+        let entered = TestLatch(), release = TestLatch(), clock = TestClock()
+        let mock = MockTransport { request in
+            if request.url?.lastPathComponent == "sendCmd" { throw HTTPTransportError.transport("private-receipt") }
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.lastPathComponent, "getLastStatus")
+            await entered.signal()
+            await release.wait()
+            return (200, #"{"code":"999999","message":"private-reason"}"#)
+        }
+        let service = try makeService(mock, clock: { clock.now })
+        let action = try operation(.lock)
+        let outcome = try await service.execute(action)
+        XCTAssertEqual(outcome.status, .unknown)
+        clock.advance(3)
+        async let first = service.projection()
+        await entered.wait()
+        let competing = try await service.projection()
+        await release.signal()
+        let result = try await first
+        XCTAssertEqual(competing?.doorControl?.phase, .unknown)
+        XCTAssertEqual(result?.doorControl?.phase, .unknown)
+        XCTAssertNil(result?.nextConfirmationAtMs)
+        _ = try await service.projection()
+        let commands = await mock.count("sendCmd")
+        let reads = await mock.count("getLastStatus")
+        XCTAssertEqual(commands, 1)
+        XCTAssertEqual(reads, 1)
+        let log = DiagnosticsLog(layout: layout, now: { clock.now })
+        let events = try diagnosticEvents(log.export())
+        XCTAssertEqual(events.map(\.kind), ["admitted", "dispatch", "receipt", "readStarted", "readFailed"])
+        XCTAssertEqual(events.last?.status?.outcome, .businessRefused)
+        XCTAssertEqual(events.last?.code, "999999")
+        XCTAssertTrue(events.allSatisfy { $0.operationID == nil })
+        let screen = try await VehicleObservationService(layout: layout, clock: { clock.now }).current()
+        XCTAssertEqual(screen.diagnosticCount, events.count)
+        let text = String(decoding: try log.export(), as: UTF8.self)
+        for value in [action.id.uuidString, Fixture.vin, "private-", "seqNo"] { XCTAssertFalse(text.contains(value)) }
+    }
+
+    func testZeroAndFalseArePresentAndMissingOneControlFieldIsPartial() {
+        var comfort = VehicleComfort()
+        comfort[.airConditioner] = false
+        comfort[.frontDefrost] = false
+        comfort[.rearDefrost] = false
+        var sample = VehicleSnapshot(capturedAtMs: now, mileageKm: 0, evRangeKm: 0, fuelLiters: 0,
+                                     batteryPercent: 0, cabinTemperatureC: 0, locked: false,
+                                     trunkOpen: false, sentinelOn: false, comfort: comfort)
+        sample.fuelRangeKm = 0
+        sample.engineRunning = false
+        let complete = StatusReport(.init(code: "0", snapshot: sample), previous: nil, platform: .unknown, nowMs: now)
+        XCTAssertEqual(complete.details.outcome, .ok)
+        XCTAssertEqual(complete.details.present, StatusDiagnostics.Field.allCases)
+        sample.trunkOpen = nil
+        let partial = StatusReport(.init(code: "0", snapshot: sample), previous: nil, platform: .unknown, nowMs: now)
+        XCTAssertEqual(partial.details.outcome, .partial)
+        XCTAssertEqual(partial.details.present, StatusDiagnostics.Field.allCases.filter { $0 != .trunk })
+    }
+
     func testLoginEventsKeepOnlyClosedEnumsAndDigitCodes() async throws {
         let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
         try log.append(DiagnosticEvent(

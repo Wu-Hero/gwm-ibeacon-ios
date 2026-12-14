@@ -58,7 +58,8 @@ final class ComfortExecutionTests: ServiceTestCase {
         XCTAssertEqual(latest.comfort?[.airConditioner], true)
         var failed = latest
         failed.stale = true
-        XCTAssertFalse(allowed(.windows(.ventPair), failed))
+        XCTAssertTrue(allowed(.windows(.ventPair), failed))
+        XCTAssertFalse(allowed(adjust, failed))
         XCTAssertTrue(VehicleActionPolicy.measuredComfort(in: failed, at: clock.now).isEmpty)
     }
 
@@ -102,7 +103,7 @@ final class ComfortExecutionTests: ServiceTestCase {
         }
         let executor = makeExecutor(mock, gate: gate, clock: { time.now })
         _ = try await executor.execute(operation(.find, source: .widget))
-        let sent = try await executor.execute(bound(.windows(.closeLeftBack)))
+        let sent = try await executor.execute(bound(.windows(.closeRightBack)))
         XCTAssertEqual(sent.status, .accepted)
         XCTAssertEqual(try ledger.load().lastStartMs, Fixture.now.gwmMilliseconds + 3000)
         let queued = try bound(defrost)
@@ -158,7 +159,8 @@ final class ComfortExecutionTests: ServiceTestCase {
         let left = try observe(#""lfWinPosnSts":2"#)
         XCTAssertNil(left.windowsClosed)
         XCTAssertFalse(allowed(.windows(.closeLeftFront), left))
-        XCTAssertTrue(allowed(.windows(.closeRightFront), left))
+        XCTAssertFalse(allowed(.windows(.closeRightBack), left))
+        XCTAssertTrue(allowed(.seat(.rightFront, mode: .heat, level: .low, duration: .ten), left))
         clock.advance(1)
         let right = try observe(#""rbWinPosnSts":2"#)
         XCTAssertEqual(right.comfortControls?[.windowPair]?.phase, .accepted)
