@@ -206,7 +206,9 @@ final class DiagnosticsTests: ServiceTestCase {
 
         let keys = events.filter { $0.kind == "signKeys" }
         XCTAssertEqual(keys.map { $0.source }, [nil, "1862f84c"])
-        XCTAssertEqual(keys.map { $0.outcome }, ["unknown", "secret32"])
+        // The allowlist applies per field: a non-hex `source` is cleared while the
+        // recognised `outcome` label survives.
+        XCTAssertEqual(keys.map { $0.outcome }, ["secret32", "secret32"])
     }
 
 }
