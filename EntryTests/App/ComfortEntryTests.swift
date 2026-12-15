@@ -45,8 +45,8 @@ final class ComfortEntryTests: XCTestCase {
         for command in VehicleCommand.allCases {
             let request = ControlRequest(command: command, identity: owner)
             XCTAssertEqual(request.needsConfirmation, command == .startEngine || command == .stopEngine)
-            XCTAssertNil(request.message(for: .accepted))
-            XCTAssertTrue(request.message(for: .unknown)?.contains("不会自动重发") == true)
+            XCTAssertNil(request.message(for: CommandOutcome(status: .accepted)))
+            XCTAssertTrue(request.message(for: CommandOutcome(status: .unknown))?.contains("不会自动重发") == true)
         }
     }
 
