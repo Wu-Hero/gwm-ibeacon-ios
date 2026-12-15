@@ -183,3 +183,20 @@ private struct HistoryDetail: View {
         .privacySensitive()
     }
 }
+
+/// History rows describe a past operation; this text never drives a control.
+extension WidgetProjection.Phase {
+    var statusText: String {
+        switch self {
+        case .none: "—"
+        case .pending: "等待发送"
+        case .sending: "正在发送"
+        case .accepted: "网关已受理"
+        case .unknown: "结果未知"
+        case .rejected: "网关已拒绝"
+        case .cancelled: "已取消"
+        case .confirmed: "车况已确认"
+        case .unconfirmed: "车况未确认"
+        }
+    }
+}
