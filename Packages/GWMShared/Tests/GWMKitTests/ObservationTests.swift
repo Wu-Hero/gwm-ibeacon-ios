@@ -14,6 +14,36 @@ final class ObservationTests: ServiceTestCase {
         try store.seed(Fixture.session())
     }
 
+    func testFetchClockAdvancesOnValidRepeatedAndPartialReadsOnly() throws {
+        let identity = try XCTUnwrap(store.load()?.vehicleIdentity)
+        var state = CommandLedger(identity: identity)
+        let sample = VehicleSnapshot(capturedAtMs: base - 100, batteryPercent: 70)
+        ProjectionBuilder.merge(sample, into: &state, identity: identity, nowMs: base)
+        XCTAssertEqual(state.observed?.lastFetchAtMs, base)
+        ProjectionBuilder.merge(sample, into: &state, identity: identity, nowMs: base + 60_000)
+        XCTAssertEqual(state.observed?.sampleAtMs, base - 100)
+        XCTAssertEqual(state.observed?.lastFetchAtMs, base + 60_000)
+        let invalid: [Int64?] = [nil, 0, base - 200, base + 180_000]
+        for stamp in invalid {
+            ProjectionBuilder.merge(.init(capturedAtMs: stamp, batteryPercent: 1),
+                                    into: &state, identity: identity, nowMs: base + 120_000)
+            XCTAssertEqual(state.observed?.lastFetchAtMs, base + 60_000)
+            XCTAssertEqual(state.observed?.batteryPercent, 70)
+        }
+        ProjectionBuilder.merge(.init(capturedAtMs: base + 500),
+                                into: &state, identity: identity, nowMs: base + 120_000)
+        XCTAssertEqual(state.observed?.lastFetchAtMs, base + 60_000)
+        state.refreshFailed = true
+        let cache = try XCTUnwrap(ProjectionBuilder.build(state, nowMs: base + 86_400_000))
+        XCTAssertEqual(cache.lastFetchAtMs, base + 60_000)
+        ProjectionBuilder.merge(.init(capturedAtMs: base, locked: true),
+                                into: &state, identity: identity, nowMs: base + 86_400_000)
+        XCTAssertEqual(state.observed?.lastFetchAtMs, base + 86_400_000)
+        XCTAssertEqual(state.observed?.batteryPercent, 70)
+        XCTAssertNotEqual(state.observed?.fetchLabel, cache.fetchLabel)
+        XCTAssertNil(state.refreshFailed)
+    }
+
     func testCachedMeasurementsRetainOriginalTimesAndNoMixedCoordinatePairs() async throws {
         let id = try XCTUnwrap(store.load()?.vehicleIdentity)
         let initial = VehicleSnapshot(capturedAtMs: base - 400_000, mileageKm: 1234, batteryPercent: 70,
@@ -211,6 +241,7 @@ final class ObservationTests: ServiceTestCase {
             previous = result.report
             let projection = try result.value()
             XCTAssertEqual(projection.sampleAtMs, base)
+            XCTAssertEqual(projection.lastFetchAtMs, clock.now.gwmMilliseconds)
             XCTAssertEqual(projection.stale, index >= 4)
         }
         let events = try diagnosticEvents(DiagnosticsLog(layout: layout, now: { clock.now }).export())
@@ -225,11 +256,11 @@ final class ObservationTests: ServiceTestCase {
     func testPollerSeparatesBusinessSessionRateLimitAndInvalidTimeFailures() async throws {
         let identity = try XCTUnwrap(store.load()?.vehicleIdentity)
         let cases: [(Int, String, String)] = [
-            (200, #"{"code":"999999","message":"private-reason"}"#, "拒绝"),
+            (200, #"{"code":"999999","message":"private-reason"}"#, "未获许可"),
             (401, "private-session", "会话"),
             (429, "private-rate", "频繁"),
-            (200, #"{"code":0,"data":{"mileage":1}}"#, "缺少"),
-            (200, #"{"code":0,"data":{"acquisitionTime":1760000001000,"mileage":2}}"#, "晚于")
+            (200, #"{"code":0,"data":{"mileage":1}}"#, "刷新失败"),
+            (200, #"{"code":0,"data":{"acquisitionTime":1760000001000,"mileage":2}}"#, "刷新失败")
         ]
         for (http, body, explanation) in cases {
             let sleeping = TestLatch()
@@ -243,6 +274,7 @@ final class ObservationTests: ServiceTestCase {
                 guard case let .failed(message) = event else { return XCTFail("Expected failure") }
                 XCTAssertTrue(message.contains(explanation))
                 XCTAssertFalse(message.contains("private-"))
+                XCTAssertFalse(message.contains("上报") || message.contains("采样"))
             }
             await sleeping.wait()
             await poller.stop()

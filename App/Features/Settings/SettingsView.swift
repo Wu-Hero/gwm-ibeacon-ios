@@ -81,9 +81,8 @@ struct SettingsView: View {
     }
 
     private var widgetStatus: String {
-        let report = VehicleText.report(screen)
-        let status = screen.projection?.refreshFailed == true ? "刷新失败 · " + report : report
-        return status + "\n「已连通」仅表示小组件读取过共享数据。请以上报时间判断车况时效。"
+        let time = VehicleText.fetchLabel(screen)
+        return screen.projection?.refreshFailed == true ? "刷新失败 · " + time : time
     }
 }
 

@@ -78,6 +78,8 @@ public enum VehicleCommand: RawRepresentable, Codable, Sendable, Hashable, CaseI
         }
     }
 
+    public var expectsObservation: Bool { observedTarget != nil }
+
     var observedTarget: WidgetProjection.Target? {
         switch self {
         case .lock, .unlock: .init(locked: self == .lock)

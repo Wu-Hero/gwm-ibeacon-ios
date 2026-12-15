@@ -319,6 +319,22 @@ final class ScreenTests: XCTestCase {
         try await capture(ScrollView {
             VehicleMetrics(snapshot: alert).padding(.horizontal, 14).padding(.vertical, 8)
         }, "vehicle-alert", height: 430)
+        try await capture(ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 4), spacing: 7) {
+                TireCard(title: "左前", kPa: 242, degrees: -4.5, normal: true)
+                TireCard(title: "右前", kPa: 240, degrees: 23.5, normal: true)
+                TireCard(title: "左后", kPa: nil, degrees: nil, normal: nil)
+                TireCard(title: "右后", kPa: 260, degrees: 22, normal: false)
+            }
+            .padding(.horizontal, 14)
+        }, "tire-compact", height: 104)
+        try await capture(
+            ZStack {
+                WidgetGlassBackground(reduceTransparency: true)
+                CarKeyWidgetView(entry: .preview(at: .now)).cardContent
+            },
+            "widget-opaque", width: 348, height: 166, widget: true
+        )
         model.selectTab(.control)
         try await capture(RootView(model: model), "control")
         try await capture(RootView(model: model), "control-dark", dark: true)
@@ -366,12 +382,13 @@ final class ScreenTests: XCTestCase {
             model.selectTab(.vehicle)
             model.restore()
             try await waitForScreen { model.available && model.screen == screen }
-            let report = VehicleText.report(screen, at: now)
+            let fetched = VehicleText.fetchLabel(screen)
             if let sample = projection?.sampleAtMs {
-                XCTAssertTrue(report.contains(VehicleText.time(sample)))
-                XCTAssertEqual(report.hasPrefix("上次上报"), sample <= parked)
+                XCTAssertGreaterThan(sample, 0)
+                XCTAssertEqual(fetched.hasPrefix("获取于 "), projection?.lastFetchAtMs != nil)
+                XCTAssertFalse(fetched.contains("上报"))
             } else {
-                XCTAssertEqual(report, "暂无车况")
+                XCTAssertEqual(fetched, "暂无车况")
             }
             XCTAssertEqual(VehicleText.refreshIssue(screen, error: nil) != nil, name == "failed")
             let size: DynamicTypeSize = large ? .xxLarge : .large
@@ -392,6 +409,7 @@ final class ScreenTests: XCTestCase {
             guard case let .vehicle(vehicle) = entry.content else { return XCTFail("Missing card for \(name)") }
             XCTAssertEqual(vehicle.controls.count, 5)
             XCTAssertEqual(vehicle.status, preview.statusText)
+            XCTAssertEqual(vehicle.fetchLabel, card.fetchLabel)
             XCTAssertEqual(vehicle.controls.compactMap { $0.action?.command }, expected, name)
             try await capture(CarKeyWidgetView(entry: entry).dynamicTypeSize(size), "widget-" + name,
                               width: 348, height: 166, dark: dark, widget: true)
@@ -435,9 +453,10 @@ final class ScreenTests: XCTestCase {
         let partial = try XCTUnwrap(model.screen)
         XCTAssertEqual(partial.projection?.hasRetainedMetrics, true)
         XCTAssertEqual(partial.projection?.hasRetainedControls, true)
-        XCTAssertEqual(partial.projection?.hasRetainedComfort, true)
-        XCTAssertFalse(VehicleText.report(partial, at: now.addingTimeInterval(299)).hasPrefix("上次上报"))
-        XCTAssertTrue(VehicleText.report(partial, at: now.addingTimeInterval(300)).hasPrefix("上次上报"))
+        let fetched = VehicleText.fetchLabel(partial)
+        XCTAssertTrue(fetched.hasPrefix("获取于 "))
+        XCTAssertFalse(fetched.contains("上报"))
+        XCTAssertEqual(VehicleText.fetchLabel(partial), fetched)
 
         var target = CommandLedgerEntry(id: "fixture", resource: .sentinelOn,
             command: VehicleCommand.disableSentinel.rawValue, phase: .accepted,

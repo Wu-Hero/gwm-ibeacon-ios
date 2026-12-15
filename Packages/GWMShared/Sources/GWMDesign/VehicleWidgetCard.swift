@@ -13,7 +13,7 @@ public struct VehicleWidgetCard<Controls: View>: View {
     private let tireNormal: Bool?
     private let windowsClosed: Bool?
     private let address: String?
-    private let sampledAt: Date?
+    private let fetchLabel: String
     private let status: String?
     private let artwork: Data?
     private let controls: Controls
@@ -21,7 +21,7 @@ public struct VehicleWidgetCard<Controls: View>: View {
     @Environment(\.redactionReasons) private var redaction
 
     public init(rangeKm: Int?, evRangeKm: Int?, fuelRangeKm: Int?, tireNormal: Bool?,
-                windowsClosed: Bool?, address: String?, sampledAt: Date?, status: String?,
+                windowsClosed: Bool?, address: String?, fetchLabel: String, status: String?,
                 artwork: Data?, @ViewBuilder controls: () -> Controls) {
         self.rangeKm = rangeKm
         self.evRangeKm = evRangeKm
@@ -29,7 +29,7 @@ public struct VehicleWidgetCard<Controls: View>: View {
         self.tireNormal = tireNormal
         self.windowsClosed = windowsClosed
         self.address = address
-        self.sampledAt = sampledAt
+        self.fetchLabel = fetchLabel
         self.status = status
         self.artwork = artwork
         self.controls = controls()
@@ -112,15 +112,11 @@ public struct VehicleWidgetCard<Controls: View>: View {
     }
 
     private var location: some View {
-        let sampled = sampledAt?.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()) ?? "—"
         return HStack(spacing: 4) {
             Image(systemName: "location.fill").accessibilityHidden(true)
             Text(address ?? "—").accessibilityLabel("位置 \(address ?? "未知")")
             Spacer(minLength: 1)
-            Label(sampled, systemImage: "clock")
-                .monospacedDigit().layoutPriority(1)
-                .foregroundStyle(scheme == .dark ? Color.orange : Color(red: 0.61, green: 0.30, blue: 0.02))
-                .accessibilityLabel(sampledAt == nil ? "暂无车况采样" : "车端上报时间 \(sampled)")
+            Text(fetchLabel).monospacedDigit().layoutPriority(1).foregroundStyle(.secondary)
         }
         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
     }

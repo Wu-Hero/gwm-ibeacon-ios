@@ -45,10 +45,6 @@ struct WidgetSettingsView: View {
                         LabeledContent("授权来源", value: sourceTitle)
                     }
                     LabeledContent("快捷车控", value: controlStatus)
-                    if screen.projection?.identity.matches(identity) == true {
-                        LabeledContent("采样时间", value: VehicleText.time(screen.projection?.sampleAtMs))
-                            .privacySensitive()
-                    }
                     if model.runtime != nil {
                         NavigationLink {
                             ArtworkSettingsView(model: model, identity: identity)
@@ -91,7 +87,7 @@ struct WidgetSettingsView: View {
                 if !model.isStandalone {
                     Section("添加到主屏幕") {
                         Text("长按主屏幕空白处，轻点“编辑”再选“添加小组件”。搜索“WEY 车况”，选择中号并添加。")
-                        Text("卡片会显示车辆位置与采样时间。轻点卡片空白处可打开车辆页。")
+                        Text("轻点卡片空白处可打开车辆页。")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -157,7 +153,7 @@ struct WidgetSettingsView: View {
             model.runtime == nil ? "车辆服务未配置，暂时无法确认小组件读取。" :
                 "添加小组件后，等待系统安排首次读取。下拉可重新检查，本机预览不会确认连通。"
         case .connected:
-            "小组件已读取过本次安装的共享数据。请看采样时间判断车况时效。系统安排刷新，桌面操作需要本机认证。"
+            "小组件已读取本机共享数据。刷新由系统安排，操作需要本机认证。"
         case .protectedData: "解锁设备后下拉重新检查。"
         case .migrationRequired: "请重新打开主 App 完成数据迁移，再查看小组件。"
         case .unavailable: "请稍后下拉重新检查。"
@@ -191,15 +187,14 @@ struct WidgetSettingsView: View {
                 rangeKm: value.rangeKm, evRangeKm: value.evRangeKm,
                 fuelRangeKm: value.fuelRangeKm,
                 tireNormal: value.tireNormal, windowsClosed: value.windowsClosed, address: value.address,
-                sampledAt: value.sampleAtMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) },
+                fetchLabel: value.fetchLabel,
                 status: snapshot.statusText,
                 artwork: snapshot.artwork
             ) {
                 ForEach(snapshot.controls, id: \.symbol) { control in
-                    VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active, compact: true)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color.primary.opacity(0.03), in: .rect(cornerRadius: 12))
-                        .gwmGlass(radius: 12, mode: .emulated)
+                    VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active,
+                                       compact: true, pending: control.pending)
+                        .opacity(control.available || control.pending ? 1 : 0.5)
                         .accessibilityValue(Text(control.value))
                 }
             }

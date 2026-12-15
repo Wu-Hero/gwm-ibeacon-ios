@@ -15,7 +15,7 @@ struct SeatPanel: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 8) {
             HStack {
                 Text("座椅舒适").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
@@ -28,63 +28,32 @@ struct SeatPanel: View {
                 .accessibilityIdentifier("seats.layout")
             }
             let count = size >= .xxLarge ? 1 : 2
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: count), spacing: 5) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 8) {
                 ForEach(Self.corners(frontOnly: frontOnly), id: \.self) { corner in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(corner.seatName).font(.subheadline.bold())
-                            Spacer(minLength: 0)
-                            Text(summary(corner)).font(.caption2).foregroundStyle(.secondary)
-                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(corner.seatName).font(.subheadline.weight(.semibold))
                         levelRow(corner, .heat)
                         levelRow(corner, .ventilate)
                     }
-                    .padding(.horizontal, 7).padding(.vertical, 4)
-                    .gwmGlass(radius: 16)
+                    .padding(8).gwmGlass(radius: 16)
                     .accessibilityIdentifier("seat.\(corner.rawValue)")
                 }
             }
         }
     }
 
-    private func historical(_ corner: VehicleCorner, _ mode: SeatMode) -> Bool {
-        guard controls.measured[corner, mode] != nil else { return false }
-        let projection = controls.model.screen?.projection
-        return projection?.refreshFailed == true || controls.measured.isHistorical(
-            corner, mode, relativeTo: projection?.sampleAtMs, at: date
-        )
-    }
-
-    private func summary(_ corner: VehicleCorner) -> String {
-        let heat = controls.measured[corner, .heat]
-        let vent = controls.measured[corner, .ventilate]
-        guard heat != nil || vent != nil else { return "状态未知" }
-        let prefix = historical(corner, .heat) || historical(corner, .ventilate) ? "历史 · " : ""
-        if heat == .off && vent == .off { return prefix + "已关闭" }
-        if heat == .off && vent == nil { return prefix + "加热关 · 通风未知" }
-        if vent == .off && heat == nil { return prefix + "通风关 · 加热未知" }
-        var states: [String] = []
-        if let heat, heat != .off { states.append("加热 \(heat.rawValue) 档") }
-        if let vent, vent != .off { states.append("通风 \(vent.rawValue) 档") }
-        if heat == nil { states.append("加热未知") }
-        if vent == nil { states.append("通风未知") }
-        return prefix + states.joined(separator: " · ")
-    }
-
     private func levelRow(_ corner: VehicleCorner, _ mode: SeatMode) -> some View {
         let heat = mode == .heat
-        let color = heat ? Color.orange : Color.blue
         let measured = controls.measured[corner, mode]
-        let retained = historical(corner, mode)
-        let reading = measured.map { $0 == .off ? "关闭" : "\($0.rawValue) 档" }
-        let value = reading.map { (retained ? "历史上报" : "上报") + $0 } ?? "状态未知"
+        let projection = controls.model.screen?.projection
+        let retained = projection?.refreshFailed == true || controls.measured.isHistorical(
+            corner, mode, relativeTo: projection?.sampleAtMs, at: date
+        )
+        let value = measured.map { $0 == .off ? "关闭" : "\($0.rawValue) 档" } ?? "状态未知"
         return HStack(spacing: 3) {
-            Group {
-                if heat { VehicleGlyph(.heatedSeat, size: 19) }
-                else { VehicleGlyph(.ventilatedSeat, size: 19) }
-            }
-            .foregroundStyle(color).frame(minWidth: 19)
-            .accessibilityLabel(heat ? "座椅加热" : "座椅通风")
+            VehicleGlyph(heat ? .heatedSeat : .ventilatedSeat, size: 19)
+                .vehicleControlIcon(measured.map { $0 != .off })
+                .frame(width: 22)
             ForEach(SeatLevel.allCases, id: \.self) { level in
                 let action = ComfortCommand.seat(corner, mode: mode, level: level, duration: duration)
                 let selected = measured == level
@@ -93,15 +62,15 @@ struct SeatPanel: View {
                     controls.send(action)
                 } label: {
                     Text(level == .off ? "关" : String(level.rawValue))
-                        .font(.caption.weight(selected ? .bold : .regular))
-                        .foregroundStyle(selected ? Color.white : Color.primary)
-                        .frame(maxWidth: .infinity, minHeight: 35)
-                        .background(selected ? color : Color.secondary.opacity(0.08),
-                                    in: .rect(cornerRadius: 9))
+                        .font(.footnote.weight(selected ? .bold : .regular))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(Color.primary.opacity(selected ? 0.1 : 0), in: .rect(cornerRadius: 9))
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).disabled(!enabled)
+                .buttonStyle(ControlPressStyle()).disabled(!enabled)
                 .accessibilityLabel(action.title)
-                .accessibilityValue(value)
+                .controlFeedback(controls.progress(action), value: value)
                 .accessibilityHint(selected && enabled ? "可再次设置此档" : "")
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("seat.\(corner.rawValue).\(mode.rawValue).\(level.rawValue)")
@@ -115,12 +84,12 @@ struct WindowPanel: View {
     @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
-        let layout = size >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-            : AnyLayout(HStackLayout(spacing: 7))
-        VStack(alignment: .leading, spacing: 4) {
+        let layout = size >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        VStack(alignment: .leading, spacing: 8) {
             layout {
                 Text("车窗控制").font(.headline).accessibilityAddTraits(.isHeader).fixedSize()
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     windowButton(.closePair, "双窗关闭")
                     windowButton(.ventPair, "双窗通风")
                 }
@@ -133,22 +102,23 @@ struct WindowPanel: View {
     }
 
     private func window(_ corner: VehicleCorner, close: WindowAction, vent: WindowAction) -> some View {
-        let state = VehicleFlagStyle.windows(controls.measured[windowOpen: corner].map { !$0 })
-        return VStack(spacing: 3) {
-            HStack {
-                VehicleGlyph(.window, size: 17).foregroundStyle(.secondary).accessibilityHidden(true)
-                Text(corner.cornerName + "车窗").font(.subheadline.bold())
-                Spacer()
-                VehicleStateChip(state, size: .compact)
-                    .accessibilityLabel(corner.cornerName + state.accessibilityLabel)
-            }
+        let open = controls.measured[windowOpen: corner]
+        let state = VehicleFlagStyle.windows(open.map { !$0 })
+        return VStack(spacing: 8) {
             HStack(spacing: 6) {
+                VehicleGlyph(.window, size: 18).vehicleControlIcon(open)
+                Text(corner.cornerName + "车窗").font(.subheadline.weight(.semibold))
+                Spacer(minLength: 0)
+                Text(state.label).font(.caption).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(corner.cornerName + state.accessibilityLabel)
+            HStack(spacing: 8) {
                 windowButton(close, "关闭")
                 windowButton(vent, "通风")
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .gwmGlass(radius: 16)
+        .padding(8).gwmGlass(radius: 16)
     }
 
     private func windowButton(_ action: WindowAction, _ title: String) -> some View {
@@ -156,13 +126,13 @@ struct WindowPanel: View {
         return Button {
             controls.send(command)
         } label: {
-            Text(title).font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 36)
-                .background(Color.accentColor.opacity(0.12), in: .rect(cornerRadius: 10))
-                .gwmGlass(radius: 10)
+            Text(title).font(.footnote.weight(.medium)).foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(.quaternary, in: .rect(cornerRadius: 10))
         }
-        .disabled(!controls.allowed(command))
+        .buttonStyle(ControlPressStyle()).disabled(!controls.allowed(command))
         .accessibilityLabel(command.title)
+        .controlFeedback(controls.progress(command))
         .accessibilityIdentifier("window.\(action.rawValue)")
     }
 }

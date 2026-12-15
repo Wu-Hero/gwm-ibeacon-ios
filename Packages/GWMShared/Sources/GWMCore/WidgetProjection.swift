@@ -82,6 +82,21 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     public var sampleAtMs: Int64?
     public var generatedAtMs: Int64
     public var lastFetchAtMs: Int64?
+
+    /// The app and widget display the same local, minute-precision retrieval time.
+    public var fetchLabel: String {
+        guard let sampleAtMs, sampleAtMs > 0 else { return "暂无车况" }
+        guard let lastFetchAtMs, lastFetchAtMs > 0 else { return "—" }
+        let date = Date(timeIntervalSince1970: Double(lastFetchAtMs) / 1_000)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+        guard let month = parts.month, let day = parts.day, let hour = parts.hour, let minute = parts.minute else {
+            return "—"
+        }
+        return String(format: "获取于 %02d/%02d %02d:%02d", month, day, hour, minute)
+    }
+
     /// Retrieval and sampling are independent. Optional metadata keeps older cards decodable.
     public var refreshFailed: Bool?
     public var windowsSampleAtMs: Int64?

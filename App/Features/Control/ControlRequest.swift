@@ -2,6 +2,10 @@ import Foundation
 import GWMCore
 import GWMKit
 
+enum DirectionRefresh: Equatable { case trunk, sentinel }
+
+enum ControlProgress: Equatable { case idle, sending, pending }
+
 /// Capture direction and owner at render time. Never reinterpret a tap as a toggle on a later sample.
 struct ControlRequest: Equatable {
     let command: VehicleCommand
@@ -17,8 +21,14 @@ struct ControlRequest: Equatable {
         projection?.sentinelOn.map { $0 ? .disableSentinel : .enableSentinel }
     }
 
-    func message(for outcome: CommandOutcome) -> String {
-        guard outcome.status == .rejected else { return message(for: outcome.status) }
+    func message(for outcome: CommandOutcome) -> String? {
+        switch outcome.status {
+        case .accepted: return nil
+        case .busy: return "已有操作尚未结束，请稍后再试。"
+        case .unknown: return "「\(command.title)」结果未知，请核对车况。不会自动重发。"
+        case .cancelled: return "「\(command.title)」未发送，请刷新车况。"
+        case .rejected: break
+        }
         let digits = outcome.code.flatMap { code -> String? in
             guard (1...6).contains(code.utf8.count), code.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
             return code
@@ -42,19 +52,25 @@ struct ControlRequest: Equatable {
         }
         return "「\(command.title)」未获受理" + suffix + "。" + reason
     }
-
-    func message(for status: CommandOutcome.Status) -> String {
-        switch status {
-        case .accepted: "网关已受理「\(command.title)」，尚不能确认车辆已执行。"
-        case .rejected: "网关拒绝了「\(command.title)」。"
-        case .unknown: "「\(command.title)」结果未知，请核对车辆状态。操作不会自动重发。"
-        case .busy: "已有操作尚未结束，请稍后再试。"
-        case .cancelled: "操作已取消，未发送「\(command.title)」。"
-        }
-    }
 }
 
 extension VehicleCommand {
+    var isComfortControl: Bool {
+        if case .comfort = self { return true }
+        return false
+    }
+
+    /// A new duration or a changed switch direction does not move a pending marker to another button.
+    func usesSameButton(as other: VehicleCommand) -> Bool {
+        switch (self, other) {
+        case (.startEngine, .stopEngine), (.stopEngine, .startEngine),
+             (.enableSentinel, .disableSentinel), (.disableSentinel, .enableSentinel),
+             (.openTrunk, .closeTrunk), (.closeTrunk, .openTrunk): true
+        case let (.comfort(first), .comfort(second)): first.usesSameButton(as: second)
+        default: self == other
+        }
+    }
+
     var title: String {
         switch self {
         case .unlock: "解锁"
@@ -91,6 +107,18 @@ extension VehicleCorner {
 }
 
 extension ComfortCommand {
+    func usesSameButton(as other: ComfortCommand) -> Bool {
+        switch (self, other) {
+        case let (.airConditioner(a, first, _), .airConditioner(b, second, _)):
+            return a == .adjust || b == .adjust ? a == b && first == second : true
+        case let (.seat(a, modeA, levelA, _), .seat(b, modeB, levelB, _)):
+            return a == b && modeA == modeB && levelA == levelB
+        case let (.defrost(a, _, _, _), .defrost(b, _, _, _)): return a == b
+        case (.purifier, .purifier), (.cabinClean, .cabinClean), (.steeringHeat, .steeringHeat): return true
+        default: return self == other
+        }
+    }
+
     var title: String {
         func toggle(_ name: String, _ on: Bool) -> String { (on ? "开启" : "关闭") + name }
         switch self {

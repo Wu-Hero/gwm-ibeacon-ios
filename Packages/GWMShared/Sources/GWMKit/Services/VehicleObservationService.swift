@@ -106,7 +106,8 @@ public struct VehicleObservationService: Sendable {
         }
         state.entries.removeAll { $0.deadlineMs == nil }
         CommandReconciler.advance(&state, nowMs: nowMs)
-        let recent = state.entries.reversed().prefix(6).compactMap { entry -> VehicleScreen.Recent? in
+        // The ledger is already bounded. A slower command can settle after six other taps.
+        let recent = state.entries.reversed().compactMap { entry -> VehicleScreen.Recent? in
             guard let command = VehicleCommand(rawValue: entry.command), let source = entry.source else { return nil }
             return .init(operationID: entry.id, command: command, phase: entry.phase,
                          source: source, createdAtMs: entry.createdAtMs)

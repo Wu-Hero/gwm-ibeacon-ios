@@ -18,7 +18,7 @@ final class ArtworkRefreshTests: XCTestCase {
     }
 
     @MainActor
-    func testWidgetReloadTracksPartialAndFailedReadButIgnoresRequestClock() {
+    func testWidgetReloadTracksDisplayedMinutesAvailabilityAndFailures() {
         let owner = EntryStub().owner
         var value = WidgetProjection(version: 1, sampleAtMs: 120_001, generatedAtMs: 120_010,
                                      identity: owner, trunkOpen: false)
@@ -26,17 +26,26 @@ final class ArtworkRefreshTests: XCTestCase {
         func card(_ sample: WidgetProjection) -> WidgetContent {
             WidgetContent(VehicleScreen(session: .ready(owner), projection: sample))
         }
-        let before = card(value)
+        let legacy = card(value)
         value.lastFetchAtMs = 120_100
+        let before = card(value)
+        XCTAssertNotEqual(legacy, before)
         value.version += 1
-        XCTAssertEqual(before, card(value))
+        value.generatedAtMs = 179_998
+        value.lastFetchAtMs = 179_998
         value.sampleAtMs = 120_200
-        XCTAssertNotEqual(before, card(value))
-        let partial = card(value)
+        value.stale = true
+        XCTAssertEqual(before, card(value))
+        value.lastFetchAtMs = 180_000
+        let next = card(value)
+        XCTAssertNotEqual(before, next)
+        value.trunkSampleAtMs = nil
+        XCTAssertNotEqual(next, card(value))
+        value.trunkSampleAtMs = 120_001
         value.refreshFailed = true
-        XCTAssertNotEqual(partial, card(value))
+        XCTAssertNotEqual(next, card(value))
         value.refreshFailed = nil
-        XCTAssertEqual(partial, card(value))
+        XCTAssertEqual(next, card(value))
     }
 
     @MainActor

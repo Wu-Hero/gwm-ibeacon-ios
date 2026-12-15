@@ -28,11 +28,6 @@ struct VehiclePlace: Equatable, Sendable {
         self.longitude = longitude
     }
 
-    /// Keep the location timestamp independent of more recent energy and lock readings.
-    static func sampleTime(in screen: VehicleScreen) -> Int64? {
-        screen.snapshot?.sampleTimesMs?["position"] ?? screen.snapshot?.capturedAtMs
-    }
-
     @MainActor
     func reverseGeocode() async throws -> String? {
         let location = CLLocation(latitude: mapCoordinate.latitude, longitude: mapCoordinate.longitude)

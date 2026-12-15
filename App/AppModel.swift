@@ -28,8 +28,9 @@ final class AppModel {
     private(set) var sending: VehicleCommand?
     private(set) var confirmation: ControlRequest?
     private(set) var receipt: String?
-    @ObservationIgnored private var receiptID: String?
-    private(set) var checkingDirection = false
+    @ObservationIgnored private var trackedOperations = Set<String>()
+    @ObservationIgnored private var uncertainReceiptID: String?
+    private(set) var checkingDirection: DirectionRefresh?
     private(set) var imageRevision = 0
     let parking = VehicleParking()
 
@@ -120,7 +121,7 @@ final class AppModel {
     func selectTab(_ value: AppTab) {
         guard tab != value else { return }
         tab = value
-        checkingDirection = false
+        checkingDirection = nil
         confirmation = nil
         updatePolling()
     }
@@ -278,7 +279,8 @@ final class AppModel {
             choosingVehicle = false
             refreshError = nil
             receipt = nil
-            receiptID = nil
+            uncertainReceiptID = nil
+            trackedOperations.removeAll()
             accountError = nil
             cooldown = CodeCooldown()
             addresses.stop(clearCache: true)
@@ -304,7 +306,7 @@ final class AppModel {
         sending = nil
         confirmation = nil
         parking.cancel()
-        checkingDirection = false
+        checkingDirection = nil
         addresses.stop()
         if let services { polling.stop(services) }
     }
@@ -332,7 +334,7 @@ final class AppModel {
         let ticket = generation
         polling.start(identity, services: services) { [weak self] event in
             guard let self, valid(ticket), self.identity == identity else { return }
-            checkingDirection = false
+            checkingDirection = nil
             switch event {
             case let .updated(next):
                 guard accept(next, for: identity) else { return }
@@ -352,12 +354,12 @@ final class AppModel {
     }
 
     var canRefreshDirection: Bool {
-        available && canControl && canQuery && !choosingVehicle && tab != .settings && !checkingDirection && sending == nil
+        available && canControl && canQuery && !choosingVehicle && tab != .settings && checkingDirection == nil && sending == nil
     }
 
-    func refreshDirection(for owner: ProjectionIdentity) {
+    func refreshDirection(_ target: DirectionRefresh, for owner: ProjectionIdentity) {
         guard let services, owner == identity, canRefreshDirection else { return }
-        checkingDirection = true
+        checkingDirection = target
         polling.requestRefresh(services)
     }
 
@@ -431,30 +433,64 @@ final class AppModel {
     private func updateFeedback() {
         if let confirmation, !eligible(confirmation) {
             self.confirmation = nil
-            receiptID = nil
+            uncertainReceiptID = nil
             receipt = "操作条件已变化，未发送指令。"
         }
-        guard let receiptID, let entry = screen?.recent.first(where: { $0.operationID == receiptID }) else { return }
-        switch entry.phase {
-        case .confirmed: receipt = "车况已确认「\(entry.command.title)」。"
-        case .unconfirmed: receipt = "尚未收到「\(entry.command.title)」的车况确认。操作不会自动重发。"
-        default: return
+        guard let screen, !trackedOperations.isEmpty else { return }
+        // Acknowledgements, new commands and observations can arrive in different orders.
+        for entry in screen.recent where entry.source == .app && trackedOperations.contains(entry.operationID) {
+            switch entry.phase {
+            case .confirmed:
+                if uncertainReceiptID == entry.operationID { dismissReceipt() }
+            case .unconfirmed:
+                if receipt == nil {
+                    receipt = "「\(entry.command.title)」未确认，请核对车况。不会自动重发。"
+                }
+            case .rejected, .cancelled:
+                if receipt == nil { receipt = "「\(entry.command.title)」未完成，请核对车况。" }
+            default: continue
+            }
+            trackedOperations.remove(entry.operationID)
         }
-        self.receiptID = nil
+        if screen.recent.count >= 50 {
+            trackedOperations.formIntersection(screen.recent.map(\.operationID))
+        }
     }
 
     var engineCommand: VehicleCommand { VehicleActionPolicy.engineCommand(in: screen?.projection, at: now()) }
 
-    var engineDetail: String {
-        let time = Int64(now().timeIntervalSince1970 * 1000)
-        let value = screen?.projection
-        let pending = value?.engineTarget?.valid(at: time) == true
-        guard let sample = value?.engineSampleAtMs, sample > 0, sample <= time,
-              let running = value?.engineRunning else {
-            return pending ? "已受理 · 执行待核实" : "状态未知 · 启动 30 分钟"
+    var engineMeasured: Bool? {
+        guard let value = screen?.projection, let stamp = value.engineSampleAtMs,
+              stamp > 0, stamp <= Int64(now().timeIntervalSince1970 * 1000) else { return nil }
+        return value.engineRunning
+    }
+
+    func progress(for command: VehicleCommand) -> ControlProgress {
+        if let sending, sending.usesSameButton(as: command) { return .sending }
+        guard let screen, let projection = screen.projection else { return .idle }
+        let control: WidgetProjection.Control?
+        switch command {
+        case .lock, .unlock: control = projection.doorControl
+        case .openTrunk, .closeTrunk: control = projection.trunkControl
+        case .enableSentinel, .disableSentinel: control = projection.sentinelControl
+        case .comfort: control = projection.comfortControls?[command.ledgerResource]
+        case .find: return .idle
+        case .startEngine, .stopEngine:
+            guard let target = projection.engineTarget,
+                  target.valid(at: Int64(now().timeIntervalSince1970 * 1_000)),
+                  (projection.engineSampleAtMs ?? 0) <= target.acceptedAtMs else { return .idle }
+            return .pending
         }
-        let measured = "上次上报\(running ? "运行中" : "已熄火") · \(VehicleText.time(sample))"
-        return pending ? "已受理，待核实\n" + measured : measured
+        guard let control, control.deadlineMs > Int64(now().timeIntervalSince1970 * 1_000),
+              control.phase == .pending || control.phase == .sending || control.phase == .accepted else { return .idle }
+        if let target = control.optimisticValue {
+            if command == .lock && !target || command == .unlock && target { return .idle }
+        } else {
+            guard let record = screen.recent.first(where: { $0.operationID == control.id }),
+                  record.command.usesSameButton(as: command),
+                  command.isComfortControl || control.phase == .pending else { return .idle }
+        }
+        return control.phase == .accepted ? .pending : .sending
     }
 
     func direction(_ command: VehicleCommand?) -> VehicleCommand? {
@@ -486,7 +522,7 @@ final class AppModel {
         guard confirmation == request else { return }
         confirmation = nil
         guard allowed(request) else {
-            receiptID = nil
+            uncertainReceiptID = nil
             receipt = "操作条件已变化，未发送指令。"
             return
         }
@@ -495,7 +531,8 @@ final class AppModel {
 
     func dismissReceipt() {
         receipt = nil
-        receiptID = nil
+        if let uncertainReceiptID { trackedOperations.remove(uncertainReceiptID) }
+        uncertainReceiptID = nil
     }
 
     private func dispatch(_ request: ControlRequest) {
@@ -512,16 +549,18 @@ final class AppModel {
                 receipt = "操作条件已变化，未发送指令。请刷新车况。"
                 return
             }
-            let result: String
+            let result: String?
             do {
                 let outcome = try await services.perform(request.command, request.identity, binding)
                 guard valid(ticket), identity == request.identity else { return }
                 result = request.message(for: outcome)
-                if outcome.status == .accepted || outcome.status == .unknown {
-                    receiptID = outcome.entryId
+                if let id = outcome.entryId, request.command.expectsObservation,
+                   outcome.status == .accepted || outcome.status == .unknown {
+                    trackedOperations.insert(id)
+                    if outcome.status == .unknown { uncertainReceiptID = id }
                 }
-                if request.needsConfirmation, outcome.status == .accepted,
-                   let next = try? await services.current(), valid(ticket), identity == request.identity {
+                if outcome.status == .accepted, let next = try? await services.current(),
+                   valid(ticket), identity == request.identity {
                     _ = accept(next, for: request.identity)
                 }
             } catch SessionIdentityFailure.stale {
@@ -536,7 +575,7 @@ final class AppModel {
             guard valid(ticket), identity == request.identity else { return }
             sending = nil
             commandTask = nil
-            receipt = result
+            if let result { receipt = result }
             updateFeedback()
             reread()
         }

@@ -61,6 +61,7 @@ struct VehicleView: View {
         .background(LinearGradient(colors: [.blue.opacity(0.12), .clear, .teal.opacity(0.12)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea())
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) { ControlFailureNotice(model: model) }
         .toolbar(.hidden, for: .navigationBar)
         .task(id: model.available && model.tab == .vehicle && !model.choosingVehicle) {
             model.loadParking(for: identity)
@@ -95,24 +96,10 @@ struct VehicleView: View {
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).privacySensitive().disabled(!model.available)
-                .accessibilityHint("查看车辆位置、上报时间与车锁状态")
+                .accessibilityHint("查看车辆位置与车锁状态")
                 .accessibilityIdentifier("vehicle.location")
-                TimelineView(.periodic(from: .now, by: 5)) { _ in
-                    let report = VehicleText.report(screen)
-                    Button {
-                        retry += 1
-                        model.refresh()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(report).font(.caption2).monospacedDigit()
-                                .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
-                            Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
-                        }
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                    }
-                    .disabled(!model.available).accessibilityLabel("刷新车况、停车信息和地图")
-                    .accessibilityValue(report)
-                }
+                VehicleRefreshButton(model: model, screen: screen, beforeRefresh: { retry += 1 })
+                    .accessibilityLabel("刷新车况、停车信息和地图")
             }
             VehicleHeading(screen: screen, error: model.refreshError, showMileage: true)
         }
@@ -149,13 +136,25 @@ private struct VehicleStage: PreferenceKey {
     }
 }
 
-struct RefreshButton: ToolbarContent {
+struct VehicleRefreshButton: View {
     let model: AppModel
+    let screen: VehicleScreen
+    var beforeRefresh: (() -> Void)? = nil
 
-    var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button("刷新车况", systemImage: "arrow.clockwise", action: model.refresh)
-                .disabled(!model.available)
+    var body: some View {
+        let time = VehicleText.fetchLabel(screen)
+        Button {
+            beforeRefresh?()
+            model.refresh()
+        } label: {
+            HStack(spacing: 5) {
+                Text(time).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
         }
+        .buttonStyle(.plain).disabled(!model.available)
+        .accessibilityLabel("刷新车况").accessibilityValue(time)
     }
 }

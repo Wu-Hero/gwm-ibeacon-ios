@@ -1,6 +1,40 @@
+import SwiftUI
+
+/// Control glyphs represent measured state. Action titles keep the normal label color.
+public struct VehicleSwitchStyle: ViewModifier {
+    let measured: Bool?
+    @Environment(\.colorScheme) private var scheme
+
+    public static func color(_ measured: Bool?, scheme: ColorScheme) -> Color {
+        switch measured {
+        case true: .orange
+        case false: scheme == .dark ? Color(white: 0.95) : .black
+        case nil: .secondary
+        }
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .foregroundStyle(Self.color(measured, scheme: scheme))
+            .fontWeight(measured == true ? .bold : .regular)
+            .overlay(alignment: .bottomTrailing) {
+                if measured == nil {
+                    Image(systemName: "questionmark.circle.fill").font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.secondary).offset(x: 4, y: 3)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+public extension View {
+    func vehicleControlIcon(_ measured: Bool?) -> some View {
+        modifier(VehicleSwitchStyle(measured: measured))
+    }
+}
+
 #if os(iOS)
 import GWMCore
-import SwiftUI
 
 /// Colour family of one measured state. `safe`/`attention` grade a safety reading,
 /// `active`/`neutral` grade an on/off switch, and `unknown` never borrows a real colour.
@@ -118,32 +152,7 @@ public struct VehicleFlagStyle: Sendable, Equatable {
     }
 }
 
-/// One on/off switch next to its measured reading. A missing reading keeps "未知".
-public struct VehicleSwitchStyle: Sendable, Equatable {
-    public let label: String
-    public let symbol: String
-    public let tone: VehicleStateTone
-
-    public init(measured: Bool?) {
-        switch measured {
-        case true:
-            label = "开"
-            symbol = "checkmark"
-            tone = .active
-        case false:
-            label = "关"
-            symbol = "minus"
-            tone = .neutral
-        case nil:
-            label = "未知"
-            symbol = "questionmark"
-            tone = .unknown
-        }
-    }
-}
-
-/// Colour, glyph and label of one flag in a capsule. Used by the vehicle status card and
-/// by the per-window state row, so one state reads the same everywhere.
+/// Vehicle and location status chips retain their safety colors.
 public struct VehicleStateChip: View {
     public enum Size: Sendable {
         case regular

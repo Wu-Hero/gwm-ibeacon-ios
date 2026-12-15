@@ -102,8 +102,8 @@ final class CarKeyWidgetTests: XCTestCase {
         let explicit = [action(.unlock), action(.lock), action(.find)]
         let noData = WidgetSnapshot(state: .noData, projection: empty, actions: explicit)
         let first = try vehicle(CarKeyEntry(snapshot: noData, at: now))
-        XCTAssertNil(first.sampledAt)
-        XCTAssertEqual(first.status, "暂无车况")
+        XCTAssertEqual(first.fetchLabel, "暂无车况")
+        XCTAssertNil(first.status)
         XCTAssertEqual(first.controls.compactMap(\.action), explicit)
         var value = sample
         value.identity = owner
@@ -112,15 +112,20 @@ final class CarKeyWidgetTests: XCTestCase {
         let pending = WidgetSnapshot(state: .ready, projection: value, actions: explicit + [open]).forDisplay(at: now)
         XCTAssertEqual(pending.controls[3].title, "开后备箱")
         XCTAssertNil(pending.controls[3].action)
-        XCTAssertEqual(pending.statusText, "操作目标待确认")
+        XCTAssertNil(pending.statusText)
+        XCTAssertTrue(pending.controls[3].pending)
+        XCTAssertFalse(pending.controls[3].active)
+        XCTAssertFalse(pending.controls[3].available)
         let later = pending.forDisplay(at: now.addingTimeInterval(60))
         XCTAssertEqual(later.controls[3].action, open)
         XCTAssertFalse(later.controls[3].active)
+        XCTAssertFalse(later.controls[3].pending)
+        XCTAssertTrue(later.controls[3].available)
         XCTAssertNil(later.statusText)
         value.refreshFailed = true
         let failed = WidgetSnapshot(state: .stale, projection: value, actions: explicit)
             .forDisplay(at: now.addingTimeInterval(61))
-        XCTAssertEqual(failed.statusText, "刷新失败，显示上次车况")
+        XCTAssertEqual(failed.statusText, "刷新失败")
         XCTAssertEqual(failed.actions, explicit)
     }
 
@@ -146,17 +151,24 @@ final class CarKeyWidgetTests: XCTestCase {
             $0.date >= now.addingTimeInterval(60)
         })
         XCTAssertEqual(
-            try vehicle(expired).controls.map(\.active),
+            try vehicle(plan.current).controls.map(\.active),
             [false, true, false, false, true]
         )
         XCTAssertEqual(
-            try vehicle(plan.current).controls.map(\.active),
-            [true, false, false, true, false]
+            try vehicle(plan.current).controls.map(\.pending),
+            [true, false, false, true, true]
         )
+        XCTAssertEqual(
+            try vehicle(expired).controls.map(\.active),
+            [false, true, false, false, true]
+        )
+        XCTAssertFalse(try vehicle(expired).controls.contains(where: \.pending))
+        XCTAssertEqual(plan.future.count, 1)
         XCTAssertEqual(snapshot.projection, value)
         let last = try vehicle(XCTUnwrap(plan.future.last))
-        XCTAssertTrue(last.status?.contains("上次上报") == true)
-        XCTAssertEqual(last.sampledAt, now)
+        XCTAssertNil(last.status)
+        XCTAssertFalse(last.controls.contains(where: \.pending))
+        XCTAssertEqual(last.fetchLabel, value.fetchLabel)
         let late = CarKeyTimeline(snapshot: snapshot, at: expired.date)
         XCTAssertGreaterThan(late.reloadAfter, expired.date)
         XCTAssertEqual(late.current, expired)
@@ -209,11 +221,13 @@ final class CarKeyWidgetTests: XCTestCase {
         }
         XCTAssertEqual(sends, 0)
         XCTAssertEqual(result, .refresh)
-        XCTAssertTrue(result.rawValue.contains("打开 App 刷新"))
+        XCTAssertTrue(result?.rawValue.contains("打开 App 刷新") == true)
     }
 
     func testNoRetryOrGatewayText() async {
         let intent = CarActionIntent(action(.find))
+        let success = await intent.submit { _ in CommandOutcome(status: .accepted) }
+        XCTAssertNil(success)
         for status in [CommandOutcome.Status.busy, .unknown, .rejected] {
             var calls = 0
             let result = await intent.submit { _ in
@@ -221,8 +235,8 @@ final class CarKeyWidgetTests: XCTestCase {
                 return CommandOutcome(status: status, message: "private")
             }
             XCTAssertEqual(calls, 1)
-            XCTAssertNotEqual(result, .accepted)
-            XCTAssertFalse(result.rawValue.contains("private"))
+            XCTAssertNotNil(result)
+            XCTAssertFalse(result?.rawValue.contains("private") == true)
         }
     }
 

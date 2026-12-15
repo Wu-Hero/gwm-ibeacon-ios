@@ -21,12 +21,14 @@ enum ProjectionBuilder {
         var value = ledger.observed ?? WidgetProjection(
             version: 0, generatedAtMs: nowMs, identity: identity, stale: true
         )
-        value.lastFetchAtMs = max(value.lastFetchAtMs ?? 0, nowMs)
         guard let captured = sample.capturedAtMs, captured > 0, captured <= nowMs,
-              captured >= (value.sampleAtMs ?? 0) else {
+              captured >= (value.sampleAtMs ?? 0),
+              sample != VehicleSnapshot(capturedAtMs: captured) else {
             ledger.observed = value
             return
         }
+        // A repeated valid sample is a successful fetch. Discarded samples must not advance this clock.
+        value.lastFetchAtMs = max(value.lastFetchAtMs ?? 0, nowMs)
         var full = ledger.snapshot ?? VehicleSnapshot(
             capturedAtMs: value.sampleAtMs, evRangeKm: value.evRangeKm, fuelLiters: value.fuelLiters,
             batteryPercent: value.batteryPercent, locked: value.locked, trunkOpen: value.trunkOpen,

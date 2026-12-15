@@ -44,10 +44,7 @@ public struct WidgetSnapshot: Sendable, Equatable {
     public func transitionDates(after date: Date) -> [Date] {
         guard let value = projection else { return [] }
         let controls = [value.doorControl, value.trunkControl, value.sentinelControl].compactMap { $0 }
-        var dates = controls.map { $0.deadlineMs }
-        if let stamp = value.sampleAtMs, ProjectionBuilder.fresh(stamp, at: date.gwmMilliseconds) {
-            dates.append(stamp + ProjectionBuilder.freshnessMs)
-        }
+        let dates = controls.map { $0.deadlineMs }
         return Set(dates).sorted().filter { $0 > date.gwmMilliseconds }.map {
             Date(timeIntervalSince1970: Double($0) / 1000)
         }
@@ -77,25 +74,15 @@ public struct WidgetSnapshot: Sendable, Equatable {
     public var statusText: String? {
         guard let value = projection else { return nil }
         if state == .controlUnavailable { return "车控未配置 · 打开 App" }
-        if [value.doorControl, value.trunkControl, value.sentinelControl].contains(where: { $0?.optimisticValue != nil }) {
-            return "操作目标待确认"
-        }
-        if value.sampleAtMs == nil { return value.refreshFailed == true ? "刷新失败 · 暂无车况" : "暂无车况" }
-        if value.refreshFailed == true { return "刷新失败，显示上次车况" }
-        if value.trunkOpen == nil || value.sentinelOn == nil {
-            return value.stale ? "上次上报 · 部分未知" : "部分未知 · 打开 App 刷新"
-        }
-        if value.hasRetainedControls || value.hasRetainedMetrics {
-            return value.stale ? "上次上报 · 部分更早" : "部分为历史车况"
-        }
-        if value.stale { return "上次上报" }
-        return nil
+        return value.refreshFailed == true ? "刷新失败" : nil
     }
 
     public struct Control: Sendable, Equatable {
         public let title: String
         public let symbol: String
         public let active: Bool
+        public let pending: Bool
+        public let available: Bool
         public let value: String
         public let action: WidgetAction?
     }
@@ -103,35 +90,38 @@ public struct WidgetSnapshot: Sendable, Equatable {
     /// The settings preview uses these same five labels with no bindings.
     public var controls: [Control] {
         guard let projection else { return [] }
-        let locked = projection.displayLocked()
-        let trunk = projection.displayTrunkOpen()
-        let sentinel = projection.displaySentinelOn()
-        let lockState = locked.map { $0 ? "上次上报已闭锁" : "上次上报已解锁" } ?? "门锁状态未知"
-        let lockTarget = projection.doorControl?.optimisticValue.map { $0 ? "目标闭锁" : "目标解锁" } ?? lockState
-        let trunkState = trunk.map { $0 ? "上次上报已打开" : "上次上报已关闭" } ?? "状态未知"
-        let sentinelState = sentinel.map { $0 ? "上次上报已开启" : "上次上报已关闭" } ?? "状态未知"
-        let trunkTitle = projection.trunkOpen.map { $0 ? "关后备箱" : "开后备箱" } ?? "后备箱"
-        let sentinelTitle = projection.sentinelOn.map { $0 ? "关哨兵" : "开哨兵" } ?? "哨兵"
-        func allowed(_ command: VehicleCommand) -> WidgetAction? {
-            actions.first { $0.command == command }
+        let locked = projection.locked
+        let trunk = projection.trunkOpen
+        let sentinel = projection.sentinelOn
+        let lockState = locked.map { $0 ? "已闭锁" : "已解锁" } ?? "门锁状态未知"
+        let trunkState = trunk.map { $0 ? "已打开" : "已关闭" } ?? "状态未知"
+        let sentinelState = sentinel.map { $0 ? "已开启" : "已关闭" } ?? "状态未知"
+        let doorTarget = projection.doorControl?.optimisticValue
+        let date = Date(timeIntervalSince1970: Double(projection.generatedAtMs) / 1_000)
+        func control(_ title: String, _ symbol: String, _ command: VehicleCommand?,
+                     active: Bool, pending: Bool = false, value: String = "") -> Control {
+            let available = state != .controlUnavailable && (command.map {
+                VehicleActionPolicy.allowed($0, in: projection, at: date, source: .widget)
+            } ?? false)
+            let action = available ? command.flatMap { command in
+                actions.first { $0.command == command }
+            } : nil
+            return Control(title: title, symbol: symbol, active: active, pending: pending, available: available,
+                           value: pending ? value + "，处理中" : value, action: action)
         }
-        // Only offer a direction consistent with both the sample and the displayed state.
-        let trunkAction = projection.trunkOpen.flatMap { allowed($0 ? .closeTrunk : .openTrunk) }
-        let sentinelAction = projection.sentinelOn.flatMap { allowed($0 ? .disableSentinel : .enableSentinel) }
         return [
-            Control(title: "解锁", symbol: "lock.open.fill", active: locked == false, value: lockTarget,
-                    action: allowed(.unlock)),
-            Control(title: "闭锁", symbol: "lock.fill", active: locked == true, value: lockTarget,
-                    action: allowed(.lock)),
-            Control(title: "寻车", symbol: "light.beacon.max.fill", active: false, value: "", action: allowed(.find)),
-            Control(title: trunkTitle,
-                    symbol: "car.side.rear.open.fill", active: trunk == true,
-                    value: trunk == projection.trunkOpen ? trunkState : (trunk == true ? "目标打开" : "目标关闭"),
-                    action: trunk == projection.trunkOpen ? trunkAction : nil),
-            Control(title: sentinelTitle,
-                    symbol: "sentinel", active: sentinel == true,
-                    value: sentinel == projection.sentinelOn ? sentinelState : (sentinel == true ? "目标开启" : "目标关闭"),
-                    action: sentinel == projection.sentinelOn ? sentinelAction : nil)
+            control("解锁", "lock.open.fill", .unlock, active: locked == false,
+                    pending: doorTarget == false, value: lockState),
+            control("闭锁", "lock.fill", .lock, active: locked == true,
+                    pending: doorTarget == true, value: lockState),
+            control("寻车", "light.beacon.max.fill", .find, active: false),
+            control(trunk.map { $0 ? "关后备箱" : "开后备箱" } ?? "后备箱", "car.side.rear.open.fill",
+                    trunk.map { $0 ? VehicleCommand.closeTrunk : VehicleCommand.openTrunk }, active: trunk == true,
+                    pending: projection.trunkControl?.optimisticValue != nil, value: trunkState),
+            control(sentinel.map { $0 ? "关哨兵" : "开哨兵" } ?? "哨兵", "sentinel",
+                    sentinel.map { $0 ? VehicleCommand.disableSentinel : VehicleCommand.enableSentinel },
+                    active: sentinel == true,
+                    pending: projection.sentinelControl?.optimisticValue != nil, value: sentinelState)
         ]
     }
 }

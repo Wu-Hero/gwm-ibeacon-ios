@@ -30,15 +30,10 @@ extension StatusDiagnostics.Outcome {
         switch self {
         case .sessionExpired: "登录会话已失效，请重新登录后刷新车况。"
         case .authorizationFailed: "暂时无法验证车况查询权限，请稍后重试。"
-        case .businessRefused: "服务端拒绝了车况查询，保留上次采样。"
+        case .businessRefused: "车况查询未获许可。"
         case .rateLimited: "车况查询过于频繁，已降低刷新频率。"
         case .transportError: "车况请求未能完成，请检查网络连接。"
-        case .httpError: "车况服务请求失败，保留上次采样。"
-        case .missingStatus: "未收到车辆上报的车况，保留上次采样。"
-        case .missingTime: "车况缺少有效上报时间，保留上次采样。"
-        case .future: "车况上报时间晚于当前时间，保留上次采样。"
-        case .invalidResponse: "无法识别车况响应，保留上次采样。"
-        default: "车况刷新失败，保留上次采样。"
+        default: "车况刷新失败。"
         }
     }
 }

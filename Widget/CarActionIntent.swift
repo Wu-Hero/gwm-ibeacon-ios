@@ -31,35 +31,38 @@ struct CarActionIntent: AppIntent {
         }
     }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
+    func perform() async throws -> some IntentResult {
         let started = Date()
         guard let info = Bundle.main.object(forInfoDictionaryKey: "NSExtension") as? [String: Any],
               info["NSExtensionPointIdentifier"] as? String == "com.apple.widgetkit-extension" else {
-            return .result(dialog: "请从车况小组件操作")
+            throw Failure.wrongContext
         }
-        let feedback = await submit { action in
+        let failure = await submit { action in
             // The runtime validates this card's binding and starts the budget on invocation.
             let runtime = try await AppBootstrap.live(.widget)
             return try await runtime.performWidget(action, authenticated: true, started: started)
         }
-        return .result(dialog: "\(feedback.rawValue)")
+        if let failure { throw failure }
+        return .result()
     }
 
-    enum Feedback: String {
-        case accepted = "指令已受理"
+    enum Failure: String, Error, CustomLocalizedStringResourceConvertible {
+        case wrongContext = "请从车况小组件操作"
         case refresh = "车辆或车况已变化，请打开 App 刷新"
         case busy = "暂时无法操作，请稍后刷新车况"
         case unknown = "结果尚未确认，请打开 App 核对车况"
         case rejected = "操作未获受理，请打开 App 刷新车况"
         case unavailable = "无法核对车辆，请打开 App 刷新"
+
+        var localizedStringResource: LocalizedStringResource { LocalizedStringResource(stringLiteral: "\(rawValue)") }
     }
 
-    func submit(using execute: (WidgetAction) async throws -> CommandOutcome) async -> Feedback {
+    func submit(using execute: (WidgetAction) async throws -> CommandOutcome) async -> Failure? {
         guard let action else { return .refresh }
         do {
             let outcome = try await execute(action)
             switch outcome.status {
-            case .accepted: return .accepted
+            case .accepted: return nil
             case .busy: return .busy
             case .unknown: return .unknown
             case .rejected: return .rejected

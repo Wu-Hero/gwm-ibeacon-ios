@@ -5,44 +5,61 @@ import SwiftUI
 public struct VehicleActionLabel: View {
     private let symbol: String
     private let title: String
-    private let active: Bool
+    private let active: Bool?
     private let compact: Bool
+    private let pending: Bool
+    private let controlPalette: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
     @Environment(\.isEnabled) private var enabled
     @ScaledMetric(relativeTo: .body) private var iconSize = 20.0
 
-    public init(symbol: String, title: String, active: Bool, compact: Bool = false) {
+    public init(symbol: String, title: String, active: Bool?, compact: Bool = false,
+                pending: Bool = false, controlPalette: Bool = false) {
         self.symbol = symbol
         self.title = title
         self.active = active
         self.compact = compact
+        self.pending = pending
+        self.controlPalette = controlPalette
     }
 
     public var body: some View {
-        VStack(spacing: compact ? 2 : 6) {
-            Group {
-                if symbol == "sentinel" {
-                    VehicleGlyph(.sentinel, size: compact ? 16 : iconSize)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.system(size: compact ? 16 : iconSize, weight: active ? .semibold : .medium))
-                }
+        let selected = active == true
+        return VStack(spacing: compact ? 2 : 6) {
+            if controlPalette {
+                glyph.vehicleControlIcon(active)
+            } else {
+                glyph.accessibilityHidden(true)
             }
-            .accessibilityHidden(true)
             Text(title)
                 .font(compact ? .system(size: 10, weight: .semibold) : .caption.weight(.semibold))
-                .underline(active && differentiate)
+                .underline(selected && differentiate)
                 .lineLimit(compact ? 1 : nil).minimumScaleFactor(compact ? 0.8 : 1)
                 .multilineTextAlignment(.center)
         }
-        .frame(maxWidth: .infinity, minHeight: compact ? 40 : 54)
-        .foregroundStyle(active ? (scheme == .dark ? Color(red: 1, green: 0.48, blue: 0.48) :
+        .frame(maxWidth: .infinity, minHeight: compact ? 44 : 54)
+        .foregroundStyle(!controlPalette && selected ? (scheme == .dark ? Color(red: 1, green: 0.48, blue: 0.48) :
             Color(red: 0.76, green: 0.15, blue: 0.15)) : Color.primary)
-        .opacity(compact || enabled ? 1 : 0.52)
+        .opacity(compact || controlPalette || enabled ? 1 : 0.52)
+        .overlay(alignment: .topTrailing) {
+            if pending {
+                Circle().stroke(Color.secondary, lineWidth: 1.5).frame(width: 8, height: 8)
+                    .padding(3).accessibilityHidden(true)
+            }
+        }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private var glyph: some View {
+        if symbol == "sentinel" {
+            VehicleGlyph(.sentinel, size: compact ? 16 : iconSize)
+        } else {
+            Image(systemName: symbol)
+                .font(.system(size: compact ? 16 : iconSize, weight: active == true ? .semibold : .medium))
+        }
     }
 }
 

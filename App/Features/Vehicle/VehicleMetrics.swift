@@ -16,24 +16,13 @@ enum VehicleText {
             .formatted(date: .numeric, time: .standard)
     }
 
-    static func report(_ screen: VehicleScreen, at date: Date = .now) -> String {
-        let now = Int64(date.timeIntervalSince1970 * 1_000)
-        guard let stamp = screen.projection?.sampleAtMs ?? screen.snapshot?.capturedAtMs,
-              stamp > 0, stamp <= now else { return "暂无车况" }
-        let historical = screen.projection?.stale == true || now - stamp >= 300_000
-        return (historical ? "上次上报 " : "上报 ") + time(stamp)
-    }
-
-    static func reading(_ style: VehicleFlagStyle, at stamp: Int64?) -> String {
-        guard style.state != .unknown else { return style.accessibilityLabel }
-        let state = "上次上报" + style.accessibilityLabel
-        guard let stamp, stamp > 0 else { return state }
-        return state + " · " + time(stamp)
+    static func fetchLabel(_ screen: VehicleScreen) -> String {
+        if let value = screen.projection, (value.sampleAtMs ?? 0) > 0 { return value.fetchLabel }
+        return screen.snapshot?.capturedAtMs == nil ? "暂无车况" : "—"
     }
 
     static func refreshIssue(_ screen: VehicleScreen, error: String?) -> String? {
-        guard screen.projection?.refreshFailed == true else { return error }
-        return screen.projection?.sampleAtMs == nil ? "刷新失败，暂无车况" : "刷新失败，显示上次车况"
+        screen.projection?.refreshFailed == true ? "刷新失败" : error
     }
 
     static func decimal(_ number: Double?) -> String {
@@ -56,7 +45,7 @@ struct VehicleHeading: View {
                 }
             } else {
                 vehicle
-                Label(VehicleText.report(screen), systemImage: "clock")
+                Label(VehicleText.fetchLabel(screen), systemImage: "clock")
                     .foregroundStyle(.secondary).font(.caption).monospacedDigit()
             }
             if let error = VehicleText.refreshIssue(screen, error: error) {
@@ -105,10 +94,6 @@ struct VehicleMetrics: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if projection?.hasRetainedMetrics == true {
-                Label("部分仪表数据来自更早的上报", systemImage: "clock.arrow.circlepath")
-                    .font(.caption).padding(7).gwmGlass(radius: 14)
-            }
             LazyVGrid(columns: columns, spacing: 8) {
                 let electric = (snapshot?.evRangeKm ?? projection?.evRangeKm).map { String($0) } ?? "—"
                 let fuel = (snapshot?.fuelRangeKm ?? projection?.fuelRangeKm).map { String($0) } ?? "—"
@@ -155,19 +140,56 @@ struct VehicleMetrics: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// One card per wheel, in the same language as the range cards above. The dot grades
-    /// the reading only when the vehicle reports a tyre status.
     private func tire(_ title: String, _ kPa: Int?, _ degrees: Double?) -> some View {
-        let pressure = kPa?.formatted() ?? "—"
-        let temperature = VehicleText.decimal(degrees)
-        return metric(title + "轮", pressure, "kPa", "胎温 \(temperature)℃", tireTone(kPa))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(title)轮，胎压 \(pressure) 千帕，胎温 \(temperature) 摄氏度")
+        TireCard(title: title, kPa: kPa, degrees: degrees,
+                 normal: snapshot?.tires?.allNormal ?? projection?.tireNormal)
+    }
+}
+
+struct TireCard: View {
+    let title: String
+    let kPa: Int?
+    let degrees: Double?
+    let normal: Bool?
+
+    private var tone: Color {
+        guard kPa != nil, let normal else { return .secondary }
+        return normal ? .green : .orange
     }
 
-    private func tireTone(_ kPa: Int?) -> Color {
-        guard kPa != nil, let normal = snapshot?.tires?.allNormal ?? projection?.tireNormal else { return .secondary }
-        return normal ? .green : .orange
+    var body: some View {
+        let pressure = kPa?.formatted() ?? "—"
+        let temperature = VehicleText.decimal(degrees)
+        ViewThatFits(in: .horizontal) {
+            readings(pressure, temperature, compact: false).fixedSize(horizontal: true, vertical: false)
+            readings(pressure, temperature, compact: true)
+        }
+        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+        .padding(.horizontal, 5).padding(.vertical, 6).gwmGlass(radius: 16)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title)轮，胎压 \(pressure) 千帕，胎温 \(temperature) 摄氏度")
+    }
+
+    private func readings(_ pressure: String, _ temperature: String, compact: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 3) {
+                Circle().fill(tone).frame(width: 5, height: 5)
+                Text(title + "轮").font(.caption.weight(.medium))
+                if compact { unit }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(pressure).font(.subheadline.bold())
+                if !compact { unit }
+                Text(temperature == "—" ? "—" : temperature + "℃")
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 2)
+            }
+            .monospacedDigit()
+        }
+        .lineLimit(1).minimumScaleFactor(0.65)
+    }
+
+    private var unit: some View {
+        Text("kPa").font(.caption2).foregroundStyle(.secondary)
     }
 }
 

@@ -45,8 +45,8 @@ final class ComfortEntryTests: XCTestCase {
         for command in VehicleCommand.allCases {
             let request = ControlRequest(command: command, identity: owner)
             XCTAssertEqual(request.needsConfirmation, command == .startEngine || command == .stopEngine)
-            XCTAssertTrue(request.message(for: .accepted).contains("尚不能确认"))
-            XCTAssertTrue(request.message(for: .unknown).contains("不会自动重发"))
+            XCTAssertNil(request.message(for: .accepted))
+            XCTAssertTrue(request.message(for: .unknown)?.contains("不会自动重发") == true)
         }
     }
 
@@ -117,7 +117,7 @@ final class ComfortEntryTests: XCTestCase {
         let start = ControlRequest(command: .startEngine, identity: owner)
         let stop = ControlRequest(command: .stopEngine, identity: owner)
         XCTAssertEqual(model.engineCommand, .startEngine)
-        XCTAssertTrue(model.engineDetail.contains("状态未知"))
+        XCTAssertNil(model.engineMeasured)
         model.request(start)
         model.cancelConfirmation()
         model.confirm(start)
@@ -152,23 +152,44 @@ final class ComfortEntryTests: XCTestCase {
             XCTAssertTrue(model.allowed(.init(command: command, identity: stub.owner)))
         }
         XCTAssertFalse(model.allowed(.init(command: .openTrunk, identity: stub.owner)))
-        for _ in 0..<5 { model.refreshDirection(for: stub.owner) }
+        for _ in 0..<5 { model.refreshDirection(.trunk, for: stub.owner) }
         await waitForEntry { stub.manualReads == 1 }
         stub.handlers.first?(.updated(stub.screen(revision: 2)))
-        XCTAssertFalse(model.checkingDirection)
+        XCTAssertNil(model.checkingDirection)
         XCTAssertEqual(stub.commands, 0)
         XCTAssertEqual(stub.manualReads, 1)
+    }
+
+    @MainActor
+    func testAcceptedControlIsSilent() async {
+        let stub = EntryStub()
+        stub.commandResult = { _ in .init(status: .accepted, entryId: "silent") }
+        let model = stub.launch()
+        defer { model.setForeground(false); stub.commandResult = { _ in .init(status: .cancelled) } }
+        await waitForEntry { model.available && model.identity == stub.owner }
+        model.request(ControlRequest(command: .lock, identity: stub.owner))
+        await waitForEntry { stub.commands == 1 && model.sending == nil }
+        XCTAssertNil(model.receipt)
+        XCTAssertEqual(model.progress(for: .lock), .idle)
+        XCTAssertEqual(stub.commands, 1)
+    }
+
+    func testComfortProgressMatchesOnlyTheSelectedSeatLevel() {
+        let medium = VehicleCommand.comfort(.seat(.leftFront, mode: .heat, level: .medium, duration: .fifteen))
+        XCTAssertTrue(medium.usesSameButton(as: .comfort(.seat(.leftFront, mode: .heat, level: .medium, duration: .thirty))))
+        XCTAssertFalse(medium.usesSameButton(as: .comfort(.seat(.leftFront, mode: .heat, level: .high, duration: .fifteen))))
+        XCTAssertFalse(medium.usesSameButton(as: .comfort(.seat(.leftFront, mode: .ventilate, level: .medium, duration: .fifteen))))
     }
 
     func testRejectionReasonsRequireEvidenceAndDoNotEchoPrivateText() {
         let request = ControlRequest(command: .lock, identity: .init(vin: nil, ssoId: nil))
         let busy = request.message(for: CommandOutcome(status: .rejected, code: "100000", message: "远控正在执行"))
-        XCTAssertTrue(busy.contains("其他远程操作"))
+        XCTAssertTrue(busy?.contains("其他远程操作") == true)
         let refused = request.message(for: CommandOutcome(status: .rejected, code: "100000", message: "指令有误"))
-        XCTAssertFalse(refused.contains("其他远程操作"))
-        XCTAssertTrue(refused.contains("100000"))
-        XCTAssertTrue(refused.contains("指令有误"))
+        XCTAssertFalse(refused?.contains("其他远程操作") == true)
+        XCTAssertTrue(refused?.contains("100000") == true)
+        XCTAssertTrue(refused?.contains("指令有误") == true)
         let hidden = request.message(for: CommandOutcome(status: .rejected, code: "private", message: "token=private"))
-        XCTAssertFalse(hidden.contains("private"))
+        XCTAssertFalse(hidden?.contains("private") == true)
     }
 }

@@ -122,14 +122,17 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
     static func preview(at date: Date) -> Self {
         let time = Int64(date.timeIntervalSince1970 * 1_000)
         let sample = WidgetProjection(
-            version: 0, sampleAtMs: time, generatedAtMs: time, identity: .init(vin: nil, ssoId: nil),
+            version: 0, sampleAtMs: time, generatedAtMs: time, lastFetchAtMs: time, identity: .init(vin: nil, ssoId: nil),
             rangeKm: 262, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, tireNormal: true,
             windowsClosed: true, address: "示例公园停车场", locked: true, trunkOpen: false, sentinelOn: true,
             fuelRangeKm: 136
         )
+        var preview = sample
+        preview.trunkSampleAtMs = time
+        preview.sentinelSampleAtMs = time
         return Self(date: date, content: .vehicle(CarKeyVehicle(
-            status: "预览", projection: sample,
-            controls: WidgetSnapshot(state: .ready, projection: sample).controls
+            status: "预览", projection: preview,
+            controls: WidgetSnapshot(state: .ready, projection: preview).controls
         )))
     }
 }
@@ -146,7 +149,7 @@ struct CarKeyVehicle: Sendable, Equatable {
     let tireNormal: Bool?
     let windowsClosed: Bool?
     let address: String?
-    let sampledAt: Date?
+    let fetchLabel: String
     let controls: [Control]
 
     init(status: String?, projection: WidgetProjection, controls: [Control],
@@ -162,7 +165,7 @@ struct CarKeyVehicle: Sendable, Equatable {
         tireNormal = projection.tireNormal
         windowsClosed = projection.windowsClosed
         address = nonblank(projection.address)
-        sampledAt = projection.sampleAtMs.map(vehicleDate)
+        fetchLabel = projection.fetchLabel
         self.controls = controls
         self.status = status
     }

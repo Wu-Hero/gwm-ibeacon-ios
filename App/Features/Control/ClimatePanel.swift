@@ -17,37 +17,39 @@ struct ComfortControls {
         guard model.tab == .control else { return }
         model.request(.init(command: .comfort(action), identity: identity))
     }
+
+    func progress(_ action: ComfortCommand?) -> ControlProgress {
+        guard let action else { return .idle }
+        return model.progress(for: .comfort(action))
+    }
 }
 
 struct ClimatePanel: View {
     let controls: ComfortControls
     @Binding var draft: ClimateDraft
     @Environment(\.dynamicTypeSize) private var size
-    @Environment(\.colorScheme) private var scheme
     @State private var draftOnly = false
+    @State private var tappedPreset: ClimateTemperature?
 
     private var measured: VehicleComfort { controls.measured }
-    private var power: ComfortCommand? { draft.power(measured: measured) }
     private var duration: ClimateDuration { draft.duration }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 8) {
             header
             slider
-            tools
-            if draftOnly {
-                Text("温度只存为草稿，不会自动发送。")
-            } else if measured[.airConditioner] == nil {
-                Text("空调状态未知，请刷新车况。调温只存草稿。")
-            } else if measured[.airConditioner] == false {
-                Text("空调关闭时调温只存草稿，开启清洁或除霜需先开空调。")
-            } else if measured[.frontDefrost] == nil || measured[.rearDefrost] == nil {
-                Text("请刷新除霜状态，避免改变另一侧的设置。")
+            let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 3)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 8) {
+                tool("座舱清洁", "sparkles", .cabinClean,
+                     measured[.cabinClean].map { .cabinClean(on: !$0, duration: duration) })
+                tool("前除霜", "windshield.front.and.heat.waves", .frontDefrost, draft.defrost(.front, measured: measured))
+                tool("后除霜", "windshield.rear.and.heat.waves", .rearDefrost, draft.defrost(.rear, measured: measured))
+                tool("空气净化", "leaf", .purifier, measured[.purifier].map { .purifier(on: !$0, duration: duration) })
+                tool("方向盘加热", "steeringwheel", .steeringHeat,
+                     measured[.steeringHeat].map { .steeringHeat(on: !$0, duration: duration) })
             }
         }
-        .font(.caption)
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .gwmGlass(radius: 18)
+        .padding(12).gwmGlass(radius: 16)
     }
 
     private func durationLabel(_ option: ClimateDuration) -> String {
@@ -55,13 +57,12 @@ struct ClimatePanel: View {
     }
 
     private var header: some View {
-        let layout = size >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 6))
-        let action = power
-        let title = measured[.airConditioner].map { $0 ? "关空调" : "开空调" } ?? "未知"
-        let temperature = draft.preview != nil ? "预览" : (draftOnly ? "草稿" : "目标")
+        let layout = size >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        let action = draft.power(measured: measured)
+        let title = measured[.airConditioner].map { $0 ? "关空调" : "开空调" } ?? "空调未知"
         return layout {
-            HStack(spacing: 4) {
+            HStack(spacing: 8) {
                 Text("空调").font(.headline).accessibilityAddTraits(.isHeader)
                 Menu {
                     Picker("运行时长", selection: $draft.duration) {
@@ -74,141 +75,126 @@ struct ClimatePanel: View {
                         Text(durationLabel(duration)).monospacedDigit()
                         Image(systemName: "chevron.down").font(.caption2.bold())
                     }
-                    .font(.subheadline).fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 6).frame(minHeight: 36).contentShape(Rectangle())
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("运行时长").accessibilityValue(durationLabel(duration))
                 .accessibilityIdentifier("climate.duration")
             }
             HStack(spacing: 6) {
                 Spacer(minLength: 0)
-                Text("\(temperature) \(draft.displayed.rawValue)℃")
-                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+                if draftOnly && draft.preview == nil {
+                    Text("草稿").font(.caption).foregroundStyle(.secondary)
+                }
+                Text("\(draft.displayed.rawValue)℃")
+                    .font(.title2.weight(.semibold)).monospacedDigit()
+                    .accessibilityLabel("目标温度 \(draft.displayed.rawValue) 摄氏度")
                     .accessibilityIdentifier("climate.target")
                 Button {
                     guard let action else { return }
                     draftOnly = false
                     controls.send(action)
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "power").font(.body.bold())
-                        Text(title).font(.caption.weight(.semibold))
+                    HStack(spacing: 5) {
+                        Image(systemName: "power").font(.title3).vehicleControlIcon(measured[.airConditioner])
+                        Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
                     }
-                    .padding(.horizontal, 8).frame(minHeight: 36)
-                    .background(Color.accentColor.opacity(0.13), in: Capsule())
+                    .padding(.horizontal, 8).frame(minHeight: 44).contentShape(Rectangle())
                 }
+                .buttonStyle(ControlPressStyle())
                 .disabled(action.map { controls.allowed($0) } != true)
                 .accessibilityLabel(action?.title ?? "空调开关")
-                .accessibilityValue(switchValue(.airConditioner))
+                .controlFeedback(controls.progress(action), value: switchValue(.airConditioner))
                 .accessibilityIdentifier("climate.power")
             }
         }
     }
 
     private var slider: some View {
-        HStack(spacing: 8) {
-            Text("16°").foregroundStyle(.secondary)
-            Slider(value: Binding(
-                get: { Double(draft.displayed.rawValue) },
-                set: { draft.preview = ClimateTemperature.nearest(to: $0) }
-            ), in: 16...32, step: 1, onEditingChanged: { editing in
-                if !editing { finishTemperature() }
-            })
-            .accessibilityLabel("空调目标温度")
-            .accessibilityValue("\(draft.displayed.rawValue) 摄氏度")
-            .accessibilityHint("上次上报空调已开启且可操作时，松开提交一次，否则只存草稿")
-            .accessibilityIdentifier("climate.temperature")
-            Text("32°").foregroundStyle(.secondary)
+        VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Text("16°").foregroundStyle(.secondary)
+                Slider(value: Binding(
+                    get: { Double(draft.displayed.rawValue) },
+                    set: {
+                        tappedPreset = nil
+                        draft.preview = ClimateTemperature.nearest(to: $0)
+                    }
+                ), in: 16...32, step: 1, onEditingChanged: { editing in
+                    if !editing { finishTemperature(preset: nil) }
+                })
+                .tint(.primary)
+                .accessibilityLabel("空调目标温度")
+                .controlFeedback(tappedPreset == nil ? adjustmentProgress : .idle,
+                                 value: "\(draft.displayed.rawValue) 摄氏度")
+                .accessibilityHint("空调开启且可操作时，松开提交一次，否则只存草稿")
+                .accessibilityIdentifier("climate.temperature")
+                Text("32°").foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                preset("降温", "snowflake", .c18)
+                preset("升温", "sun.max", .c28)
+            }
         }
         .monospacedDigit()
         .onDisappear { draft.preview = nil }
     }
 
-    private var tools: some View {
-        let count = size >= .xxLarge ? 2 : 4
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: count), spacing: 5) {
-            tool("AUTO", "fan", .airConditioner, power)
-            tool("座舱清洁", "sparkles", .cabinClean,
-                 measured[.cabinClean].map { .cabinClean(on: !$0, duration: duration) })
-            tool("前除霜", "windshield.front.and.heat.waves", .frontDefrost, draft.defrost(.front, measured: measured))
-            tool("后除霜", "windshield.rear.and.heat.waves", .rearDefrost, draft.defrost(.rear, measured: measured))
-            tool("空气净化", "leaf", .purifier, measured[.purifier].map { .purifier(on: !$0, duration: duration) })
-            tool("方向盘加热", "steeringwheel", .steeringHeat,
-                 measured[.steeringHeat].map { .steeringHeat(on: !$0, duration: duration) })
-            preset("升温", "sun.max", .c28, .orange)
-            preset("降温", "snowflake", .c18, .blue)
-        }
-    }
-
     private func switchValue(_ sensor: ClimateSwitch) -> String {
-        measured[sensor].map { $0 ? "上次上报已开启" : "上次上报已关闭" } ?? "状态未知"
+        measured[sensor].map { $0 ? "已开启" : "已关闭" } ?? "状态未知"
     }
 
     private func tool(_ label: String, _ icon: String, _ sensor: ClimateSwitch, _ action: ComfortCommand?) -> some View {
-        let style = VehicleSwitchStyle(measured: measured[sensor])
-        let tint = style.tone.color(scheme)
-        let direction = measured[sensor].map { $0 ? "关" : "开" } ?? ""
+        let on = measured[sensor]
+        let direction = on.map { $0 ? "关" : "开" } ?? ""
+        let enabled = action.map { controls.allowed($0) } == true
         return Button {
-            if let action {
-                if sensor == .airConditioner { draftOnly = false }
-                controls.send(action)
-            }
+            if let action { controls.send(action) }
         } label: {
-            VStack(spacing: 3) {
-                HStack(spacing: 3) {
-                    Image(systemName: icon).font(.body)
-                    Image(systemName: style.symbol).font(.caption2.weight(.bold))
-                    Text(measured[sensor] == nil ? "未知" : "已" + style.label).font(.caption2)
-                }
-                Text(action == nil ? label : direction + label).font(.caption2.weight(.medium))
+            VStack(spacing: 5) {
+                Image(systemName: icon).font(.title3).vehicleControlIcon(on)
+                Text(action == nil ? label : direction + label)
+                    .font(.caption.weight(on == true ? .semibold : .regular))
+                    .foregroundStyle(enabled ? Color.primary : Color.secondary)
             }
-            .foregroundStyle(style.tone == .neutral ? Color.primary : tint)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(tint.opacity(fill(style.tone)), in: .rect(cornerRadius: 10))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(tint.opacity(style.tone == .unknown ? 0.45 : 0),
-                                  style: StrokeStyle(lineWidth: 1, dash: style.tone == .unknown ? [3, 3] : []))
-            }
-            .gwmGlass(radius: 10)
+            .frame(maxWidth: .infinity, minHeight: 52).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(action.map { controls.allowed($0) } != true)
-        .accessibilityLabel(action?.title ?? (sensor == .airConditioner ? "空调" : label))
-        .accessibilityValue(switchValue(sensor))
+        .buttonStyle(ControlPressStyle()).disabled(!enabled)
+        .accessibilityLabel(action?.title ?? label)
+        .controlFeedback(controls.progress(action), value: switchValue(sensor))
         .accessibilityIdentifier("climate.\(sensor.rawValue)")
     }
 
-    private func fill(_ tone: VehicleStateTone) -> Double {
-        switch tone {
-        case .active: 0.16
-        case .neutral, .unknown: 0
-        case .safe, .attention: 0.12
-        }
+    private var adjustmentProgress: ControlProgress {
+        if case .comfort(.airConditioner(.adjust, _, _))? = controls.model.sending { return .sending }
+        return .idle
     }
 
-    private func preset(_ title: String, _ icon: String, _ temperature: ClimateTemperature, _ color: Color) -> some View {
+    private func preset(_ title: String, _ icon: String, _ temperature: ClimateTemperature) -> some View {
         Button {
             draft.preview = temperature
-            finishTemperature()
+            finishTemperature(preset: temperature)
         } label: {
-            VStack(spacing: 3) {
-                Image(systemName: icon).font(.body).foregroundStyle(color)
-                Text("\(title) \(temperature.rawValue)°").font(.caption2.weight(.medium))
-            }
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(color.opacity(0.12), in: .rect(cornerRadius: 10))
-            .gwmGlass(radius: 10)
+            Label("\(title) \(temperature.rawValue)°", systemImage: icon)
+                .font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(.quaternary, in: .rect(cornerRadius: 10))
         }
-        .buttonStyle(.plain)
-        .accessibilityHint("上次上报空调已开启且可操作时提交一次，否则只存草稿")
+        .buttonStyle(ControlPressStyle())
+        .controlFeedback(tappedPreset == temperature ? adjustmentProgress : .idle)
+        .accessibilityHint("空调开启且可操作时提交一次，否则只存草稿")
     }
 
-    private func finishTemperature() {
+    private func finishTemperature(preset: ClimateTemperature?) {
         guard draft.preview != nil else { return }
         let controls = self.controls
         let action = draft.finish(measured: controls.measured, allowed: { controls.allowed($0) })
         draftOnly = action == nil
-        if let action { controls.send(action) }
+        if let action {
+            tappedPreset = preset
+            controls.send(action)
+        } else {
+            tappedPreset = nil
+        }
     }
 }

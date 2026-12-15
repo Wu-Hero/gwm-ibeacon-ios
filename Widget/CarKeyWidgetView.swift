@@ -8,8 +8,15 @@ import WidgetKit
 struct CarKeyWidgetView: View {
     static let vehicleURL = URL(string: "gwmibeacon://vehicle")
     let entry: CarKeyEntry
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
+        cardContent
+            .widgetURL(Self.vehicleURL)
+            .containerBackground(for: .widget) { WidgetGlassBackground(reduceTransparency: reduceTransparency) }
+    }
+
+    var cardContent: some View {
         Group {
             switch entry.content {
             case let .vehicle(vehicle):
@@ -17,7 +24,7 @@ struct CarKeyWidgetView: View {
                     rangeKm: vehicle.rangeKm, evRangeKm: vehicle.evRangeKm,
                     fuelRangeKm: vehicle.fuelRangeKm,
                     tireNormal: vehicle.tireNormal, windowsClosed: vehicle.windowsClosed,
-                    address: vehicle.address, sampledAt: vehicle.sampledAt,
+                    address: vehicle.address, fetchLabel: vehicle.fetchLabel,
                     status: vehicle.status, artwork: vehicle.artwork
                 ) {
                     ForEach(vehicle.controls, id: \.symbol) { control in
@@ -40,8 +47,6 @@ struct CarKeyWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .widgetURL(Self.vehicleURL)
-        .containerBackground(for: .widget) { WidgetGlassBackground() }
     }
 
     @ViewBuilder
@@ -61,20 +66,21 @@ struct CarKeyWidgetView: View {
     }
 
     private func controlLabel(_ control: CarKeyVehicle.Control) -> some View {
-        VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active, compact: true)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(Color.primary.opacity(control.action == nil ? 0.03 : 0.08),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .gwmGlass(radius: 12, mode: .emulated)
-            .contentShape(Rectangle())
+        VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active,
+                           compact: true, pending: control.pending)
+            .opacity(control.available || control.pending ? 1 : 0.5)
     }
 }
 
 /// WidgetKit renders a static snapshot without live blur, so the container rebuilds the
 /// glass look with translucent fills and a specular top light instead of a flat gradient.
-private struct WidgetGlassBackground: View {
+struct WidgetGlassBackground: View {
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let reduceTransparency: Bool
+
+    init(reduceTransparency: Bool) {
+        self.reduceTransparency = reduceTransparency
+    }
 
     var body: some View {
         if reduceTransparency {

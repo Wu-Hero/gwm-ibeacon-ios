@@ -78,32 +78,43 @@ struct AppServices {
     }
 }
 
-/// Compare displayed measurements and sample minutes independently of fetches and ledger revisions.
+/// Only card content, action bindings and pending deadlines can cause a reload.
 struct WidgetContent: Equatable {
     let session: VehicleSession
-    let projection: WidgetProjection?
-    private let hasRetainedControls: Bool
+    private let fetchMinute: Int64?
+    private let hasData: Bool
+    private let refreshFailed: Bool
+    private let rangeKm, evRangeKm, fuelRangeKm: Int?
+    private let tireNormal, windowsClosed, locked, trunkOpen, sentinelOn: Bool?
+    private let address: String?
+    private let controls: [WidgetProjection.Control?]
+    private let canToggleTrunk, canToggleSentinel: Bool
+    private let nextConfirmation: Int64?
 
     init(_ screen: VehicleScreen?) {
         session = screen?.session ?? .signedOut
-        hasRetainedControls = screen?.projection?.hasRetainedControls == true
-        var value = screen?.projection
-        value?.version = 0
-        value?.generatedAtMs = 0
-        value?.lastFetchAtMs = nil
-        // App-only sensors update frequently and are not rendered by the card.
-        value?.comfort = nil
-        value?.comfortControls = nil
-        value?.engineTarget = nil
-        value?.engineStartAcceptedAtMs = nil
-        value?.engineRunning = nil
-        value?.engineSampleAtMs = nil
-        value?.lockSampleAtMs = screen?.projection?.lockSampleAtMs.map { $0 / 60_000 }
-        value?.trunkSampleAtMs = screen?.projection?.trunkSampleAtMs.map { $0 / 60_000 }
-        value?.sentinelSampleAtMs = screen?.projection?.sentinelSampleAtMs.map { $0 / 60_000 }
-        value?.windowsSampleAtMs = screen?.projection?.windowsSampleAtMs.map { $0 / 60_000 }
-        value?.sampleAtMs = screen?.projection?.sampleAtMs.map { $0 / 60_000 }
-        projection = value
+        let value = screen?.projection
+        hasData = (value?.sampleAtMs ?? 0) > 0
+        fetchMinute = hasData ? value?.lastFetchAtMs.flatMap { $0 > 0 ? $0 / 60_000 : nil } : nil
+        refreshFailed = value?.refreshFailed == true
+        rangeKm = value?.rangeKm
+        evRangeKm = value?.evRangeKm
+        fuelRangeKm = value?.fuelRangeKm
+        tireNormal = value?.tireNormal
+        windowsClosed = value?.windowsClosed
+        locked = value?.locked
+        trunkOpen = value?.trunkOpen
+        sentinelOn = value?.sentinelOn
+        address = value?.address
+        controls = [value?.doorControl, value?.trunkControl, value?.sentinelControl]
+        let date = Date(timeIntervalSince1970: Double(value?.generatedAtMs ?? 0) / 1_000)
+        canToggleTrunk = ControlRequest.trunk(value).map {
+            VehicleActionPolicy.allowed($0, in: value, at: date, source: .widget)
+        } ?? false
+        canToggleSentinel = ControlRequest.sentinel(value).map {
+            VehicleActionPolicy.allowed($0, in: value, at: date, source: .widget)
+        } ?? false
+        nextConfirmation = value?.nextConfirmationAtMs
     }
 }
 
