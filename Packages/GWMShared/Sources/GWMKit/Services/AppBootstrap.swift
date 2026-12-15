@@ -1,8 +1,5 @@
 import Foundation
 import GWMCore
-#if os(iOS)
-import WidgetKit
-#endif
 
 public enum BootstrapFailure: Error, LocalizedError, Sendable, Equatable {
     case configuration, protectedData, migrationRequired, container, noCommonGroup, corrupt, unavailable
@@ -137,11 +134,8 @@ public enum AppBootstrap {
     private static func storage(_ role: Role, config: RuntimeConfiguration, available: Bool) throws -> StorageLayout {
         try StorageSelection.resolve(role, group: config.group, protectedDataAvailable: available,
             privateRoot: URL.applicationSupportDirectory.appendingPathComponent("VehicleStore", isDirectory: true),
-            onTransfer: {
-                #if os(iOS)
-                Task { @MainActor in WidgetCenter.shared.reloadTimelines(ofKind: "CarKeyWidget") }
-                #endif
-            }, resolveGroup: { try SharedContainer.resolve(configured: $0, main: .main, role: role) })
+            onTransfer: { WidgetReload.request() },
+            resolveGroup: { try SharedContainer.resolve(configured: $0, main: .main, role: role) })
     }
 
     public static func live(_ role: Role) async throws -> VehicleRuntime {

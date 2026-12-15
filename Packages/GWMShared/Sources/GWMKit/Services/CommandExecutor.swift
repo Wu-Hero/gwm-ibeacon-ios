@@ -38,7 +38,8 @@ struct CommandExecutor: Sendable {
     let ledgerStore: CommandLedgerStore
     let clock: @Sendable () -> Date
 
-    func execute(_ operation: VehicleOperation) async throws -> CommandOutcome {
+    func execute(_ operation: VehicleOperation,
+                 onAdmitted: (@Sendable () -> Void)? = nil) async throws -> CommandOutcome {
         guard let vin = operation.identity.vin, VehicleIdentity.normalizedVIN(vin) == vin else {
             throw CommandExecutionFailure.invalidVIN
         }
@@ -46,6 +47,8 @@ struct CommandExecutor: Sendable {
         if let status = try gate.reserve(operation, in: ledgerStore, clock: clock) {
             return CommandOutcome(status: status)
         }
+        // The reservation is durable: render its target before waiting for the network.
+        onAdmitted?()
         let request: GatewayRequest
         let headers: SessionHeaders
         let timeout: TimeInterval

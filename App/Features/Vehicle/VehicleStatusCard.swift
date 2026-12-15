@@ -20,10 +20,10 @@ struct VehicleStatusCard: View {
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns),
                   alignment: .leading, spacing: 6) {
-            VehicleStateChip(VehicleFlagStyle.lock(projection?.locked ?? snapshot?.locked))
+            VehicleStateChip(VehicleFlagStyle.lock(projection?.displayLocked() ?? snapshot?.locked))
             VehicleStateChip(VehicleFlagStyle.windows(snapshot?.windowsClosed ?? projection?.windowsClosed))
-            VehicleStateChip(VehicleFlagStyle.trunk(projection?.trunkOpen ?? snapshot?.trunkOpen))
-            VehicleStateChip(VehicleFlagStyle.sentinel(projection?.sentinelOn ?? snapshot?.sentinelOn))
+            VehicleStateChip(VehicleFlagStyle.trunk(projection?.displayTrunkOpen() ?? snapshot?.trunkOpen))
+            VehicleStateChip(VehicleFlagStyle.sentinel(projection?.displaySentinelOn() ?? snapshot?.sentinelOn))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10).padding(.vertical, 9)

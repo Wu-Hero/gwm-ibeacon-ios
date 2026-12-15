@@ -4,14 +4,10 @@ import GWMKit
 
 enum DirectionRefresh: Equatable { case trunk, sentinel }
 
-enum ControlProgress: Equatable { case idle, sending, pending }
-
 /// Capture direction and owner at render time. Never reinterpret a tap as a toggle on a later sample.
 struct ControlRequest: Equatable {
     let command: VehicleCommand
     let identity: ProjectionIdentity
-
-    var needsConfirmation: Bool { command == .startEngine || command == .stopEngine }
 
     static func trunk(_ projection: WidgetProjection?) -> VehicleCommand? {
         projection?.trunkOpen.map { $0 ? .closeTrunk : .openTrunk }
@@ -55,22 +51,6 @@ struct ControlRequest: Equatable {
 }
 
 extension VehicleCommand {
-    var isComfortControl: Bool {
-        if case .comfort = self { return true }
-        return false
-    }
-
-    /// A new duration or a changed switch direction does not move a pending marker to another button.
-    func usesSameButton(as other: VehicleCommand) -> Bool {
-        switch (self, other) {
-        case (.startEngine, .stopEngine), (.stopEngine, .startEngine),
-             (.enableSentinel, .disableSentinel), (.disableSentinel, .enableSentinel),
-             (.openTrunk, .closeTrunk), (.closeTrunk, .openTrunk): true
-        case let (.comfort(first), .comfort(second)): first.usesSameButton(as: second)
-        default: self == other
-        }
-    }
-
     var title: String {
         switch self {
         case .unlock: "解锁"
@@ -107,18 +87,6 @@ extension VehicleCorner {
 }
 
 extension ComfortCommand {
-    func usesSameButton(as other: ComfortCommand) -> Bool {
-        switch (self, other) {
-        case let (.airConditioner(a, first, _), .airConditioner(b, second, _)):
-            return a == .adjust || b == .adjust ? a == b && first == second : true
-        case let (.seat(a, modeA, levelA, _), .seat(b, modeB, levelB, _)):
-            return a == b && modeA == modeB && levelA == levelB
-        case let (.defrost(a, _, _, _), .defrost(b, _, _, _)): return a == b
-        case (.purifier, .purifier), (.cabinClean, .cabinClean), (.steeringHeat, .steeringHeat): return true
-        default: return self == other
-        }
-    }
-
     var title: String {
         func toggle(_ name: String, _ on: Bool) -> String { (on ? "开启" : "关闭") + name }
         switch self {
@@ -166,21 +134,5 @@ struct ClimateDraft {
         let command = ComfortCommand.airConditioner(.adjust, temperature: preview, duration: duration)
         guard measured[.airConditioner] == true, allowed(command) else { return nil }
         return command
-    }
-}
-
-extension WidgetProjection.Phase {
-    var statusText: String {
-        switch self {
-        case .none: "—"
-        case .pending: "等待发送"
-        case .sending: "正在发送"
-        case .accepted: "网关已受理"
-        case .unknown: "结果未知"
-        case .rejected: "网关已拒绝"
-        case .cancelled: "已取消"
-        case .confirmed: "车况已确认"
-        case .unconfirmed: "车况未确认"
-        }
     }
 }

@@ -184,4 +184,39 @@ final class VehicleArtworkTests: ServiceTestCase {
         XCTAssertNil(switched.projection?.sampleAtMs)
         XCTAssertNil(switched.projection?.locked)
     }
+
+    func testControlBackgroundIsWideJPEGAndNeverLeaksIntoTheWidget() async throws {
+        let app = try await runtime(.app)
+        let widget = try await runtime(.widget)
+        let draft = try await VehicleArtwork(try picture(.jpeg), for: .controlBackground)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(draft.data as CFData, nil))
+        let type = try XCTUnwrap(CGImageSourceGetType(source))
+        XCTAssertEqual(type as String, UTType.jpeg.identifier)
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertLessThanOrEqual(max(image.width, image.height), 1600)
+        XCTAssertEqual(image.width, image.height * 2)
+        XCTAssertNil(draft.data.range(of: Data("TEST-ARTIST".utf8)))
+        XCTAssertLessThanOrEqual(draft.data.count, VehicleArtwork.byteLimit)
+
+        try await app.saveArtwork(draft, for: owner)
+        let saved = try await app.artwork(.controlBackground, for: owner)
+        XCTAssertEqual(saved, draft.data)
+        let names = try FileManager.default.contentsOfDirectory(atPath: layout.directory("artwork").path)
+        XCTAssertTrue(names.contains { $0.hasSuffix("-controlBackground.jpg") })
+        let beforeVehicleArtwork = try await widget.widgetSnapshot(allowDueReadback: false)
+        XCTAssertNil(beforeVehicleArtwork.artwork)
+
+        // The widget card keeps showing only the vehicle artwork.
+        let vehicle = try await VehicleArtwork(try picture(), for: .vehicle)
+        try await app.saveArtwork(vehicle, for: owner)
+        let snapshot = try await widget.widgetSnapshot(allowDueReadback: false)
+        XCTAssertEqual(snapshot.artwork, vehicle.data)
+
+        try await app.resetArtwork(.controlBackground, for: owner)
+        let reset = try await app.artwork(.controlBackground, for: owner)
+        XCTAssertNil(reset)
+        let retained = try await app.artwork(.vehicle, for: owner)
+        XCTAssertEqual(retained, vehicle.data)
+    }
+
 }

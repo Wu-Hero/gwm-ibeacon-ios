@@ -339,10 +339,7 @@ final class ScreenTests: XCTestCase {
         try await capture(RootView(model: model), "control")
         try await capture(RootView(model: model), "control-dark", dark: true)
         try await capture(NavigationStack {
-            ControlView(model: model, screen: screen, identity: owner, frontOnly: true, expanded: false)
-        }, "front-seats", height: 1120)
-        try await capture(NavigationStack {
-            ControlView(model: model, screen: screen, identity: owner, frontOnly: false, expanded: true)
+            ControlView(model: model, screen: screen, identity: owner, expanded: true)
         }, "surround", height: 1480, dark: true)
         model.selectTab(.settings)
         try await capture(RootView(model: model), "settings", dark: true)
@@ -385,7 +382,7 @@ final class ScreenTests: XCTestCase {
             let fetched = VehicleText.fetchLabel(screen)
             if let sample = projection?.sampleAtMs {
                 XCTAssertGreaterThan(sample, 0)
-                XCTAssertEqual(fetched.hasPrefix("获取于 "), projection?.lastFetchAtMs != nil)
+                XCTAssertEqual(fetched != "—" && fetched != "暂无车况", projection?.lastFetchAtMs != nil)
                 XCTAssertFalse(fetched.contains("上报"))
             } else {
                 XCTAssertEqual(fetched, "暂无车况")
@@ -454,7 +451,7 @@ final class ScreenTests: XCTestCase {
         XCTAssertEqual(partial.projection?.hasRetainedMetrics, true)
         XCTAssertEqual(partial.projection?.hasRetainedControls, true)
         let fetched = VehicleText.fetchLabel(partial)
-        XCTAssertTrue(fetched.hasPrefix("获取于 "))
+        XCTAssertNotNil(fetched.range(of: #"^\d{2}/\d{2} \d{2}:\d{2}$"#, options: .regularExpression))
         XCTAssertFalse(fetched.contains("上报"))
         XCTAssertEqual(VehicleText.fetchLabel(partial), fetched)
 

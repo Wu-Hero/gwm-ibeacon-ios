@@ -32,7 +32,7 @@ final class ComfortEntryTests: XCTestCase {
         XCTAssertEqual(draft.power(measured: measured), .airConditioner(.stop, temperature: .c24, duration: .thirty))
     }
 
-    func testDefrostPreservesMeasuredSideAndEngineRetainsConfirmation() {
+    func testDefrostPreservesMeasuredSideAndAcceptedOutcomeIsSilent() {
         var measured = VehicleComfort()
         let draft = ClimateDraft()
         XCTAssertNil(draft.defrost(.front, measured: measured))
@@ -44,7 +44,6 @@ final class ComfortEntryTests: XCTestCase {
         let owner = ProjectionIdentity(vin: String(repeating: "A", count: 17), ssoId: "fixture", identityEpoch: "first")
         for command in VehicleCommand.allCases {
             let request = ControlRequest(command: command, identity: owner)
-            XCTAssertEqual(request.needsConfirmation, command == .startEngine || command == .stopEngine)
             XCTAssertNil(request.message(for: CommandOutcome(status: .accepted)))
             XCTAssertTrue(request.message(for: CommandOutcome(status: .unknown))?.contains("不会自动重发") == true)
         }
@@ -70,8 +69,6 @@ final class ComfortEntryTests: XCTestCase {
         var draft = ClimateDraft()
         for duration in ClimateDuration.allCases { draft.duration = duration }
         for value in 16...28 { draft.preview = ClimateTemperature.nearest(to: Double(value)) }
-        XCTAssertEqual(SeatPanel.corners(frontOnly: true), [.leftFront, .rightFront])
-        XCTAssertEqual(SeatPanel.corners(frontOnly: false), VehicleCorner.allCases)
         XCTAssertEqual(controls.measured[.rightBack, .ventilate], .high)
         XCTAssertTrue(controls.measured.isHistorical(.rightBack, .ventilate, relativeTo: stamp, at: .now))
         XCTAssertEqual(stub.commands, 0)
@@ -98,7 +95,7 @@ final class ComfortEntryTests: XCTestCase {
     }
 
     @MainActor
-    func testSingleEngineButtonConfirmationDirectionAndRollback() async throws {
+    func testSingleEngineButtonDirectionAndRollbackWithoutConfirmation() async throws {
         let stub = EntryStub()
         let owner = stub.owner
         let stamp: Int64 = 1_760_000_000_000
@@ -118,27 +115,18 @@ final class ComfortEntryTests: XCTestCase {
         let stop = ControlRequest(command: .stopEngine, identity: owner)
         XCTAssertEqual(model.engineCommand, .startEngine)
         XCTAssertNil(model.engineMeasured)
+        // The first tap dispatches; a second tap while in flight is ignored.
         model.request(start)
-        model.cancelConfirmation()
-        model.confirm(start)
-        XCTAssertEqual(stub.commands, 0)
         model.request(start)
-        XCTAssertEqual(model.confirmation, start)
-        model.confirm(start)
-        model.confirm(start)
         await waitForEntry { model.sending == nil && model.engineCommand == .stopEngine }
         XCTAssertEqual(stub.performed, [.startEngine])
         XCTAssertFalse(model.allowed(start))
         model.request(stop)
-        model.confirm(stop)
-        await waitForEntry { model.sending == nil }
+        await waitForEntry { model.sending == nil && model.receipt?.contains("车辆状态不满足") == true }
         XCTAssertEqual(model.engineCommand, .stopEngine)
-        XCTAssertTrue(model.receipt?.contains("车辆状态不满足") == true)
-        model.request(stop)
-        stub.handlers.first?(.updated(stub.screen(revision: 3)))
-        XCTAssertNil(model.confirmation)
-        model.confirm(stop)
         XCTAssertEqual(stub.performed, [.startEngine, .stopEngine])
+        stub.handlers.first?(.updated(stub.screen(revision: 3)))
+        await waitForEntry { model.screen?.revision == 3 }
         XCTAssertEqual(model.engineCommand, .startEngine)
     }
 
@@ -170,15 +158,7 @@ final class ComfortEntryTests: XCTestCase {
         model.request(ControlRequest(command: .lock, identity: stub.owner))
         await waitForEntry { stub.commands == 1 && model.sending == nil }
         XCTAssertNil(model.receipt)
-        XCTAssertEqual(model.progress(for: .lock), .idle)
         XCTAssertEqual(stub.commands, 1)
-    }
-
-    func testComfortProgressMatchesOnlyTheSelectedSeatLevel() {
-        let medium = VehicleCommand.comfort(.seat(.leftFront, mode: .heat, level: .medium, duration: .fifteen))
-        XCTAssertTrue(medium.usesSameButton(as: .comfort(.seat(.leftFront, mode: .heat, level: .medium, duration: .thirty))))
-        XCTAssertFalse(medium.usesSameButton(as: .comfort(.seat(.leftFront, mode: .heat, level: .high, duration: .fifteen))))
-        XCTAssertFalse(medium.usesSameButton(as: .comfort(.seat(.leftFront, mode: .ventilate, level: .medium, duration: .fifteen))))
     }
 
     func testRejectionReasonsRequireEvidenceAndDoNotEchoPrivateText() {

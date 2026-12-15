@@ -181,8 +181,12 @@ enum ProjectionBuilder {
         value.sentinelControl = control(sentinel, target: sentinel?.target?.sentinelOn, observationMs: value.sentinelSampleAtMs)
         var active: [CommandLedgerEntry.Resource: WidgetProjection.Control] = [:]
         for entry in ledger.entries where entry.isOpen && (entry.deadlineMs ?? 0) > nowMs {
-            guard let command = VehicleCommand(rawValue: entry.command), case .comfort = command else { continue }
-            active[entry.resource] = control(entry, target: nil, observationMs: nil)
+            guard let command = VehicleCommand(rawValue: entry.command), case .comfort = command,
+                  let deadline = entry.deadlineMs else { continue }
+            active[entry.resource] = WidgetProjection.Control(
+                id: entry.id, phase: entry.phase, deadlineMs: deadline, optimisticValue: nil,
+                optimisticComfort: showsTarget(entry, nil) ? entry.target?.comfort : nil
+            )
         }
         value.comfortControls = active.isEmpty ? nil : active
         return value
@@ -192,8 +196,17 @@ enum ProjectionBuilder {
         _ entry: CommandLedgerEntry?, target: Bool?, observationMs: Int64?
     ) -> WidgetProjection.Control? {
         guard let entry, let deadline = entry.deadlineMs else { return nil }
-        let showTarget = entry.isOpen && (entry.phase == .sending || entry.phase == .accepted)
-            && !entry.hasNewEvidence(at: observationMs)
-        return .init(id: entry.id, phase: entry.phase, deadlineMs: deadline, optimisticValue: showTarget ? target : nil)
+        return .init(id: entry.id, phase: entry.phase, deadlineMs: deadline,
+                     optimisticValue: showsTarget(entry, observationMs) ? target : nil)
+    }
+
+    /// A pending target drives the button before the gateway answers. Every rejected,
+    /// cancelled, unanswered or expired phase falls back to the measured value.
+    private static func showsTarget(_ entry: CommandLedgerEntry, _ observationMs: Int64?) -> Bool {
+        guard entry.isOpen else { return false }
+        switch entry.phase {
+        case .pending, .sending, .accepted: return !entry.hasNewEvidence(at: observationMs)
+        default: return false
+        }
     }
 }

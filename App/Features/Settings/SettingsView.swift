@@ -38,7 +38,7 @@ struct SettingsView: View {
                 NavigationLink {
                     ArtworkSettingsView(model: model, identity: identity)
                 } label: {
-                    row("车辆图片与定位图标", "自定义车辆外观和地图标记", "photo.fill", .blue)
+                    row("自定义图片", "车控页背景、组件车辆图片和地图标记", "photo.fill", .blue)
                 }.disabled(model.runtime == nil)
             }
             Section("记录与支持") {

@@ -229,7 +229,8 @@ public struct VehicleService: Sendable {
                                 id: id, observationBinding: binding)
     }
 
-    public func execute(_ operation: VehicleOperation) async throws -> CommandOutcome {
+    public func execute(_ operation: VehicleOperation,
+                        onAdmitted: (@Sendable () -> Void)? = nil) async throws -> CommandOutcome {
         guard try selectedIdentity().matches(operation.identity) else { throw SessionIdentityFailure.stale }
         guard operation.isCurrent(at: clock()), !Task.isCancelled else { return .init(status: .cancelled) }
         do {
@@ -238,7 +239,7 @@ public struct VehicleService: Sendable {
             return .init(status: .cancelled)
         }
         guard operation.isCurrent(at: clock()), !Task.isCancelled else { return .init(status: .cancelled) }
-        return try await executor.execute(operation)
+        return try await executor.execute(operation, onAdmitted: onAdmitted)
     }
 
     private func prepareCredentials(for operation: VehicleOperation) async throws {

@@ -7,6 +7,7 @@ import SwiftUI
 struct ComfortControls {
     let model: AppModel
     let identity: ProjectionIdentity
+    /// Measured readings with any accepted or in-flight target applied.
     let measured: VehicleComfort
 
     func allowed(_ action: ComfortCommand) -> Bool {
@@ -17,11 +18,6 @@ struct ComfortControls {
         guard model.tab == .control else { return }
         model.request(.init(command: .comfort(action), identity: identity))
     }
-
-    func progress(_ action: ComfortCommand?) -> ControlProgress {
-        guard let action else { return .idle }
-        return model.progress(for: .comfort(action))
-    }
 }
 
 struct ClimatePanel: View {
@@ -29,25 +25,23 @@ struct ClimatePanel: View {
     @Binding var draft: ClimateDraft
     @Environment(\.dynamicTypeSize) private var size
     @State private var draftOnly = false
-    @State private var tappedPreset: ClimateTemperature?
 
     private var measured: VehicleComfort { controls.measured }
     private var duration: ClimateDuration { draft.duration }
+
+    private struct Tool: Identifiable {
+        let id: String
+        let label: String
+        let icon: String
+        let sensor: ClimateSwitch
+        let action: ComfortCommand?
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
             slider
-            let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 3)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 8) {
-                tool("座舱清洁", "sparkles", .cabinClean,
-                     measured[.cabinClean].map { .cabinClean(on: !$0, duration: duration) })
-                tool("前除霜", "windshield.front.and.heat.waves", .frontDefrost, draft.defrost(.front, measured: measured))
-                tool("后除霜", "windshield.rear.and.heat.waves", .rearDefrost, draft.defrost(.rear, measured: measured))
-                tool("空气净化", "leaf", .purifier, measured[.purifier].map { .purifier(on: !$0, duration: duration) })
-                tool("方向盘加热", "steeringwheel", .steeringHeat,
-                     measured[.steeringHeat].map { .steeringHeat(on: !$0, duration: duration) })
-            }
+            tools
         }
         .padding(12).gwmGlass(radius: 16)
     }
@@ -97,104 +91,90 @@ struct ClimatePanel: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "power").font(.title3).vehicleControlIcon(measured[.airConditioner])
-                        Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                        Text(title).font(.subheadline.weight(.medium)).vehicleControlText(measured[.airConditioner])
                     }
                     .padding(.horizontal, 8).frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(ControlPressStyle())
                 .disabled(action.map { controls.allowed($0) } != true)
                 .accessibilityLabel(action?.title ?? "空调开关")
-                .controlFeedback(controls.progress(action), value: switchValue(.airConditioner))
+                .accessibilityValue(switchValue(.airConditioner))
                 .accessibilityIdentifier("climate.power")
             }
         }
     }
 
     private var slider: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 8) {
-                Text("16°").foregroundStyle(.secondary)
-                Slider(value: Binding(
-                    get: { Double(draft.displayed.rawValue) },
-                    set: {
-                        tappedPreset = nil
-                        draft.preview = ClimateTemperature.nearest(to: $0)
-                    }
-                ), in: 16...32, step: 1, onEditingChanged: { editing in
-                    if !editing { finishTemperature(preset: nil) }
-                })
-                .tint(.primary)
-                .accessibilityLabel("空调目标温度")
-                .controlFeedback(tappedPreset == nil ? adjustmentProgress : .idle,
-                                 value: "\(draft.displayed.rawValue) 摄氏度")
-                .accessibilityHint("空调开启且可操作时，松开提交一次，否则只存草稿")
-                .accessibilityIdentifier("climate.temperature")
-                Text("32°").foregroundStyle(.secondary)
-            }
-            HStack(spacing: 8) {
-                preset("降温", "snowflake", .c18)
-                preset("升温", "sun.max", .c28)
-            }
+        HStack(spacing: 8) {
+            Text("16°").foregroundStyle(.secondary)
+            Slider(value: Binding(
+                get: { Double(draft.displayed.rawValue) },
+                set: { draft.preview = ClimateTemperature.nearest(to: $0) }
+            ), in: 16...32, step: 1, onEditingChanged: { editing in
+                if !editing { commitTemperature() }
+            })
+            .tint(.primary)
+            .accessibilityLabel("空调目标温度")
+            .accessibilityValue("\(draft.displayed.rawValue) 摄氏度")
+            .accessibilityHint("空调开启且可操作时，松开提交一次，否则只存草稿")
+            .accessibilityIdentifier("climate.temperature")
+            Text("32°").foregroundStyle(.secondary)
         }
         .monospacedDigit()
         .onDisappear { draft.preview = nil }
+    }
+
+    @ViewBuilder private var tools: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 3)
+        let row = Array(repeating: GridItem(.flexible(), spacing: 4), count: 6)
+        // Six icon-only toggles share one row; accessibility text sizes wrap to two rows of three.
+        LazyVGrid(columns: size.isAccessibilitySize ? columns : row, spacing: 4) {
+            ForEach(toolItems) { item in tool(item) }
+        }
+    }
+
+    private var toolItems: [Tool] {
+        [
+            Tool(id: "auto", label: "自动空调", icon: "fan", sensor: .airConditioner,
+                 action: draft.power(measured: measured)),
+            Tool(id: "cabinClean", label: "座舱清洁", icon: "sparkles", sensor: .cabinClean,
+                 action: measured[.cabinClean].map { .cabinClean(on: !$0, duration: duration) }),
+            Tool(id: "frontDefrost", label: "前除霜", icon: "windshield.front.and.heat.waves", sensor: .frontDefrost,
+                 action: draft.defrost(.front, measured: measured)),
+            Tool(id: "rearDefrost", label: "后除霜", icon: "windshield.rear.and.heat.waves", sensor: .rearDefrost,
+                 action: draft.defrost(.rear, measured: measured)),
+            Tool(id: "purifier", label: "空气净化", icon: "leaf", sensor: .purifier,
+                 action: measured[.purifier].map { .purifier(on: !$0, duration: duration) }),
+            Tool(id: "steeringHeat", label: "方向盘加热", icon: "steeringwheel.and.heat.waves",
+                 sensor: .steeringHeat,
+                 action: measured[.steeringHeat].map { .steeringHeat(on: !$0, duration: duration) })
+        ]
     }
 
     private func switchValue(_ sensor: ClimateSwitch) -> String {
         measured[sensor].map { $0 ? "已开启" : "已关闭" } ?? "状态未知"
     }
 
-    private func tool(_ label: String, _ icon: String, _ sensor: ClimateSwitch, _ action: ComfortCommand?) -> some View {
-        let on = measured[sensor]
-        let direction = on.map { $0 ? "关" : "开" } ?? ""
-        let enabled = action.map { controls.allowed($0) } == true
+    private func tool(_ item: Tool) -> some View {
+        let on = measured[item.sensor]
+        let enabled = item.action.map { controls.allowed($0) } == true
         return Button {
-            if let action { controls.send(action) }
+            if let action = item.action { controls.send(action) }
         } label: {
-            VStack(spacing: 5) {
-                Image(systemName: icon).font(.title3).vehicleControlIcon(on)
-                Text(action == nil ? label : direction + label)
-                    .font(.caption.weight(on == true ? .semibold : .regular))
-                    .foregroundStyle(enabled ? Color.primary : Color.secondary)
-            }
-            .frame(maxWidth: .infinity, minHeight: 52).contentShape(Rectangle())
+            Image(systemName: item.icon).font(.title3).vehicleControlIcon(on)
+                .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(ControlPressStyle()).disabled(!enabled)
-        .accessibilityLabel(action?.title ?? label)
-        .controlFeedback(controls.progress(action), value: switchValue(sensor))
-        .accessibilityIdentifier("climate.\(sensor.rawValue)")
+        .accessibilityLabel(item.action?.title ?? item.label)
+        .accessibilityValue(switchValue(item.sensor))
+        .accessibilityIdentifier("climate.\(item.sensor.rawValue)")
     }
 
-    private var adjustmentProgress: ControlProgress {
-        if case .comfort(.airConditioner(.adjust, _, _))? = controls.model.sending { return .sending }
-        return .idle
-    }
-
-    private func preset(_ title: String, _ icon: String, _ temperature: ClimateTemperature) -> some View {
-        Button {
-            draft.preview = temperature
-            finishTemperature(preset: temperature)
-        } label: {
-            Label("\(title) \(temperature.rawValue)°", systemImage: icon)
-                .font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(.quaternary, in: .rect(cornerRadius: 10))
-        }
-        .buttonStyle(ControlPressStyle())
-        .controlFeedback(tappedPreset == temperature ? adjustmentProgress : .idle)
-        .accessibilityHint("空调开启且可操作时提交一次，否则只存草稿")
-    }
-
-    private func finishTemperature(preset: ClimateTemperature?) {
+    private func commitTemperature() {
         guard draft.preview != nil else { return }
         let controls = self.controls
         let action = draft.finish(measured: controls.measured, allowed: { controls.allowed($0) })
         draftOnly = action == nil
-        if let action {
-            tappedPreset = preset
-            controls.send(action)
-        } else {
-            tappedPreset = nil
-        }
+        if let action { controls.send(action) }
     }
 }

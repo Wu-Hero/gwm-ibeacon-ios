@@ -151,6 +151,7 @@ struct TireCard: View {
     let kPa: Int?
     let degrees: Double?
     let normal: Bool?
+    @ScaledMetric(relativeTo: .caption2) private var unitSize: CGFloat = 10
 
     private var tone: Color {
         guard kPa != nil, let normal else { return .secondary }
@@ -160,36 +161,32 @@ struct TireCard: View {
     var body: some View {
         let pressure = kPa?.formatted() ?? "—"
         let temperature = VehicleText.decimal(degrees)
-        ViewThatFits(in: .horizontal) {
-            readings(pressure, temperature, compact: false).fixedSize(horizontal: true, vertical: false)
-            readings(pressure, temperature, compact: true)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 3) {
+                Circle().fill(tone).frame(width: 5, height: 5)
+                Text(title + "轮").font(.caption.weight(.medium))
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(pressure).font(.subheadline.bold())
+                unit("kPa")
+                if temperature == "—" {
+                    Text("—").font(.caption).foregroundStyle(.secondary).padding(.leading, 2)
+                } else {
+                    Text(temperature).font(.caption).foregroundStyle(.secondary).padding(.leading, 2)
+                    unit("℃")
+                }
+            }
+            .lineLimit(1).minimumScaleFactor(0.7)
         }
+        .monospacedDigit()
         .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
         .padding(.horizontal, 5).padding(.vertical, 6).gwmGlass(radius: 16)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title)轮，胎压 \(pressure) 千帕，胎温 \(temperature) 摄氏度")
     }
 
-    private func readings(_ pressure: String, _ temperature: String, compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 3) {
-                Circle().fill(tone).frame(width: 5, height: 5)
-                Text(title + "轮").font(.caption.weight(.medium))
-                if compact { unit }
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(pressure).font(.subheadline.bold())
-                if !compact { unit }
-                Text(temperature == "—" ? "—" : temperature + "℃")
-                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 2)
-            }
-            .monospacedDigit()
-        }
-        .lineLimit(1).minimumScaleFactor(0.65)
-    }
-
-    private var unit: some View {
-        Text("kPa").font(.caption2).foregroundStyle(.secondary)
+    private func unit(_ text: String) -> some View {
+        Text(text).font(.system(size: unitSize, weight: .medium)).foregroundStyle(.secondary)
     }
 }
 

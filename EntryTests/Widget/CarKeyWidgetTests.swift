@@ -110,16 +110,14 @@ final class CarKeyWidgetTests: XCTestCase {
         value.trunkControl = .init(id: "tap", phase: .accepted, deadlineMs: ms + 60_000, optimisticValue: true)
         let open = action(.openTrunk)
         let pending = WidgetSnapshot(state: .ready, projection: value, actions: explicit + [open]).forDisplay(at: now)
-        XCTAssertEqual(pending.controls[3].title, "开后备箱")
+        XCTAssertEqual(pending.controls[3].title, "关后备箱")
         XCTAssertNil(pending.controls[3].action)
         XCTAssertNil(pending.statusText)
-        XCTAssertTrue(pending.controls[3].pending)
-        XCTAssertFalse(pending.controls[3].active)
+        XCTAssertTrue(pending.controls[3].active)
         XCTAssertFalse(pending.controls[3].available)
         let later = pending.forDisplay(at: now.addingTimeInterval(60))
         XCTAssertEqual(later.controls[3].action, open)
         XCTAssertFalse(later.controls[3].active)
-        XCTAssertFalse(later.controls[3].pending)
         XCTAssertTrue(later.controls[3].available)
         XCTAssertNil(later.statusText)
         value.refreshFailed = true
@@ -152,22 +150,16 @@ final class CarKeyWidgetTests: XCTestCase {
         })
         XCTAssertEqual(
             try vehicle(plan.current).controls.map(\.active),
-            [false, true, false, false, true]
-        )
-        XCTAssertEqual(
-            try vehicle(plan.current).controls.map(\.pending),
-            [true, false, false, true, true]
+            [true, false, false, true, false]
         )
         XCTAssertEqual(
             try vehicle(expired).controls.map(\.active),
             [false, true, false, false, true]
         )
-        XCTAssertFalse(try vehicle(expired).controls.contains(where: \.pending))
         XCTAssertEqual(plan.future.count, 1)
         XCTAssertEqual(snapshot.projection, value)
         let last = try vehicle(XCTUnwrap(plan.future.last))
         XCTAssertNil(last.status)
-        XCTAssertFalse(last.controls.contains(where: \.pending))
         XCTAssertEqual(last.fetchLabel, value.fetchLabel)
         let late = CarKeyTimeline(snapshot: snapshot, at: expired.date)
         XCTAssertGreaterThan(late.reloadAfter, expired.date)

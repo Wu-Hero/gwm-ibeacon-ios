@@ -18,6 +18,7 @@ struct ArtworkSettingsView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("图片仅保存在本机，按账号和车辆分别管理。支持 PNG、JPEG、HEIC 和 WebP 静态图片，每张不超过 2 MB。")
                         .font(.footnote).foregroundStyle(.secondary)
+                    ArtworkEditor(model: model, runtime: runtime, identity: identity, kind: .controlBackground)
                     ArtworkEditor(model: model, runtime: runtime, identity: identity, kind: .vehicle)
                     ArtworkEditor(model: model, runtime: runtime, identity: identity, kind: .marker)
                 }
@@ -28,7 +29,7 @@ struct ArtworkSettingsView: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("车辆图片与定位图标")
+        .navigationTitle("自定义图片")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -64,13 +65,27 @@ private struct ArtworkEditor: View {
     @State private var readFailed = false
     @State private var error: String?
 
-    private var title: String { kind == .vehicle ? "小组件车辆图片" : "地图定位图标" }
+    private var title: String {
+        switch kind {
+        case .controlBackground: "车控页背景图片"
+        case .vehicle: "小组件车辆图片"
+        case .marker: "地图定位图标"
+        }
+    }
+
+    private var symbol: String {
+        switch kind {
+        case .controlBackground: "photo.on.rectangle.angled"
+        case .vehicle: "car.side.fill"
+        case .marker: "location.fill"
+        }
+    }
     private var busy: Bool { loading || selection != nil || saving }
     private var hasCustomImage: Bool { saved != nil || corrupt }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(title, systemImage: kind == .vehicle ? "car.side.fill" : "location.fill")
+            Label(title, systemImage: symbol)
                 .font(.headline).accessibilityAddTraits(.isHeader)
             preview
             if let error {
@@ -104,6 +119,13 @@ private struct ArtworkEditor: View {
                 ProgressView()
             } else if kind == .vehicle {
                 VehicleWidgetArtwork(data: data).padding(8)
+            } else if kind == .controlBackground {
+                if redaction.isEmpty, let data, let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(maxWidth: .infinity).frame(height: 112).clipped()
+                } else {
+                    Image(systemName: "photo").font(.title2).foregroundStyle(.secondary)
+                }
             } else {
                 Group {
                     if redaction.isEmpty, let data, let image = UIImage(data: data) {
@@ -117,7 +139,7 @@ private struct ArtworkEditor: View {
                 .background(Circle().fill(.blue.opacity(0.16)).padding(-9))
             }
         }
-        .frame(maxWidth: .infinity).frame(height: kind == .vehicle ? 112 : 84)
+        .frame(maxWidth: .infinity).frame(height: kind == .marker ? 84 : 112)
         .background(Color.primary.opacity(0.045), in: .rect(cornerRadius: 16))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title)预览")

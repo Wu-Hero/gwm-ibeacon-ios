@@ -26,7 +26,6 @@ final class AppModel {
     private(set) var screen: VehicleScreen?
     private(set) var refreshError: String?
     private(set) var sending: VehicleCommand?
-    private(set) var confirmation: ControlRequest?
     private(set) var receipt: String?
     @ObservationIgnored private var trackedOperations = Set<String>()
     @ObservationIgnored private var uncertainReceiptID: String?
@@ -60,6 +59,14 @@ final class AppModel {
     var loginIssue: String? { services?.loginIssue }
     var isStandalone: Bool { services?.isStandalone == true }
     var canQuery: Bool { services?.canQuery == true }
+
+    /// The projection every control renders from: measured values plus the in-flight
+    /// command's target, in the same fields the widget's ledger produces. Policy decisions
+    /// keep reading `screen.projection`; only rendering uses this value.
+    func presented(_ projection: WidgetProjection?) -> WidgetProjection? {
+        guard let projection, let sending else { return projection }
+        return projection.applyingPending(sending, at: Int64((now().timeIntervalSince1970 * 1000).rounded()))
+    }
 
     func artwork(_ kind: VehicleArtworkKind, for owner: ProjectionIdentity) async -> Data? {
         guard let runtime, identity == owner else { return nil }
@@ -122,7 +129,6 @@ final class AppModel {
         guard tab != value else { return }
         tab = value
         checkingDirection = nil
-        confirmation = nil
         updatePolling()
     }
 
@@ -304,7 +310,6 @@ final class AppModel {
         commandTask?.cancel()
         commandTask = nil
         sending = nil
-        confirmation = nil
         parking.cancel()
         checkingDirection = nil
         addresses.stop()
@@ -431,11 +436,6 @@ final class AppModel {
     }
 
     private func updateFeedback() {
-        if let confirmation, !eligible(confirmation) {
-            self.confirmation = nil
-            uncertainReceiptID = nil
-            receipt = "操作条件已变化，未发送指令。"
-        }
         guard let screen, !trackedOperations.isEmpty else { return }
         // Acknowledgements, new commands and observations can arrive in different orders.
         for entry in screen.recent where entry.source == .app && trackedOperations.contains(entry.operationID) {
@@ -465,34 +465,6 @@ final class AppModel {
         return value.engineRunning
     }
 
-    func progress(for command: VehicleCommand) -> ControlProgress {
-        if let sending, sending.usesSameButton(as: command) { return .sending }
-        guard let screen, let projection = screen.projection else { return .idle }
-        let control: WidgetProjection.Control?
-        switch command {
-        case .lock, .unlock: control = projection.doorControl
-        case .openTrunk, .closeTrunk: control = projection.trunkControl
-        case .enableSentinel, .disableSentinel: control = projection.sentinelControl
-        case .comfort: control = projection.comfortControls?[command.ledgerResource]
-        case .find: return .idle
-        case .startEngine, .stopEngine:
-            guard let target = projection.engineTarget,
-                  target.valid(at: Int64(now().timeIntervalSince1970 * 1_000)),
-                  (projection.engineSampleAtMs ?? 0) <= target.acceptedAtMs else { return .idle }
-            return .pending
-        }
-        guard let control, control.deadlineMs > Int64(now().timeIntervalSince1970 * 1_000),
-              control.phase == .pending || control.phase == .sending || control.phase == .accepted else { return .idle }
-        if let target = control.optimisticValue {
-            if command == .lock && !target || command == .unlock && target { return .idle }
-        } else {
-            guard let record = screen.recent.first(where: { $0.operationID == control.id }),
-                  record.command.usesSameButton(as: command),
-                  command.isComfortControl || control.phase == .pending else { return .idle }
-        }
-        return control.phase == .accepted ? .pending : .sending
-    }
-
     func direction(_ command: VehicleCommand?) -> VehicleCommand? {
         guard let command, VehicleActionPolicy.hasDirection(for: command, in: screen?.projection, at: now()) else {
             return nil
@@ -512,20 +484,7 @@ final class AppModel {
     }
 
     func request(_ request: ControlRequest) {
-        guard confirmation == nil, allowed(request) else { return }
-        if request.needsConfirmation { confirmation = request } else { dispatch(request) }
-    }
-
-    func cancelConfirmation() { confirmation = nil }
-
-    func confirm(_ request: ControlRequest) {
-        guard confirmation == request else { return }
-        confirmation = nil
-        guard allowed(request) else {
-            uncertainReceiptID = nil
-            receipt = "操作条件已变化，未发送指令。"
-            return
-        }
+        guard allowed(request) else { return }
         dispatch(request)
     }
 

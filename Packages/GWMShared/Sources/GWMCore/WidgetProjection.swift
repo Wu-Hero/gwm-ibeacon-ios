@@ -35,13 +35,18 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         public let id: String
         public let phase: Phase
         public let deadlineMs: Int64
+        /// Door, trunk and sentinel targets. `nil` once the phase no longer supports a display value.
         public let optimisticValue: Bool?
+        /// Comfort targets (seat level, window position, climate switches) of the same accepted command.
+        public let optimisticComfort: VehicleComfort?
 
-        public init(id: String, phase: Phase, deadlineMs: Int64, optimisticValue: Bool?) {
+        public init(id: String, phase: Phase, deadlineMs: Int64, optimisticValue: Bool?,
+                    optimisticComfort: VehicleComfort? = nil) {
             self.id = id
             self.phase = phase
             self.deadlineMs = deadlineMs
             self.optimisticValue = optimisticValue
+            self.optimisticComfort = optimisticComfort
         }
     }
 
@@ -94,7 +99,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         guard let month = parts.month, let day = parts.day, let hour = parts.hour, let minute = parts.minute else {
             return "—"
         }
-        return String(format: "获取于 %02d/%02d %02d:%02d", month, day, hour, minute)
+        return String(format: "%02d/%02d %02d:%02d", month, day, hour, minute)
     }
 
     /// Retrieval and sampling are independent. Optional metadata keeps older cards decodable.

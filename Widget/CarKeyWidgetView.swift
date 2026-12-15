@@ -67,8 +67,8 @@ struct CarKeyWidgetView: View {
 
     private func controlLabel(_ control: CarKeyVehicle.Control) -> some View {
         VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active,
-                           compact: true, pending: control.pending)
-            .opacity(control.available || control.pending ? 1 : 0.5)
+                           compact: true)
+            .opacity(control.available ? 1 : 0.5)
     }
 }
 

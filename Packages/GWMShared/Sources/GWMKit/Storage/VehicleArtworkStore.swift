@@ -6,9 +6,20 @@ import ImageIO
 import UniformTypeIdentifiers
 
 public enum VehicleArtworkKind: String, Sendable {
-    case vehicle, marker
+    case vehicle, marker, controlBackground
 
-    var maxPixels: Int { self == .vehicle ? 512 : 192 }
+    var maxPixels: Int {
+        switch self {
+        case .vehicle: 512
+        case .marker: 192
+        case .controlBackground: 1600
+        }
+    }
+
+    /// The full-screen page background keeps photographic detail in JPEG; the two
+    /// transparent-capable artwork kinds stay lossless PNG.
+    fileprivate var contentType: UTType { self == .controlBackground ? .jpeg : .png }
+    fileprivate var fileExtension: String { self == .controlBackground ? "jpg" : "png" }
 }
 
 public enum VehicleArtworkError: Error, LocalizedError, Sendable, Equatable {
@@ -49,14 +60,18 @@ public struct VehicleArtwork: Sendable {
         // Flatten orientation and color into a fresh RGBA bitmap. Never copy source properties or profiles.
         canvas.draw(thumbnail, in: CGRect(x: 0, y: 0, width: CGFloat(thumbnail.width), height: CGFloat(thumbnail.height)))
         let output = NSMutableData()
+        let properties: CFDictionary? = kind == .controlBackground
+            ? [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary : nil
         guard let pixels = canvas.makeImage(),
-              let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
+              let destination = CGImageDestinationCreateWithData(
+                  output, kind.contentType.identifier as CFString, 1, nil) else {
             throw VehicleArtworkError.invalidImage
         }
-        CGImageDestinationAddImage(destination, pixels, nil)
-        guard CGImageDestinationFinalize(destination), output.length > 0, output.length <= Self.byteLimit else {
+        CGImageDestinationAddImage(destination, pixels, properties)
+        guard CGImageDestinationFinalize(destination), output.length > 0 else {
             throw VehicleArtworkError.invalidImage
         }
+        guard output.length <= Self.byteLimit else { throw VehicleArtworkError.tooLarge }
         try Task.checkCancellation()
         self.kind = kind
         data = output as Data
@@ -64,11 +79,11 @@ public struct VehicleArtwork: Sendable {
 
     fileprivate static func source(_ bytes: Data, storedAs kind: VehicleArtworkKind?) throws -> CGImageSource {
         guard bytes.count <= byteLimit else { throw VehicleArtworkError.tooLarge }
-        let allowed: [UTType] = kind == nil ? [.png, .jpeg, .heic, .heif, .webP] : [.png]
+        let stored: [UTType] = kind == nil ? [.png, .jpeg, .heic, .heif, .webP] : [kind?.contentType ?? .png]
         let edge = kind?.maxPixels ?? 16_384
         guard !bytes.isEmpty,
               let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let type = CGImageSourceGetType(source), allowed.contains(where: { $0.identifier == type as String }),
+              let type = CGImageSourceGetType(source), stored.contains(where: { $0.identifier == type as String }),
               CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...edge).contains(width),
@@ -92,7 +107,7 @@ struct VehicleArtworkStore {
         let hash = SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
         self.files = files
         self.kind = kind
-        url = files.layout.directory("artwork").appendingPathComponent("\(hash)-\(kind.rawValue).png")
+        url = files.layout.directory("artwork").appendingPathComponent("\(hash)-\(kind.rawValue).\(kind.fileExtension)")
     }
 
     func load() throws -> Data? {

@@ -1,13 +1,21 @@
 import SwiftUI
 
-/// Control glyphs represent measured state. Action titles keep the normal label color.
+/// One red family for every active control on both the app and the widget.
+public enum VehicleControlPalette {
+    public static func active(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 1, green: 0.48, blue: 0.48) : Color(red: 0.76, green: 0.15, blue: 0.15)
+    }
+}
+
+/// Control glyphs represent measured or pending state. Active controls are red; an unknown
+/// switch stays grey with a question mark instead of borrowing a real state colour.
 public struct VehicleSwitchStyle: ViewModifier {
     let measured: Bool?
     @Environment(\.colorScheme) private var scheme
 
     public static func color(_ measured: Bool?, scheme: ColorScheme) -> Color {
         switch measured {
-        case true: .orange
+        case true: VehicleControlPalette.active(scheme)
         case false: scheme == .dark ? Color(white: 0.95) : .black
         case nil: .secondary
         }
@@ -27,9 +35,23 @@ public struct VehicleSwitchStyle: ViewModifier {
     }
 }
 
+/// An active control label carries the same red as its glyph.
+private struct VehicleControlText: ViewModifier {
+    let on: Bool?
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(on == true ? VehicleControlPalette.active(scheme) : Color.primary)
+    }
+}
+
 public extension View {
     func vehicleControlIcon(_ measured: Bool?) -> some View {
         modifier(VehicleSwitchStyle(measured: measured))
+    }
+
+    func vehicleControlText(_ on: Bool?) -> some View {
+        modifier(VehicleControlText(on: on))
     }
 }
 

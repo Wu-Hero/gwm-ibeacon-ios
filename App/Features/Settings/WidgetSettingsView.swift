@@ -49,7 +49,7 @@ struct WidgetSettingsView: View {
                         NavigationLink {
                             ArtworkSettingsView(model: model, identity: identity)
                         } label: {
-                            Label("车辆图片与定位图标", systemImage: "photo")
+                            Label("自定义图片", systemImage: "photo")
                         }
                     }
                 } header: {
@@ -193,8 +193,8 @@ struct WidgetSettingsView: View {
             ) {
                 ForEach(snapshot.controls, id: \.symbol) { control in
                     VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active,
-                                       compact: true, pending: control.pending)
-                        .opacity(control.available || control.pending ? 1 : 0.5)
+                                       compact: true)
+                        .opacity(control.available ? 1 : 0.5)
                         .accessibilityValue(Text(control.value))
                 }
             }

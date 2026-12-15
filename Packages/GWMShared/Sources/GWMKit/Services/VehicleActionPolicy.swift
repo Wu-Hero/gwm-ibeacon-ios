@@ -139,7 +139,7 @@ extension VehicleRuntime {
               VehicleActionPolicy.allowed(command, in: value, at: started) else { return .init(status: .cancelled) }
         let operation = try service.operation(command, for: owner, source: .app, started: started,
                                               id: UUID(), binding: binding)
-        return try await service.execute(operation)
+        return try await service.execute(operation, onAdmitted: WidgetReload.request)
     }
 
     public func performWidget(_ action: WidgetAction, authenticated: Bool, started: Date? = nil) async throws -> CommandOutcome {
@@ -167,6 +167,6 @@ extension VehicleRuntime {
         defer { VehicleObservationService.notifyChange() }
         let operation = try service.operation(action.command, for: owner, source: .widget, started: start,
                                               id: action.id, binding: binding)
-        return try await service.execute(operation)
+        return try await service.execute(operation, onAdmitted: WidgetReload.request)
     }
 }
