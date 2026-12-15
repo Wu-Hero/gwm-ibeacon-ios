@@ -37,8 +37,8 @@ final class ComfortExecutionTests: ServiceTestCase {
         VehicleActionPolicy.allowed(.comfort(action), in: value, at: clock.now)
     }
 
-    func testOnlyFreshMeasuredAirEnablesCleaningDefrostAndAdjustment() throws {
-        let off = try observe(#""airConditionSts":0,"frontFrost":0,"backFrost":0"#)
+    func testLastKnownAirSurvivesPartialReadsAndFailureWithoutGuessingDefrost() throws {
+        let off = try observe(#""airConditionSts":0,"frontFrost":0,"backFrost":0,"cabinClean":0,"airCleanSts":0,"steerWheelHeat":0"#)
         for action in [adjust, clean, defrost] { XCTAssertFalse(allowed(action, off)) }
         XCTAssertTrue(allowed(.purifier(on: true, duration: .fifteen), off))
         XCTAssertTrue(allowed(.steeringHeat(on: true, duration: .fifteen), off))
@@ -48,19 +48,38 @@ final class ComfortExecutionTests: ServiceTestCase {
         XCTAssertFalse(allowed(.defrost(.front, on: true, otherOn: true, duration: .ten), on))
         clock.advance(299)
         let partial = try observe(#""frontFrost":0"#)
-        XCTAssertFalse(allowed(defrost, partial))
+        XCTAssertTrue(allowed(defrost, partial))
+        XCTAssertTrue(partial.hasRetainedComfort)
         XCTAssertTrue(allowed(clean, partial))
         clock.advance(1)
         let latest = try observe(#""backFrost":0,"cabinClean":1"#)
-        XCTAssertNil(VehicleActionPolicy.measuredComfort(in: latest, at: clock.now)[.airConditioner])
-        for action in [adjust, clean, defrost] { XCTAssertFalse(allowed(action, latest)) }
+        XCTAssertEqual(VehicleActionPolicy.measuredComfort(in: latest, at: clock.now)[.airConditioner], true)
+        for action in [adjust, defrost] { XCTAssertTrue(allowed(action, latest)) }
+        XCTAssertFalse(allowed(clean, latest))
         XCTAssertTrue(allowed(.cabinClean(on: false, duration: .fifteen), latest))
         XCTAssertEqual(latest.comfort?[.airConditioner], true)
         var failed = latest
         failed.stale = true
         XCTAssertTrue(allowed(.windows(.ventPair), failed))
+        XCTAssertTrue(allowed(adjust, failed))
+        XCTAssertEqual(VehicleActionPolicy.measuredComfort(in: failed, at: clock.now)[.airConditioner], true)
+        failed.comfort = nil
         XCTAssertFalse(allowed(adjust, failed))
-        XCTAssertTrue(VehicleActionPolicy.measuredComfort(in: failed, at: clock.now).isEmpty)
+        XCTAssertFalse(allowed(defrost, failed))
+    }
+
+    func testHistoryCanAdjustOnceWithoutPreflightAndNeverConfirmsFromOldData() async throws {
+        _ = try observe(#""airConditionSts":1"#)
+        clock.advance(86_400)
+        try ledger.update(identity: owner, nowMs: clock.now.gwmMilliseconds) { state, _ in state.refreshFailed = true }
+        let op = try bound(adjust)
+        let outcome = try await makeExecutor(mock, clock: { [clock] in clock.now }).execute(op)
+        XCTAssertEqual(outcome.status, .accepted)
+        let calls = await mock.count()
+        let sends = await mock.count("sendCmd")
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(sends, 1)
+        XCTAssertEqual(try ledger.load().entries.last?.phase, .accepted)
     }
 
     func testAppOnlyEvenWithWidgetBindingAndValidCredentials() async throws {

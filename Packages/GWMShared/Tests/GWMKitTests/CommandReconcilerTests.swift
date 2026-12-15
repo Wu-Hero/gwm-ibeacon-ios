@@ -164,6 +164,51 @@ final class CommandReconcilerTests: ServiceTestCase {
         XCTAssertFalse(stored.isOpen)
     }
 
+    func testBudgetExhaustedDuringReservationPreservesPriorAttemptAndDueRead() async throws {
+        let clock = time
+        let op = try operation(.unlock)
+        _ = try await makeExecutor(accepted).execute(op)
+        let last = base - 10_000
+        try ledger.update(identity: op.identity, nowMs: base) { state, _ in
+            state.lastStatusAttemptAtMs = last
+            state.lastStatusOutcome = .repeated
+        }
+        clock.advance(3)
+        let db = AtomicJSONStore(layout: layout) { file in
+            if file == CommandLedgerStore.fileName { clock.advance(0.1) }
+        }
+        let reconciler = CommandReconciler(ledger: CommandLedgerStore(db: db),
+            gateway: GatewayClient(transport: accepted, credentials: Fixture.signing), clock: { clock.now })
+        let result = try await reconciler.readStatus(identity: op.identity, trigger: .widgetTimeline,
+                                                     deadlineMs: clock.now.gwmMilliseconds + 10)
+        XCTAssertNil(result.report)
+        let saved = try ledger.load()
+        XCTAssertNil(saved.lastRead)
+        XCTAssertEqual(saved.lastStatusAttemptAtMs, last)
+        XCTAssertEqual(saved.lastStatusOutcome, .repeated)
+        XCTAssertEqual(saved.entries.first?.confirmDueAtMs, base + 3000)
+        let queries = await accepted.count("getLastStatus")
+        XCTAssertEqual(queries, 0)
+    }
+
+    func testJoiningCallerHonorsLeaseIdentityAndReportsRateLimitOrFailedAuthorization() throws {
+        let lease = StatusReadLease(id: UUID(), expiresAtMs: base + 8000)
+        let owner = try XCTUnwrap(store.load()?.vehicleIdentity)
+        var saved = CommandLedger(identity: owner)
+        ProjectionBuilder.merge(.init(capturedAtMs: base - 1, locked: true), into: &saved, identity: owner, nowMs: base)
+        saved.lastStatusResultID = lease.id
+        for (outcome, code) in [(StatusDiagnostics.Outcome.rateLimited, 429), (.authorizationFailed, 403), (.sessionExpired, 401)] {
+            saved.lastStatusOutcome = outcome
+            XCTAssertThrowsError(try saved.joinedProjection(for: lease, nowMs: base)) { error in
+                XCTAssertEqual(error as? VehicleStatusFailure, .upstream(.httpStatus(code)))
+            }
+        }
+        saved.lastStatusOutcome = .repeated
+        XCTAssertEqual(try saved.joinedProjection(for: lease, nowMs: base)?.locked, true)
+        saved.lastStatusResultID = UUID()
+        XCTAssertThrowsError(try saved.joinedProjection(for: lease, nowMs: base))
+    }
+
     func testOldRefreshAfterVehicleSwitchCannotWriteToNewIdentity() async throws {
         let lifecycle = SessionIdentityService(store: store)
         let mock = MockTransport { _ in

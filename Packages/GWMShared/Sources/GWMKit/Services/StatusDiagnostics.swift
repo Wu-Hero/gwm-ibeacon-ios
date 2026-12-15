@@ -82,7 +82,7 @@ public struct StatusDiagnostics: Codable, Sendable, Equatable {
 }
 
 enum StatusTrigger: String, Sendable {
-    case initial, manual, automatic
+    case initial, manual, automatic, widgetTimeline
 }
 
 /// Equality deliberately excludes clock ticks, identities, measurement values and server text.

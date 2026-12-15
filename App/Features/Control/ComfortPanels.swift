@@ -7,6 +7,7 @@ struct SeatPanel: View {
     let controls: ComfortControls
     let duration: ClimateDuration
     @Binding var frontOnly: Bool
+    let date: Date
     @Environment(\.dynamicTypeSize) private var size
 
     static func corners(frontOnly: Bool) -> [VehicleCorner] {
@@ -46,20 +47,37 @@ struct SeatPanel: View {
         }
     }
 
+    private func historical(_ corner: VehicleCorner, _ mode: SeatMode) -> Bool {
+        guard controls.measured[corner, mode] != nil else { return false }
+        let projection = controls.model.screen?.projection
+        return projection?.refreshFailed == true || controls.measured.isHistorical(
+            corner, mode, relativeTo: projection?.sampleAtMs, at: date
+        )
+    }
+
     private func summary(_ corner: VehicleCorner) -> String {
         let heat = controls.measured[corner, .heat]
         let vent = controls.measured[corner, .ventilate]
-        if heat == .off && vent == .off { return "已关闭" }
+        guard heat != nil || vent != nil else { return "状态未知" }
+        let prefix = historical(corner, .heat) || historical(corner, .ventilate) ? "历史 · " : ""
+        if heat == .off && vent == .off { return prefix + "已关闭" }
+        if heat == .off && vent == nil { return prefix + "加热关 · 通风未知" }
+        if vent == .off && heat == nil { return prefix + "通风关 · 加热未知" }
         var states: [String] = []
         if let heat, heat != .off { states.append("加热 \(heat.rawValue) 档") }
         if let vent, vent != .off { states.append("通风 \(vent.rawValue) 档") }
-        return states.isEmpty ? "状态未知" : states.joined(separator: " · ")
+        if heat == nil { states.append("加热未知") }
+        if vent == nil { states.append("通风未知") }
+        return prefix + states.joined(separator: " · ")
     }
 
     private func levelRow(_ corner: VehicleCorner, _ mode: SeatMode) -> some View {
         let heat = mode == .heat
         let color = heat ? Color.orange : Color.blue
         let measured = controls.measured[corner, mode]
+        let retained = historical(corner, mode)
+        let reading = measured.map { $0 == .off ? "关闭" : "\($0.rawValue) 档" }
+        let value = reading.map { (retained ? "历史上报" : "上报") + $0 } ?? "状态未知"
         return HStack(spacing: 3) {
             Group {
                 if heat { VehicleGlyph(.heatedSeat, size: 19) }
@@ -70,6 +88,7 @@ struct SeatPanel: View {
             ForEach(SeatLevel.allCases, id: \.self) { level in
                 let action = ComfortCommand.seat(corner, mode: mode, level: level, duration: duration)
                 let selected = measured == level
+                let enabled = (!selected || retained) && controls.allowed(action)
                 Button {
                     controls.send(action)
                 } label: {
@@ -80,8 +99,10 @@ struct SeatPanel: View {
                         .background(selected ? color : Color.secondary.opacity(0.08),
                                     in: .rect(cornerRadius: 9))
                 }
-                .buttonStyle(.plain).disabled(selected || !controls.allowed(action))
+                .buttonStyle(.plain).disabled(!enabled)
                 .accessibilityLabel(action.title)
+                .accessibilityValue(value)
+                .accessibilityHint(selected && enabled ? "可再次设置此档" : "")
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("seat.\(corner.rawValue).\(mode.rawValue).\(level.rawValue)")
             }
@@ -112,13 +133,14 @@ struct WindowPanel: View {
     }
 
     private func window(_ corner: VehicleCorner, close: WindowAction, vent: WindowAction) -> some View {
+        let state = VehicleFlagStyle.windows(controls.measured[windowOpen: corner].map { !$0 })
         return VStack(spacing: 3) {
             HStack {
                 VehicleGlyph(.window, size: 17).foregroundStyle(.secondary).accessibilityHidden(true)
                 Text(corner.cornerName + "车窗").font(.subheadline.bold())
                 Spacer()
-                VehicleStateChip(VehicleFlagStyle.windows(controls.measured[windowOpen: corner].map { !$0 }),
-                                 size: .compact)
+                VehicleStateChip(state, size: .compact)
+                    .accessibilityLabel(corner.cornerName + state.accessibilityLabel)
             }
             HStack(spacing: 6) {
                 windowButton(close, "关闭")

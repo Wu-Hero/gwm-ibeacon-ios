@@ -167,6 +167,31 @@ final class AppEntryTests: XCTestCase {
     }
 
     @MainActor
+    func testWidgetQueryClearsAppFailureWhileSettingsHasNoPoller() async throws {
+        let stub = EntryStub()
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        await waitForEntry { !stub.handlers.isEmpty }
+        let now: Int64 = 1_760_000_000_000
+        var old = WidgetProjection(version: 2, sampleAtMs: now - 3_600_000, generatedAtMs: now,
+                                   identity: stub.owner, locked: true, stale: true)
+        old.refreshFailed = true
+        stub.local = VehicleScreen(session: .ready(stub.owner), projection: old, revision: 2)
+        stub.handlers.first?(.failed("模拟查询失败"))
+        await waitForEntry { model.screen?.revision == 2 }
+        XCTAssertNotNil(model.refreshError)
+        model.selectTab(.settings)
+        old.refreshFailed = nil
+        old.lastFetchAtMs = now + 1_000
+        stub.local = VehicleScreen(session: .ready(stub.owner), projection: old, revision: 3)
+        stub.notify?.yield(())
+        await waitForEntry { model.screen?.revision == 3 }
+        XCTAssertNil(model.refreshError)
+        XCTAssertEqual(model.screen?.projection?.sampleAtMs, now - 3_600_000)
+        XCTAssertEqual(stub.commands, 0)
+    }
+
+    @MainActor
     func testSignOutRequiresCommit() async {
         let stub = EntryStub()
         let model = stub.launch()
@@ -310,7 +335,7 @@ final class EntryStub {
             signOut: {
                 if self.failSignOut { throw CocoaError(.fileWriteNoPermission) }
             },
-            perform: { command, _ in
+            perform: { command, _, _ in
                 self.commands += 1
                 self.performed.append(command)
                 return self.commandResult(command)

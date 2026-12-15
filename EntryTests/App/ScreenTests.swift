@@ -339,6 +339,122 @@ final class ScreenTests: XCTestCase {
     }
 
     @MainActor
+    func testRetainedVehicleControlAndWidgetScreensWithoutCommands() async throws {
+        let stub = EntryStub()
+        let owner = stub.owner
+        let now = Date()
+        stub.clock = { now }
+        let stamp = Int64(now.timeIntervalSince1970 * 1_000)
+        let parked = stamp - 86_400_000
+        let summary = VehicleSummary(vin: try XCTUnwrap(owner.vin), isDefault: true,
+                                     licenseNumber: "示例 · 2026", modelName: "WEY 蓝山")
+        var ledger = CommandLedger(identity: owner)
+        let model = stub.launch()
+        defer { model.setForeground(false) }
+        try await waitForScreen { model.available && model.identity == owner }
+
+        let explicit: [VehicleCommand] = [.unlock, .lock, .find]
+        let all = explicit + [.closeTrunk, .disableSentinel]
+        @MainActor
+        func render(_ name: String, expected: [VehicleCommand], dark: Bool = false,
+                    large: Bool = false) async throws {
+            ledger.version += 1
+            let projection = ProjectionBuilder.build(ledger, nowMs: stamp)
+            let screen = VehicleScreen(session: .ready(owner), summary: summary, snapshot: ledger.snapshot,
+                                       projection: projection, revision: ledger.version)
+            stub.local = screen
+            model.selectTab(.vehicle)
+            model.restore()
+            try await waitForScreen { model.available && model.screen == screen }
+            let report = VehicleText.report(screen, at: now)
+            if let sample = projection?.sampleAtMs {
+                XCTAssertTrue(report.contains(VehicleText.time(sample)))
+                XCTAssertEqual(report.hasPrefix("上次上报"), sample <= parked)
+            } else {
+                XCTAssertEqual(report, "暂无车况")
+            }
+            XCTAssertEqual(VehicleText.refreshIssue(screen, error: nil) != nil, name == "failed")
+            let size: DynamicTypeSize = large ? .xxLarge : .large
+            let root = RootView(model: model, mapLayer: { _, _, _ in AnyView(Color.clear) }).dynamicTypeSize(size)
+            try await capture(root, "vehicle-" + name, height: large ? 1280 : 900, dark: dark)
+            model.selectTab(.control)
+            try await capture(root, "control-" + name, height: large ? 1680 : 1080, dark: dark)
+
+            // Use inert bindings and the real display policy. Never invoke a provider or an intent.
+            let preview = WidgetSnapshot.preview(screen, for: owner, artwork: nil, at: now)
+            XCTAssertTrue(preview.actions.isEmpty)
+            let card = try XCTUnwrap(preview.projection)
+            let actions = VehicleActionPolicy.widgetCommands.filter {
+                VehicleActionPolicy.allowed($0, in: card, at: now, source: .widget)
+            }.map { WidgetAction(command: $0, binding: "screen-fixture", id: UUID()) }
+            let snapshot = WidgetSnapshot(state: preview.state, projection: card, actions: actions)
+            let entry = CarKeyEntry(snapshot: snapshot, at: now)
+            guard case let .vehicle(vehicle) = entry.content else { return XCTFail("Missing card for \(name)") }
+            XCTAssertEqual(vehicle.controls.count, 5)
+            XCTAssertEqual(vehicle.status, preview.statusText)
+            XCTAssertEqual(vehicle.controls.compactMap { $0.action?.command }, expected, name)
+            try await capture(CarKeyWidgetView(entry: entry).dynamicTypeSize(size), "widget-" + name,
+                              width: 348, height: 166, dark: dark, widget: true)
+        }
+
+        try await render("first", expected: explicit)
+        ProjectionBuilder.merge(.init(capturedAtMs: parked - 1_000, batteryPercent: 71),
+                                into: &ledger, identity: owner, nowMs: stamp)
+        try await render("unknown", expected: explicit, dark: true)
+
+        var comfort = VehicleComfort()
+        comfort[.airConditioner] = true
+        comfort[.cabinClean] = false
+        comfort[.purifier] = true
+        comfort[.steeringHeat] = false
+        comfort[.frontDefrost] = false
+        comfort[.rearDefrost] = true
+        comfort[.leftFront, .heat] = .medium
+        comfort[.leftFront, .ventilate] = .off
+        comfort[windowOpen: .leftFront] = true
+        comfort[windowOpen: .rightBack] = false
+        let sample = VehicleSnapshot(capturedAtMs: parked, mileageKm: 36900, evRangeKm: 126,
+            fuelLiters: 11, batteryPercent: 70, cabinTemperatureC: 17, locked: true,
+            trunkOpen: true, sentinelOn: true, windowsClosed: false,
+            tires: .init(leftFrontKPa: 242, rightFrontKPa: 240, leftRearKPa: 244, rightRearKPa: 246,
+                         allNormal: true), comfort: comfort, fuelRangeKm: 136, engineRunning: false)
+        ProjectionBuilder.merge(sample, into: &ledger, identity: owner, nowMs: stamp)
+        try await render("parked", expected: all, dark: true, large: true)
+        ledger.refreshFailed = true
+        try await render("failed", expected: all)
+        XCTAssertEqual(model.screen?.projection?.refreshFailed, true)
+        ProjectionBuilder.merge(sample, into: &ledger, identity: owner, nowMs: stamp)
+        try await render("recovered", expected: all)
+        XCTAssertNotEqual(model.screen?.projection?.refreshFailed, true)
+        XCTAssertEqual(model.screen?.projection?.sampleAtMs, parked)
+        XCTAssertEqual(model.screen?.projection?.stale, true)
+
+        ProjectionBuilder.merge(.init(capturedAtMs: stamp, batteryPercent: 69),
+                                into: &ledger, identity: owner, nowMs: stamp)
+        try await render("partial", expected: all, large: true)
+        let partial = try XCTUnwrap(model.screen)
+        XCTAssertEqual(partial.projection?.hasRetainedMetrics, true)
+        XCTAssertEqual(partial.projection?.hasRetainedControls, true)
+        XCTAssertEqual(partial.projection?.hasRetainedComfort, true)
+        XCTAssertFalse(VehicleText.report(partial, at: now.addingTimeInterval(299)).hasPrefix("上次上报"))
+        XCTAssertTrue(VehicleText.report(partial, at: now.addingTimeInterval(300)).hasPrefix("上次上报"))
+
+        var target = CommandLedgerEntry(id: "fixture", resource: .sentinelOn,
+            command: VehicleCommand.disableSentinel.rawValue, phase: .accepted,
+            target: .init(sentinelOn: false), createdAtMs: stamp)
+        target.identity = owner
+        target.source = .app
+        target.sentAtMs = stamp
+        target.receiptAtMs = stamp
+        target.deadlineMs = stamp + 60_000
+        ledger.entries = [target]
+        try await render("target", expected: explicit + [.closeTrunk], dark: true)
+        XCTAssertEqual(model.screen?.projection?.sentinelControl?.optimisticValue, false)
+        XCTAssertEqual(stub.commands, 0)
+        XCTAssertEqual(stub.manualReads, 0)
+    }
+
+    @MainActor
     private func capture<V: View>(_ view: V, _ name: String, width: CGFloat = 393, height: CGFloat = 852,
                                   dark: Bool = false, widget: Bool = false,
                                   ready: (@MainActor () -> Bool)? = nil) async throws {

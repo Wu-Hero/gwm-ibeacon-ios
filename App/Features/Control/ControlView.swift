@@ -53,22 +53,26 @@ private struct ControlPage: View {
                     surround.id("surround")
                     if !model.canControl {
                         Text("当前缺少控制配置，仅可查看车况。")
-                    } else if let error = model.refreshError {
-                        Text(error)
-                    } else if screen.projection?.stale != false {
-                        Text("车况尚未更新。调温、除霜等操作需要最新的空调状态。")
-                            .foregroundStyle(.secondary)
                     }
-                    TimelineView(.periodic(from: .now, by: 5)) { _ in scenes }
-                    if let target = screen.projection?.sentinelControl?.optimisticValue {
-                        Text(target ? "哨兵目标为开启，等待车况确认" : "哨兵目标为关闭，等待车况确认")
+                    if let issue = VehicleText.refreshIssue(screen, error: model.refreshError) {
+                        Label(issue, systemImage: "exclamationmark.triangle")
                     }
                     TimelineView(.periodic(from: .now, by: 5)) { _ in
-                        let readings = VehicleActionPolicy.measuredComfort(in: screen.projection)
+                        let now = Date.now
+                        let readings = VehicleActionPolicy.measuredComfort(in: screen.projection, at: now)
                         let controls = ComfortControls(model: model, identity: identity, measured: readings)
                         VStack(spacing: 5) {
+                            Label(VehicleText.report(screen, at: now), systemImage: "clock")
+                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            scenes
+                            VehiclePendingTarget(control: screen.projection?.sentinelControl,
+                                                 on: .enableSentinel, off: .disableSentinel)
+                            if screen.projection?.hasRetainedComfort == true {
+                                Label("空调、座椅或车窗的部分状态来自更早的上报", systemImage: "clock.arrow.circlepath")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                             ClimatePanel(controls: controls, draft: $draft)
-                            SeatPanel(controls: controls, duration: draft.duration, frontOnly: $frontOnly)
+                            SeatPanel(controls: controls, duration: draft.duration, frontOnly: $frontOnly, date: now)
                             WindowPanel(controls: controls)
                         }
                     }
@@ -155,10 +159,10 @@ private struct ControlPage: View {
         return layout {
             scene(engine, title: engine == .stopEngine ? "远程熄火" : "远程启动",
                   detail: model.engineDetail, active: engine == .stopEngine, engine: true)
-            scene(sentinel, title: "哨兵模式",
-                  detail: sentinel == nil ? (model.checkingDirection ? "刷新中…" : "状态未知 · 点按刷新")
-                      : (sentinel == .disableSentinel ? "已开启 · 点按关闭" : "已关闭 · 点按开启"),
-                  active: projection?.displaySentinelOn() == true, engine: false)
+            scene(sentinel, title: sentinel?.title ?? "哨兵模式",
+                  detail: sentinel == nil ? (model.checkingDirection ? "刷新中…" : "状态未知 · 点按只刷新")
+                      : VehicleText.reading(.sentinel(projection?.sentinelOn), at: projection?.sentinelSampleAtMs),
+                  active: sentinel == .disableSentinel, engine: false)
         }
     }
 
@@ -192,7 +196,7 @@ private struct ControlPage: View {
         .accessibilityIdentifier(engine ? "engine.toggle" : "sentinel.toggle")
         .accessibilityLabel(title)
         .accessibilityValue(detail)
-        .accessibilityHint(engine ? "需要再次确认" : (command?.title ?? "仅刷新哨兵状态"))
+        .accessibilityHint(engine ? "需要再次确认" : (command == nil ? "仅刷新哨兵状态，操作需再次点按" : ""))
     }
 
     @ViewBuilder private var feedback: some View {

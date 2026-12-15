@@ -17,8 +17,9 @@ final class ComfortEntryTests: XCTestCase {
         XCTAssertEqual(draft.displayed, .c28)
         XCTAssertNil(draft.finish(measured: measured) { _ in XCTFail("AC unknown"); return true })
         draft.duration = .thirty
-        XCTAssertEqual(draft.power(measured: measured), .airConditioner(.start, temperature: .c28, duration: .thirty))
+        XCTAssertNil(draft.power(measured: measured))
         measured[.airConditioner] = false
+        XCTAssertEqual(draft.power(measured: measured), .airConditioner(.start, temperature: .c28, duration: .thirty))
         draft.preview = .c18
         XCTAssertNil(draft.finish(measured: measured) { _ in true })
         measured[.airConditioner] = true
@@ -36,6 +37,7 @@ final class ComfortEntryTests: XCTestCase {
         let draft = ClimateDraft()
         XCTAssertNil(draft.defrost(.front, measured: measured))
         measured[.rearDefrost] = true
+        XCTAssertNil(draft.defrost(.front, measured: measured))
         measured[.frontDefrost] = false
         XCTAssertEqual(draft.defrost(.front, measured: measured), .defrost(.front, on: true, otherOn: true, duration: .fifteen))
         XCTAssertEqual(draft.defrost(.rear, measured: measured), .defrost(.rear, on: false, otherOn: false, duration: .fifteen))
@@ -52,11 +54,13 @@ final class ComfortEntryTests: XCTestCase {
     func testAppEntryOnlySendsOneAllowedReleaseAndDropsPreviousOwner() async throws {
         let stub = EntryStub()
         let owner = stub.owner
-        let stamp = Int64(Date.now.timeIntervalSince1970 * 1000)
+        let stamp = Int64(Date.now.timeIntervalSince1970 * 1000) - 86_400_000
         var measured = VehicleComfort()
         measured[.airConditioner] = true
         measured[.rightBack, .ventilate] = .high
-        let card = WidgetProjection(version: 1, sampleAtMs: stamp, generatedAtMs: stamp, identity: owner, comfort: measured)
+        var card = WidgetProjection(version: 1, sampleAtMs: stamp, generatedAtMs: stamp, identity: owner,
+                                    stale: true, comfort: measured)
+        card.refreshFailed = true
         stub.local = VehicleScreen(session: .ready(owner), projection: card, revision: 1)
         let model = stub.launch()
         defer { model.setForeground(false) }
@@ -69,6 +73,7 @@ final class ComfortEntryTests: XCTestCase {
         XCTAssertEqual(SeatPanel.corners(frontOnly: true), [.leftFront, .rightFront])
         XCTAssertEqual(SeatPanel.corners(frontOnly: false), VehicleCorner.allCases)
         XCTAssertEqual(controls.measured[.rightBack, .ventilate], .high)
+        XCTAssertTrue(controls.measured.isHistorical(.rightBack, .ventilate, relativeTo: stamp, at: .now))
         XCTAssertEqual(stub.commands, 0)
         let commit = try XCTUnwrap(draft.finish(measured: controls.measured) { controls.allowed($0) })
         XCTAssertEqual(commit, .airConditioner(.adjust, temperature: .c28, duration: .thirty))

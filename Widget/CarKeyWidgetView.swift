@@ -50,18 +50,18 @@ struct CarKeyWidgetView: View {
             Button(intent: CarActionIntent(action)) {
                 controlLabel(control)
             }
-            .accessibilityLabel(Text(control.buttonTitle))
+            .accessibilityLabel(Text(control.title))
             .accessibilityValue(Text(control.value))
         } else {
             controlLabel(control)
                 .accessibilityLabel(Text(control.title))
                 .accessibilityValue(Text(control.value.isEmpty ? "暂不可用" : control.value + "，暂不可用"))
-                .accessibilityHint("打开 App 刷新车况")
+                .accessibilityHint("可打开 App 查看车况")
         }
     }
 
     private func controlLabel(_ control: CarKeyVehicle.Control) -> some View {
-        VehicleActionLabel(symbol: control.symbol, title: control.buttonTitle, active: control.active, compact: true)
+        VehicleActionLabel(symbol: control.symbol, title: control.title, active: control.active, compact: true)
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(Color.primary.opacity(control.action == nil ? 0.03 : 0.08),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -88,18 +88,6 @@ private struct WidgetGlassBackground: View {
                 LinearGradient(colors: [Color.white.opacity(scheme == .dark ? 0.10 : 0.55), .clear],
                                startPoint: .top, endPoint: .center)
             }
-        }
-    }
-}
-
-private extension WidgetSnapshot.Control {
-    var buttonTitle: String {
-        switch action?.command {
-        case .openTrunk: "开后备箱"
-        case .closeTrunk: "关后备箱"
-        case .enableSentinel: "开哨兵"
-        case .disableSentinel: "关哨兵"
-        default: title
         }
     }
 }

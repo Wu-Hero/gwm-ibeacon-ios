@@ -97,20 +97,22 @@ struct VehicleView: View {
                 .buttonStyle(.plain).privacySensitive().disabled(!model.available)
                 .accessibilityHint("查看车辆位置、上报时间与车锁状态")
                 .accessibilityIdentifier("vehicle.location")
-                Button {
-                    retry += 1
-                    model.refresh()
-                } label: {
-                    HStack(spacing: 5) {
-                        let captured = screen.snapshot?.capturedAtMs ?? screen.projection?.sampleAtMs
-                        Text("上报 \(VehicleText.reportTime(captured))")
-                            .font(.caption2).monospacedDigit().lineLimit(2)
-                        Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
+                TimelineView(.periodic(from: .now, by: 5)) { _ in
+                    let report = VehicleText.report(screen)
+                    Button {
+                        retry += 1
+                        model.refresh()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(report).font(.caption2).monospacedDigit()
+                                .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                            Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
                     }
-                    .frame(minHeight: 44).contentShape(Rectangle())
+                    .disabled(!model.available).accessibilityLabel("刷新车况、停车信息和地图")
+                    .accessibilityValue(report)
                 }
-                .disabled(!model.available).accessibilityLabel("刷新车况、停车信息和地图")
-                .accessibilityValue(VehicleText.time(screen.snapshot?.capturedAtMs ?? screen.projection?.sampleAtMs))
             }
             VehicleHeading(screen: screen, error: model.refreshError, showMileage: true)
         }

@@ -14,6 +14,7 @@ public struct DiagnosticEvent: Codable, Sendable, Equatable {
     public var operationID: UUID?
     public internal(set) var interface: DiagnosticInterface?
     public internal(set) var status: StatusDiagnostics?
+    public internal(set) var requestedAtMs: Int64?
 
     public init(
         ts: Int64,
@@ -96,6 +97,8 @@ private extension DiagnosticEvent {
                 operationID: !poll && includeID ? operationID : nil
             )
             event.interface = interface
+            if let requestedAtMs, requestedAtMs > 0, requestedAtMs <= ts,
+               ts - requestedAtMs <= 60_000 { event.requestedAtMs = requestedAtMs }
             let fields = status.present.map { present in StatusDiagnostics.Field.allCases.filter { present.contains($0) } }
             event.status = .init(outcome: status.outcome, platform: status.platform, age: status.age, present: fields)
             return event
@@ -409,16 +412,19 @@ enum CommandEvent: String {
 extension CommandLedgerStore {
     /// Restrict diagnostic values to a UUID and closed enums. Never copy payloads,
     /// vehicle identity, credentials, transport errors or server descriptions.
-    func log(_ entry: CommandLedgerEntry, event: CommandEvent, nowMs: Int64, status: StatusReport? = nil) {
+    func log(_ entry: CommandLedgerEntry, event: CommandEvent, nowMs: Int64, status: StatusReport? = nil,
+             requestedAtMs: Int64? = nil) {
         guard let id = UUID(uuidString: entry.id), let source = entry.source else { return }
-        log(id: id, source: source, event: event, phase: entry.phase, nowMs: nowMs, status: status)
+        log(id: id, source: source, event: event, phase: entry.phase, nowMs: nowMs,
+            status: status, requestedAtMs: requestedAtMs)
     }
 
-    func log(_ report: StatusReport, trigger: StatusTrigger, nowMs: Int64) {
+    func log(_ report: StatusReport, trigger: StatusTrigger, nowMs: Int64, requestedAtMs: Int64? = nil) {
         let log = DiagnosticsLog(layout: db.layout, now: { Date(timeIntervalSince1970: Double(nowMs) / 1000) })
         var event = DiagnosticEvent(ts: nowMs, kind: "status_poll", source: trigger.rawValue,
                                     outcome: report.details.outcome.rawValue)
         event.attach(report)
+        event.requestedAtMs = requestedAtMs
         try? log.append(event)
     }
 
@@ -428,12 +434,15 @@ extension CommandLedgerStore {
 
     private func log(
         id: UUID, source: CommandLedgerEntry.Source, event: CommandEvent,
-        phase: WidgetProjection.Phase, nowMs: Int64, status: StatusReport? = nil
+        phase: WidgetProjection.Phase, nowMs: Int64, status: StatusReport? = nil, requestedAtMs: Int64? = nil
     ) {
         let log = DiagnosticsLog(layout: db.layout, now: { Date(timeIntervalSince1970: Double(nowMs) / 1000) })
         var record = DiagnosticEvent(ts: nowMs, kind: event.rawValue, source: source.rawValue,
                                      outcome: phase.rawValue, operationID: id)
-        if let status { record.attach(status) }
+        if let status {
+            record.attach(status)
+            record.requestedAtMs = requestedAtMs
+        }
         try? log.append(record)
     }
 }

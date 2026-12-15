@@ -10,6 +10,8 @@ def collect(folder: Path, dest: Path) -> None:
              "surround", "settings", "widget-settings", "widget", "vehicle-picker", "location",
              "parking", "parking-no-number", "settings-connected", "artwork", "history", "diagnostics",
              "vehicle-alert", "control-dark"}
+    names.update(f"{page}-{scene}" for page in ("vehicle", "control", "widget")
+                 for scene in ("first", "unknown", "parked", "failed", "recovered", "partial", "target"))
     missing = set(names)
     for test in manifest:
         for attachment in test.get("attachments", []):

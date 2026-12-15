@@ -179,6 +179,18 @@ public struct VehicleService: Sendable {
         return try await reconciler.readStatus(identity: identity, trigger: trigger, previous: previous)
     }
 
+    /// A real timeline may use an existing query authorization. Never renew or prepare control access here.
+    func refreshTimelineIfNeeded(deadlineMs: Int64) async throws {
+        guard let session = try store.load(), let identity = session.vehicleIdentity else { return }
+        try validateAccount(session)
+        do {
+            _ = try await reconciler.readStatus(identity: identity, trigger: .widgetTimeline, deadlineMs: deadlineMs)
+        } catch SessionIdentityFailure.stale {
+            // The provider will read the new owner under lock, never return the pre-request card.
+            return
+        }
+    }
+
     /// Read only on demand. A picker change or sign-out invalidates even an in-flight response.
     public func parkingInfo(for identity: ProjectionIdentity) async throws -> ParkingInfo {
         try Task.checkCancellation()

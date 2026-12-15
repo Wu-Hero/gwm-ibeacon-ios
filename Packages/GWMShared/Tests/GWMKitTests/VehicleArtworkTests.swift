@@ -180,6 +180,8 @@ final class VehicleArtworkTests: ServiceTestCase {
         let switched = try await widget.widgetSnapshot(allowDueReadback: false)
         XCTAssertEqual(switched.state, .noData)
         XCTAssertNil(switched.artwork)
-        XCTAssertTrue(switched.actions.isEmpty)
+        XCTAssertEqual(switched.actions.map(\.command), [.unlock, .lock, .find])
+        XCTAssertNil(switched.projection?.sampleAtMs)
+        XCTAssertNil(switched.projection?.locked)
     }
 }

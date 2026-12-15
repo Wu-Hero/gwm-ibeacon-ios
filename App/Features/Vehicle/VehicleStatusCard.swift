@@ -23,6 +23,10 @@ struct VehicleStatusCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if projection?.hasRetainedControls == true {
+                Label("部分开关状态来自更早的上报", systemImage: "clock.arrow.circlepath")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns),
                       alignment: .leading, spacing: 6) {
                 VehicleStateChip(VehicleFlagStyle.lock(projection?.locked ?? snapshot?.locked))
@@ -30,21 +34,32 @@ struct VehicleStatusCard: View {
                 VehicleStateChip(VehicleFlagStyle.trunk(projection?.trunkOpen ?? snapshot?.trunkOpen))
                 VehicleStateChip(VehicleFlagStyle.sentinel(projection?.sentinelOn ?? snapshot?.sentinelOn))
             }
-            if let target = projection?.doorControl?.optimisticValue {
-                pending(target ? "目标为闭锁，等待车况确认" : "目标为解锁，等待车况确认")
-            }
-            if let target = projection?.trunkControl?.optimisticValue {
-                pending(target ? "目标为开启后备箱，等待车况确认" : "目标为关闭后备箱，等待车况确认")
-            }
+            VehiclePendingTarget(control: projection?.doorControl, on: .lock, off: .unlock)
+            VehiclePendingTarget(control: projection?.trunkControl, on: .openTrunk, off: .closeTrunk)
+            VehiclePendingTarget(control: projection?.sentinelControl, on: .enableSentinel, off: .disableSentinel)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10).padding(.vertical, 9)
         .gwmGlass(radius: 16)
     }
+}
 
-    private func pending(_ text: String) -> some View {
-        Label(text, systemImage: "clock.arrow.circlepath")
-            .font(.caption2)
-            .foregroundStyle(Color(uiColor: .secondaryLabel))
+struct VehiclePendingTarget: View {
+    let control: WidgetProjection.Control?
+    let on: VehicleCommand
+    let off: VehicleCommand
+
+    var body: some View {
+        if let control, let target = control.optimisticValue {
+            let deadline = Date(timeIntervalSince1970: Double(control.deadlineMs) / 1_000)
+            if deadline > .now {
+                TimelineView(.explicit([Date.now, deadline])) { context in
+                    if context.date < deadline {
+                        Label("目标为\((target ? on : off).title)，等待车况确认", systemImage: "clock.arrow.circlepath")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }

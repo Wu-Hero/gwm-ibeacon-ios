@@ -96,6 +96,34 @@ final class CarKeyWidgetTests: XCTestCase {
         }
     }
 
+    func testFirstCardAndPendingDirectionsSurviveDisplayTransitions() throws {
+        let owner = ProjectionIdentity(vin: String(repeating: "A", count: 17), ssoId: "fixture", identityEpoch: "first")
+        let empty = WidgetProjection(version: 0, generatedAtMs: ms, identity: owner)
+        let explicit = [action(.unlock), action(.lock), action(.find)]
+        let noData = WidgetSnapshot(state: .noData, projection: empty, actions: explicit)
+        let first = try vehicle(CarKeyEntry(snapshot: noData, at: now))
+        XCTAssertNil(first.sampledAt)
+        XCTAssertEqual(first.status, "暂无车况")
+        XCTAssertEqual(first.controls.compactMap(\.action), explicit)
+        var value = sample
+        value.identity = owner
+        value.trunkControl = .init(id: "tap", phase: .accepted, deadlineMs: ms + 60_000, optimisticValue: true)
+        let open = action(.openTrunk)
+        let pending = WidgetSnapshot(state: .ready, projection: value, actions: explicit + [open]).forDisplay(at: now)
+        XCTAssertEqual(pending.controls[3].title, "开后备箱")
+        XCTAssertNil(pending.controls[3].action)
+        XCTAssertEqual(pending.statusText, "操作目标待确认")
+        let later = pending.forDisplay(at: now.addingTimeInterval(60))
+        XCTAssertEqual(later.controls[3].action, open)
+        XCTAssertFalse(later.controls[3].active)
+        XCTAssertNil(later.statusText)
+        value.refreshFailed = true
+        let failed = WidgetSnapshot(state: .stale, projection: value, actions: explicit)
+            .forDisplay(at: now.addingTimeInterval(61))
+        XCTAssertEqual(failed.statusText, "刷新失败，显示上次车况")
+        XCTAssertEqual(failed.actions, explicit)
+    }
+
     func testTimelineFallbackAndOverdueReload() throws {
         var value = sample
         value.nextConfirmationAtMs = ms + 3_000
@@ -127,7 +155,7 @@ final class CarKeyWidgetTests: XCTestCase {
         )
         XCTAssertEqual(snapshot.projection, value)
         let last = try vehicle(XCTUnwrap(plan.future.last))
-        XCTAssertTrue(last.status?.contains("待刷新") == true)
+        XCTAssertTrue(last.status?.contains("上次上报") == true)
         XCTAssertEqual(last.sampledAt, now)
         let late = CarKeyTimeline(snapshot: snapshot, at: expired.date)
         XCTAssertGreaterThan(late.reloadAfter, expired.date)

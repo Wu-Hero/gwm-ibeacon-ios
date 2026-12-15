@@ -46,11 +46,11 @@ final class BootstrapTests: ServiceTestCase {
         XCTAssertEqual(before, .hostOnly)
         XCTAssertNil(try db.load(WidgetReadReceipt.self, from: WidgetReadReceipt.file))
         do {
-            _ = try await app.readForWidgetProvider(allowDueReadback: false)
+            _ = try await app.readForWidgetProvider(timeline: false)
             XCTFail("Host acknowledged a widget read")
         } catch { XCTAssertEqual(error as? BootstrapFailure, .configuration) }
         XCTAssertNil(try db.load(WidgetReadReceipt.self, from: WidgetReadReceipt.file))
-        let snapshot = try await widget.readForWidgetProvider(allowDueReadback: false)
+        let snapshot = try await widget.readForWidgetProvider(timeline: false)
         XCTAssertEqual(snapshot.state, .signedOut)
         let connected = await app.widgetSharingStatus()
         XCTAssertEqual(connected, .connected)
@@ -65,11 +65,11 @@ final class BootstrapTests: ServiceTestCase {
         try store.seed(Fixture.session())
         let nextApp = try await boot(db: db)
         XCTAssertNil(try db.load(WidgetReadReceipt.self, from: WidgetReadReceipt.file))
-        _ = try await widget.readForWidgetProvider(allowDueReadback: false)
+        _ = try await widget.readForWidgetProvider(timeline: false)
         let stale = await nextApp.widgetSharingStatus()
         XCTAssertEqual(stale, .hostOnly, "An old runtime cannot confirm the replacement installation")
         let nextWidget = try await boot(.widget, db: db)
-        _ = try await nextWidget.readForWidgetProvider(allowDueReadback: false)
+        _ = try await nextWidget.readForWidgetProvider(timeline: false)
         let confirmed = await nextApp.widgetSharingStatus()
         XCTAssertEqual(confirmed, .connected)
     }
@@ -81,7 +81,7 @@ final class BootstrapTests: ServiceTestCase {
         XCTAssertEqual(locked, .protectedData)
         try store.db.save(true, to: StorageSelection.pending)
         do {
-            _ = try await widget.readForWidgetProvider(allowDueReadback: true)
+            _ = try await widget.readForWidgetProvider(timeline: true)
             XCTFail("Widget read an incomplete transfer")
         } catch { XCTAssertEqual(error as? BootstrapFailure, .migrationRequired) }
         let migration = await app.widgetSharingStatus()
@@ -91,7 +91,7 @@ final class BootstrapTests: ServiceTestCase {
         try store.db.save(true, to: WidgetReadReceipt.file)
         let malformed = await app.widgetSharingStatus()
         XCTAssertEqual(malformed, .hostOnly)
-        _ = try await widget.readForWidgetProvider(allowDueReadback: true)
+        _ = try await widget.readForWidgetProvider(timeline: true)
         let repaired = await app.widgetSharingStatus()
         XCTAssertEqual(repaired, .connected)
         for location in [StorageLayout.Location.standalone, .noCommonGroup] {

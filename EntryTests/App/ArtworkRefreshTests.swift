@@ -18,6 +18,28 @@ final class ArtworkRefreshTests: XCTestCase {
     }
 
     @MainActor
+    func testWidgetReloadTracksPartialAndFailedReadButIgnoresRequestClock() {
+        let owner = EntryStub().owner
+        var value = WidgetProjection(version: 1, sampleAtMs: 120_001, generatedAtMs: 120_010,
+                                     identity: owner, trunkOpen: false)
+        value.trunkSampleAtMs = 120_001
+        func card(_ sample: WidgetProjection) -> WidgetContent {
+            WidgetContent(VehicleScreen(session: .ready(owner), projection: sample))
+        }
+        let before = card(value)
+        value.lastFetchAtMs = 120_100
+        value.version += 1
+        XCTAssertEqual(before, card(value))
+        value.sampleAtMs = 120_200
+        XCTAssertNotEqual(before, card(value))
+        let partial = card(value)
+        value.refreshFailed = true
+        XCTAssertNotEqual(partial, card(value))
+        value.refreshFailed = nil
+        XCTAssertEqual(partial, card(value))
+    }
+
+    @MainActor
     func testArtworkRefreshIsLocalInStandaloneModeAndCoalescedWithSharing() async {
         for standalone in [false, true] {
             let stub = EntryStub()

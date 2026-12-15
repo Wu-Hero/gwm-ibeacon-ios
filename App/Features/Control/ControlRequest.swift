@@ -121,14 +121,14 @@ struct ClimateDraft {
     var preview: ClimateTemperature?
     var displayed: ClimateTemperature { preview ?? temperature }
 
-    func power(measured: VehicleComfort) -> ComfortCommand {
-        .airConditioner(measured[.airConditioner] == true ? .stop : .start,
-                        temperature: temperature, duration: duration)
+    func power(measured: VehicleComfort) -> ComfortCommand? {
+        guard let on = measured[.airConditioner] else { return nil }
+        return .airConditioner(on ? .stop : .start, temperature: temperature, duration: duration)
     }
 
     func defrost(_ side: DefrostSide, measured: VehicleComfort) -> ComfortCommand? {
-        guard let other = measured[side.otherSensor] else { return nil }
-        return .defrost(side, on: measured[side.sensor] != true, otherOn: other, duration: duration)
+        guard let current = measured[side.sensor], let other = measured[side.otherSensor] else { return nil }
+        return .defrost(side, on: !current, otherOn: other, duration: duration)
     }
 
     mutating func finish(measured: VehicleComfort, allowed: (ComfortCommand) -> Bool) -> ComfortCommand? {

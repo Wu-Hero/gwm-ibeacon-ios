@@ -47,6 +47,7 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
 
     /// An accepted remote operation can drive a button, never a measured sensor.
     public struct EngineTarget: Codable, Sendable, Equatable {
+        public static let windowMs: Int64 = 1_800_000
         public let running: Bool
         public let acceptedAtMs: Int64
 
@@ -56,11 +57,12 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
         }
 
         public func valid(at nowMs: Int64) -> Bool {
-            acceptedAtMs > 0 && acceptedAtMs <= nowMs && nowMs - acceptedAtMs < 1_800_000
+            acceptedAtMs > 0 && acceptedAtMs <= nowMs && nowMs - acceptedAtMs < Self.windowMs
         }
     }
 
     public var engineTarget: EngineTarget?
+    public var engineStartAcceptedAtMs: Int64?
     public var engineRunning: Bool?
     public var engineSampleAtMs: Int64?
 
@@ -80,6 +82,20 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     public var sampleAtMs: Int64?
     public var generatedAtMs: Int64
     public var lastFetchAtMs: Int64?
+    /// Retrieval and sampling are independent. Optional metadata keeps older cards decodable.
+    public var refreshFailed: Bool?
+    public var windowsSampleAtMs: Int64?
+    package var retainedMetrics: Bool?
+    public var hasRetainedMetrics: Bool { retainedMetrics == true }
+    public var hasRetainedControls: Bool {
+        guard let latest = sampleAtMs else { return false }
+        return [lockSampleAtMs, trunkSampleAtMs, sentinelSampleAtMs, windowsSampleAtMs]
+            .contains { ($0 ?? latest) < latest }
+    }
+    public var hasRetainedComfort: Bool {
+        guard let latest = sampleAtMs, let comfort else { return false }
+        return comfort.readings.values.contains { ($0.sampledAtMs ?? latest) < latest }
+    }
     public var identity: ProjectionIdentity
     public var rangeKm: Int?
     public var evRangeKm: Int?

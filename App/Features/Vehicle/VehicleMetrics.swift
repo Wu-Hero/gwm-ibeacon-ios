@@ -16,10 +16,24 @@ enum VehicleText {
             .formatted(date: .numeric, time: .standard)
     }
 
-    static func reportTime(_ milliseconds: Int64?) -> String {
-        guard let milliseconds, milliseconds > 0 else { return "—" }
-        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000)
-        return date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .numeric, time: .shortened)
+    static func report(_ screen: VehicleScreen, at date: Date = .now) -> String {
+        let now = Int64(date.timeIntervalSince1970 * 1_000)
+        guard let stamp = screen.projection?.sampleAtMs ?? screen.snapshot?.capturedAtMs,
+              stamp > 0, stamp <= now else { return "暂无车况" }
+        let historical = screen.projection?.stale == true || now - stamp >= 300_000
+        return (historical ? "上次上报 " : "上报 ") + time(stamp)
+    }
+
+    static func reading(_ style: VehicleFlagStyle, at stamp: Int64?) -> String {
+        guard style.state != .unknown else { return style.accessibilityLabel }
+        let state = "上次上报" + style.accessibilityLabel
+        guard let stamp, stamp > 0 else { return state }
+        return state + " · " + time(stamp)
+    }
+
+    static func refreshIssue(_ screen: VehicleScreen, error: String?) -> String? {
+        guard screen.projection?.refreshFailed == true else { return error }
+        return screen.projection?.sampleAtMs == nil ? "刷新失败，暂无车况" : "刷新失败，显示上次车况"
     }
 
     static func decimal(_ number: Double?) -> String {
@@ -42,16 +56,10 @@ struct VehicleHeading: View {
                 }
             } else {
                 vehicle
-                Label("采样 \(VehicleText.time(screen.snapshot?.capturedAtMs ?? screen.projection?.sampleAtMs))",
-                      systemImage: "clock")
+                Label(VehicleText.report(screen), systemImage: "clock")
                     .foregroundStyle(.secondary).font(.caption).monospacedDigit()
             }
-            if screen.snapshot == nil {
-                VehicleBadge("尚无车况", symbol: "car", active: false)
-            } else if screen.projection?.stale == true {
-                VehicleBadge("车况已过期", symbol: "clock.badge.exclamationmark", active: true)
-            }
-            if let error {
+            if let error = VehicleText.refreshIssue(screen, error: error) {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
@@ -97,12 +105,19 @@ struct VehicleMetrics: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            if projection?.hasRetainedMetrics == true {
+                Label("部分仪表数据来自更早的上报", systemImage: "clock.arrow.circlepath")
+                    .font(.caption).padding(7).gwmGlass(radius: 14)
+            }
             LazyVGrid(columns: columns, spacing: 8) {
-                let electric = snapshot?.evRangeKm.map { String($0) } ?? "—"
-                let fuel = snapshot?.fuelRangeKm.map { String($0) } ?? "—"
-                metric("可续航", snapshot?.totalRangeKm?.formatted() ?? "—", "km", "电\(electric)·油\(fuel)", .blue)
-                metric("电量", snapshot?.batteryPercent?.formatted() ?? "—", "%", "电 \(electric) km", .green)
-                metric("油量", VehicleText.decimal(snapshot?.fuelLiters), "L", "续航 \(fuel) km", .orange)
+                let electric = (snapshot?.evRangeKm ?? projection?.evRangeKm).map { String($0) } ?? "—"
+                let fuel = (snapshot?.fuelRangeKm ?? projection?.fuelRangeKm).map { String($0) } ?? "—"
+                let range = snapshot == nil ? projection?.rangeKm : snapshot?.totalRangeKm
+                let charge = snapshot?.batteryPercent ?? projection?.batteryPercent
+                let liters = snapshot?.fuelLiters ?? projection?.fuelLiters
+                metric("可续航", range?.formatted() ?? "—", "km", "电\(electric)·油\(fuel)", .blue)
+                metric("电量", charge?.formatted() ?? "—", "%", "电 \(electric) km", .green)
+                metric("油量", VehicleText.decimal(liters), "L", "续航 \(fuel) km", .orange)
                 metric("车辆温度", VehicleText.decimal(snapshot?.cabinTemperatureC), "℃", "车内", .cyan)
             }
             LazyVGrid(columns: columns, spacing: 8) {
@@ -112,7 +127,7 @@ struct VehicleMetrics: View {
                 tire("右后", snapshot?.tires?.rightRearKPa, snapshot?.tires?.rightRearC)
             }
             VehicleStatusCard(snapshot: snapshot, projection: projection)
-            if snapshot?.tires?.allNormal == false {
+            if (snapshot?.tires?.allNormal ?? projection?.tireNormal) == false {
                 Label("胎压异常，请检查轮胎", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.bold()).padding(8).gwmGlass(radius: 14)
             }
@@ -141,8 +156,7 @@ struct VehicleMetrics: View {
     }
 
     /// One card per wheel, in the same language as the range cards above. The dot grades
-    /// the reading: green normal, orange when the vehicle reports a pressure problem,
-    /// grey when there is no sample at all.
+    /// the reading only when the vehicle reports a tyre status.
     private func tire(_ title: String, _ kPa: Int?, _ degrees: Double?) -> some View {
         let pressure = kPa?.formatted() ?? "—"
         let temperature = VehicleText.decimal(degrees)
@@ -152,8 +166,8 @@ struct VehicleMetrics: View {
     }
 
     private func tireTone(_ kPa: Int?) -> Color {
-        if snapshot?.tires?.allNormal == false { return .orange }
-        return kPa == nil ? .secondary : .green
+        guard kPa != nil, let normal = snapshot?.tires?.allNormal ?? projection?.tireNormal else { return .secondary }
+        return normal ? .green : .orange
     }
 }
 

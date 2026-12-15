@@ -5,8 +5,13 @@ import GWMCore
 enum ProjectionBuilder {
     static let freshnessMs: Int64 = 300_000
 
+    static func valid(_ stamp: Int64?, at now: Int64) -> Bool {
+        guard let stamp else { return false }
+        return stamp > 0 && stamp <= now
+    }
+
     static func fresh(_ stamp: Int64?, at now: Int64) -> Bool {
-        guard let stamp, stamp > 0, stamp <= now else { return false }
+        guard let stamp, valid(stamp, at: now) else { return false }
         return now - stamp < freshnessMs
     }
 
@@ -38,6 +43,9 @@ enum ProjectionBuilder {
         mergeReading("range", \.evRangeKm)
         mergeReading("fuelRange", \.fuelRangeKm)
         mergeReading("fuelMileage", \.fuelMileageKm)
+        if let running = sample.engineRunning, captured > (times["engine"] ?? 0), running != full.engineRunning {
+            times["engineChange"] = captured
+        }
         mergeReading("engine", \.engineRunning)
         mergeReading("fuel", \.fuelLiters)
         mergeReading("charge", \.batteryPercent)
@@ -71,9 +79,14 @@ enum ProjectionBuilder {
             mergeWheel("rfC", \.rightFrontC)
             mergeWheel("lrC", \.leftRearC)
             mergeWheel("rrC", \.rightRearC)
-            if captured > (times["tireStatus"] ?? 0) {
-                readings.allNormal = tires.allNormal
+            if let normal = tires.allNormal, captured > (times["tireStatus"] ?? 0) {
+                readings.allNormal = normal
                 times["tireStatus"] = captured
+            } else if captured > (times["tireStatus"] ?? 0),
+                      [tires.leftFrontKPa, tires.rightFrontKPa, tires.leftRearKPa, tires.rightRearKPa].contains(where: { $0 != nil }) {
+                // Partial pressure data cannot substantiate an old all-clear. Temperature alone leaves it intact.
+                readings.allNormal = nil
+                times["tireStatus"] = nil
             }
             full.tires = readings
             value.tireNormal = readings.allNormal
@@ -135,16 +148,26 @@ enum ProjectionBuilder {
         let trunk = ledger.entries.last { $0.resource == .trunkOpen }
         let sentinel = ledger.entries.last { $0.resource == .sentinelOn }
         let engine = ledger.acceptedEngine
-        guard ledger.observed != nil || door != nil || trunk != nil || sentinel != nil || engine != nil
+        guard ledger.observed != nil || ledger.refreshFailed == true || door != nil || trunk != nil || sentinel != nil || engine != nil
                 || ledger.entries.contains(where: { $0.isOpen && $0.resource != .stateless }) else { return nil }
         var value = ledger.observed ?? WidgetProjection(
             version: 0, generatedAtMs: nowMs, identity: identity, stale: true
         )
         value.version = ledger.version
         value.generatedAtMs = nowMs
+        value.refreshFailed = ledger.refreshFailed
+        let times = ledger.snapshot?.sampleTimesMs ?? [:]
+        value.windowsSampleAtMs = times["windows"]
+        if let latest = value.sampleAtMs {
+            // A change timestamp can be much older even for a complete, recent reading.
+            value.retainedMetrics = times.contains { key, stamp in
+                !key.hasSuffix("Change") && key != "engine" && key != "windows" && stamp < latest
+            }
+        }
         value.engineRunning = ledger.snapshot?.engineRunning
         value.engineSampleAtMs = ledger.snapshot?.sampleTimesMs?["engine"]
         value.engineTarget = nil
+        value.engineStartAcceptedAtMs = engine?.command == VehicleCommand.startEngine.rawValue ? engine?.receiptAtMs : nil
         if let engine, let target = engine.engineTarget(at: nowMs),
            (value.engineSampleAtMs ?? 0) <= max(target.acceptedAtMs, engine.baselineAtMs ?? 0) {
             value.engineTarget = target

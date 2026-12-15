@@ -18,7 +18,7 @@ struct AppServices {
     var loadVehicles: @MainActor () async throws -> VehicleChoices
     var select: @MainActor (String, VehicleChoices) async throws -> ProjectionIdentity
     var signOut: @MainActor () async throws -> Void
-    var perform: @MainActor (VehicleCommand, ProjectionIdentity) async throws -> CommandOutcome
+    var perform: @MainActor (VehicleCommand, ProjectionIdentity, String) async throws -> CommandOutcome
     var changes: @MainActor () -> AsyncStream<Void>
     var startPolling: @MainActor (ProjectionIdentity, @escaping PollHandler) async -> Void
     var stopPolling: @MainActor () async -> Void
@@ -53,7 +53,7 @@ struct AppServices {
             loadVehicles: { try await online().service.loadVehicles() },
             select: { try await online().service.select(vin: $0, from: $1) },
             signOut: { try await access.signOut() },
-            perform: { try await online().perform($0, for: $1) },
+            perform: { try await online().perform($0, for: $1, observedAtTap: $2) },
             changes: { VehicleObservationService.changes() },
             startPolling: { identity, receive in
                 guard let runtime else { return }
@@ -82,9 +82,11 @@ struct AppServices {
 struct WidgetContent: Equatable {
     let session: VehicleSession
     let projection: WidgetProjection?
+    private let hasRetainedControls: Bool
 
     init(_ screen: VehicleScreen?) {
         session = screen?.session ?? .signedOut
+        hasRetainedControls = screen?.projection?.hasRetainedControls == true
         var value = screen?.projection
         value?.version = 0
         value?.generatedAtMs = 0
@@ -93,11 +95,13 @@ struct WidgetContent: Equatable {
         value?.comfort = nil
         value?.comfortControls = nil
         value?.engineTarget = nil
+        value?.engineStartAcceptedAtMs = nil
         value?.engineRunning = nil
         value?.engineSampleAtMs = nil
         value?.lockSampleAtMs = screen?.projection?.lockSampleAtMs.map { $0 / 60_000 }
         value?.trunkSampleAtMs = screen?.projection?.trunkSampleAtMs.map { $0 / 60_000 }
         value?.sentinelSampleAtMs = screen?.projection?.sentinelSampleAtMs.map { $0 / 60_000 }
+        value?.windowsSampleAtMs = screen?.projection?.windowsSampleAtMs.map { $0 / 60_000 }
         value?.sampleAtMs = screen?.projection?.sampleAtMs.map { $0 / 60_000 }
         projection = value
     }

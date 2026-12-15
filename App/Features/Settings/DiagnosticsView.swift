@@ -108,6 +108,10 @@ private struct DiagnosticsList: View {
     private func statusSummary(_ event: DiagnosticEvent, _ status: StatusDiagnostics) -> some View {
         Section {
             LabeledContent("记录时间", value: VehicleText.time(event.ts))
+            LabeledContent("查询来源", value: event.label)
+            if let started = event.requestedAtMs {
+                LabeledContent("请求时间", value: VehicleText.time(started))
+            }
             LabeledContent("接口", value: event.interface == .statusAuthorization ? "车况鉴权" : "车况查询 · getLastStatus")
             LabeledContent("结果", value: status.resultLabel)
             if let http = event.http { LabeledContent("HTTP 状态码", value: String(http)) }
@@ -122,7 +126,7 @@ private struct DiagnosticsList: View {
         } header: {
             Text("本机最近一条车况记录")
         } footer: {
-            Text("记录首次查询、手动刷新、结果变化及失败。字段仅反映当次响应，部分车型可能不提供某些数据。")
+            Text("记录 App 查询变化、手动刷新、小组件补查与车控确认。重复采样表示车辆上报时间未变化。字段只反映当次响应。")
         }
     }
 
@@ -168,7 +172,7 @@ private extension StatusDiagnostics {
         case .partial: "部分信息缺失"
         case .repeated: "采样时间未变化"
         case .older: "早于上次采样，已保留原数据"
-        case .stale: "采样已过期"
+        case .stale: "收到历史采样"
         case .missingStatus: "未收到车况"
         case .missingTime: "缺少有效上报时间"
         case .future: "上报时间晚于当前时间"
@@ -228,18 +232,21 @@ private extension DiagnosticEvent {
         case "receiptUnavailable": "回执不可用"
         case "cancelWriteFailed": "取消记录失败"
         case "readStarted": "开始核对车况"
-        case "readFailed": "核对车况失败"
-        case "readReturned": "已读取车况"
+        case "readFailed", "readReturned": "车控确认查询"
         case "finished": "操作结束"
-        case "status_poll" where source == "manual": "手动刷新车况"
-        case "status_poll" where source == "initial": "首次查询车况"
-        case "status_poll", "read": "车况查询"
+        case "status_poll" where source == "widgetTimeline": "小组件常规查询"
+        case "status_poll" where source == "manual": "App 手动刷新"
+        case "status_poll" where source == "initial": "App 首次查询"
+        case "status_poll", "read": "App 车况查询"
         default: "其他事件"
         }
     }
 
     var resultText: String {
-        if let status { return status.resultLabel + (code.map { " · \($0)" } ?? "") }
+        if let status {
+            return [status.resultLabel, status.present == nil ? nil : status.ageLabel, code]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
         if kind == "network" {
             let status = http.map { "HTTP \($0)" } ?? "传输失败"
             return status + (latencyMs.map { " · \($0) 毫秒" } ?? "")

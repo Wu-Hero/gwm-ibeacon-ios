@@ -22,7 +22,7 @@ final class ManualControlTests: ServiceTestCase {
         }
     }
 
-    func testExplicitManualTargetsNeedNoVehicleSampleAndWidgetsRemainFenced() async throws {
+    func testExplicitManualTargetsNeedNoVehicleSampleAndWidgetKeepsAllowlist() async throws {
         let mock = MockTransport { request in
             XCTAssertEqual(request.url?.lastPathComponent, "sendCmd")
             return (200, #"{"code":"000000"}"#)
@@ -32,7 +32,8 @@ final class ManualControlTests: ServiceTestCase {
             .comfort(.seat(.leftBack, mode: .heat, level: .high, duration: .ten)), .comfort(.windows(.ventPair))]
         for command in explicit {
             XCTAssertTrue(VehicleActionPolicy.allowed(command, in: nil, at: time.now))
-            XCTAssertFalse(VehicleActionPolicy.allowed(command, in: nil, at: time.now, source: .widget))
+            XCTAssertEqual(VehicleActionPolicy.allowed(command, in: nil, at: time.now, source: .widget),
+                           [VehicleCommand.lock, .unlock, .find].contains(command))
         }
         for command in [VehicleCommand.openTrunk, .closeTrunk, .enableSentinel, .disableSentinel,
                         .comfort(.airConditioner(.adjust, temperature: .c22, duration: .ten))] {
@@ -58,8 +59,8 @@ final class ManualControlTests: ServiceTestCase {
         try observe(old)
         let view = try await runtime.observations.current()
         XCTAssertTrue(try XCTUnwrap(view.projection?.stale))
-        XCTAssertFalse(VehicleActionPolicy.allowed(.lock, in: view.projection, at: time.now, source: .widget))
-        XCTAssertFalse(VehicleActionPolicy.allowed(.openTrunk, in: view.projection, at: time.now))
+        XCTAssertTrue(VehicleActionPolicy.allowed(.lock, in: view.projection, at: time.now, source: .widget))
+        XCTAssertTrue(VehicleActionPolicy.allowed(.openTrunk, in: view.projection, at: time.now))
         for command in [VehicleCommand.unlock, .find, .comfort(.windows(.closeLeftFront)),
                         .comfort(.seat(.rightFront, mode: .ventilate, level: .medium, duration: .ten))] {
             let result = try await runtime.perform(command, for: owner)
@@ -133,18 +134,63 @@ final class ManualControlTests: ServiceTestCase {
         value.trunkSampleAtMs = stamp
         value.sentinelSampleAtMs = stamp
         let before = time.now.addingTimeInterval(299)
-        let boundary = time.now.addingTimeInterval(300)
-        XCTAssertTrue(VehicleActionPolicy.allowed(.lock, in: value, at: before, source: .widget))
-        XCTAssertFalse(VehicleActionPolicy.allowed(.lock, in: value, at: boundary, source: .widget))
-        XCTAssertTrue(VehicleActionPolicy.allowed(.lock, in: value, at: boundary))
-        XCTAssertTrue(VehicleActionPolicy.allowed(.openTrunk, in: value, at: before))
-        XCTAssertFalse(VehicleActionPolicy.allowed(.openTrunk, in: value, at: boundary))
-        XCTAssertTrue(VehicleActionPolicy.allowed(.enableSentinel, in: value, at: before))
-        XCTAssertFalse(VehicleActionPolicy.allowed(.enableSentinel, in: value, at: boundary))
+        for age in [299, 300, 3600, 86400, 604800] {
+            let now = time.now.addingTimeInterval(TimeInterval(age))
+            value.stale = age >= 300
+            for command in [VehicleCommand.unlock, .lock, .find, .openTrunk, .enableSentinel] {
+                XCTAssertTrue(VehicleActionPolicy.allowed(command, in: value, at: now))
+                XCTAssertTrue(VehicleActionPolicy.allowed(command, in: value, at: now, source: .widget))
+            }
+        }
         value.trunkOpen = true
         value.sentinelOn = true
         XCTAssertFalse(VehicleActionPolicy.allowed(.openTrunk, in: value, at: before))
         XCTAssertFalse(VehicleActionPolicy.allowed(.enableSentinel, in: value, at: before))
+    }
+
+    func testTapBindingIgnoresAgeAndUnrelatedUpdatesButRejectsRoundTrip() async throws {
+        let mock = MockTransport { _ in XCTFail("Cancelled before transport"); return (500, "") }
+        let runtime = try await app(mock)
+        let base = time.now.gwmMilliseconds
+        try observe(.init(capturedAtMs: base - 299_000, trunkOpen: false))
+        let screen = try await runtime.observations.current()
+        let binding = try XCTUnwrap(VehicleActionPolicy.observation(.openTrunk, in: screen))
+        let operation = VehicleOperation(command: .openTrunk, identity: owner, source: .app,
+                                         createdAt: time.now, observationBinding: binding)
+        let gate = CommandGate()
+        let clock = time
+        XCTAssertNil(try gate.reserve(operation, in: ledger, clock: { clock.now }))
+        time.advance(2)
+        try observe(.init(capturedAtMs: base + 1_000, batteryPercent: 70))
+        XCTAssertTrue(VehicleActionPolicy.matches(operation, in: try ledger.load(), at: time.now))
+        try observe(.init(capturedAtMs: base + 2_000, trunkOpen: false))
+        XCTAssertTrue(VehicleActionPolicy.matches(operation, in: try ledger.load(), at: time.now))
+        time.advance(2)
+        try observe(.init(capturedAtMs: base + 3_000, trunkOpen: true))
+        try observe(.init(capturedAtMs: base + 4_000, trunkOpen: false))
+        guard case .cancelled = try gate.handoff(operation, in: ledger, clock: { clock.now }) else {
+            return XCTFail("Changed twice while queued")
+        }
+        let result = try await runtime.perform(.openTrunk, for: owner, observedAtTap: binding)
+        XCTAssertEqual(result.status, .cancelled)
+        let requests = await mock.count()
+        XCTAssertEqual(requests, 0)
+    }
+
+    func testOldRunningMeasurementDoesNotExtendAcceptedStart() async throws {
+        let runtime = try await app(MockTransport { _ in (200, #"{"code":0}"#) })
+        let start = try await runtime.perform(.startEngine, for: owner)
+        XCTAssertEqual(start.status, .accepted)
+        time.advance(1)
+        try observe(.init(capturedAtMs: time.now.gwmMilliseconds, engineRunning: true))
+        time.advance(600)
+        let during = try await runtime.observations.current()
+        XCTAssertNil(during.projection?.engineTarget)
+        XCTAssertEqual(VehicleActionPolicy.engineCommand(in: during.projection, at: time.now), .stopEngine)
+        time.advance(1199)
+        let after = try await runtime.observations.current()
+        XCTAssertEqual(after.projection?.engineRunning, true)
+        XCTAssertEqual(VehicleActionPolicy.engineCommand(in: after.projection, at: time.now), .startEngine)
     }
 
     func testInFlightEngineRequestExcludesBothDirectionsButNotFind() async throws {

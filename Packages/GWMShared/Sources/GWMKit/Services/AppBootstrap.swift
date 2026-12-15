@@ -279,8 +279,15 @@ extension VehicleRuntime {
 
     /// Only a successful, non-preview provider read can acknowledge this installation.
     /// Failure to persist this optional receipt must never hide a valid snapshot.
-    public func readForWidgetProvider(allowDueReadback: Bool) async throws -> WidgetSnapshot {
-        let snapshot = try await widgetSnapshot(allowDueReadback: allowDueReadback)
+    public func readForWidgetProvider(timeline: Bool, started: Date? = nil) async throws -> WidgetSnapshot {
+        guard role == .widget else { throw BootstrapFailure.configuration }
+        if timeline {
+            let deadline = (started ?? clock()).gwmMilliseconds + CommandReconciler.requestTimeoutMs
+            do { try await service.refreshTimelineIfNeeded(deadlineMs: deadline) }
+            catch { throw BootstrapFailure.mapped(error) }
+        }
+        // A timeline or account transition may have changed the store during the request.
+        let snapshot = try await widgetSnapshot(allowDueReadback: false)
         guard !Task.isCancelled, let installationStamp else { return snapshot }
         try? observations.store.db.transaction { files in
             guard try WidgetReadReceipt(files) == installationStamp,

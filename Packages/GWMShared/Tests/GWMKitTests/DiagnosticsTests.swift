@@ -246,6 +246,7 @@ final class DiagnosticsTests: ServiceTestCase {
         _ = try await makeService(fake).refresh()
         let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
         var event = try XCTUnwrap(log.report().latestStatus)
+        XCTAssertEqual(event.requestedAtMs, now)
         XCTAssertEqual(event.code, "000000")
         XCTAssertEqual(event.status?.age, .underOneMinute)
         XCTAssertEqual(event.status?.platform, .gtsp)
@@ -259,6 +260,7 @@ final class DiagnosticsTests: ServiceTestCase {
         event.outcome = "private-result"
         event.version = 987654321
         event.http = 98765
+        event.requestedAtMs = now + 1
         try log.append(event)
         var disk = try Data(contentsOf: url)
         let forbidden = [Fixture.vin, "private-", "A-0150", "example.invalid", "latitude", "longitude", "parkingLot",
@@ -274,6 +276,7 @@ final class DiagnosticsTests: ServiceTestCase {
         }
         let events = try diagnosticEvents(log.export())
         XCTAssertEqual(events.map(\.code), ["000000", nil, nil])
+        XCTAssertEqual(events.compactMap(\.requestedAtMs), [now])
         XCTAssertTrue(events.allSatisfy { $0.status?.platform == .gtsp && $0.operationID == nil })
     }
 
@@ -311,6 +314,7 @@ final class DiagnosticsTests: ServiceTestCase {
         XCTAssertEqual(events.map(\.kind), ["admitted", "dispatch", "receipt", "readStarted", "readFailed"])
         XCTAssertEqual(events.last?.status?.outcome, .businessRefused)
         XCTAssertEqual(events.last?.code, "999999")
+        XCTAssertEqual(events.last?.requestedAtMs, clock.now.gwmMilliseconds)
         XCTAssertTrue(events.allSatisfy { $0.operationID == nil })
         let screen = try await VehicleObservationService(layout: layout, clock: { clock.now }).current()
         XCTAssertEqual(screen.diagnosticCount, events.count)

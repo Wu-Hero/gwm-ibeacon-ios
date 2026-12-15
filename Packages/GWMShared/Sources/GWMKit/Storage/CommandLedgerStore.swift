@@ -13,6 +13,10 @@ public struct CommandLedger: Codable, Sendable, Equatable {
     var summary: VehicleSummary?
     var refreshFailed: Bool?
     var lastRead: StatusReadLease?
+    /// Recorded on acquisition of the shared GET lease, including failed or interrupted attempts.
+    var lastStatusAttemptAtMs: Int64?
+    var lastStatusOutcome: StatusDiagnostics.Outcome?
+    var lastStatusResultID: UUID?
     var lastWidgetActions: [String: String]?
 
     init(identity: ProjectionIdentity? = nil, lastStartMs: Int64? = nil) {
@@ -22,6 +26,7 @@ public struct CommandLedger: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, identity, version, lastStartMs, entries, observed
+        case lastStatusAttemptAtMs, lastStatusOutcome, lastStatusResultID
         case snapshot, summary, refreshFailed, lastRead, lastWidgetActions
     }
 
@@ -39,12 +44,16 @@ public struct CommandLedger: Codable, Sendable, Equatable {
         snapshot = try values.decodeIfPresent(VehicleSnapshot.self, forKey: .snapshot)
         summary = try values.decodeIfPresent(VehicleSummary.self, forKey: .summary)
         refreshFailed = try values.decodeIfPresent(Bool.self, forKey: .refreshFailed)
+        lastStatusAttemptAtMs = try values.decodeIfPresent(Int64.self, forKey: .lastStatusAttemptAtMs)
+        lastStatusOutcome = try values.decodeIfPresent(StatusDiagnostics.Outcome.self, forKey: .lastStatusOutcome)
+        lastStatusResultID = try values.decodeIfPresent(UUID.self, forKey: .lastStatusResultID)
         lastRead = try values.decodeIfPresent(StatusReadLease.self, forKey: .lastRead)
         lastWidgetActions = try values.decodeIfPresent([String: String].self, forKey: .lastWidgetActions)
         // After logout the only retained value may be the global send time.
         guard version >= 0, version < Int.max, (lastStartMs ?? 0) >= 0,
               identity != nil || (entries.isEmpty && observed == nil && snapshot == nil && summary == nil
-                  && lastRead == nil && lastWidgetActions == nil),
+                  && lastRead == nil && lastWidgetActions == nil && lastStatusAttemptAtMs == nil
+                  && lastStatusOutcome == nil && lastStatusResultID == nil),
               summary == nil || summary?.vin == identity?.vin,
               observed == nil || observed?.identity == identity else {
             throw StorageError.corruptedFile(CommandLedgerStore.fileName)

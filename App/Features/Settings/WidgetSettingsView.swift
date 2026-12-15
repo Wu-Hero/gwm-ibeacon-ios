@@ -19,7 +19,8 @@ struct WidgetSettingsView: View {
                 Section {
                     TimelineView(.periodic(from: .now, by: 15)) { context in
                         let snapshot = WidgetSnapshot.preview(
-                            screen, for: identity, artwork: artworkOwner == identity ? artwork : nil, at: context.date
+                            screen, for: identity, artwork: artworkOwner == identity ? artwork : nil,
+                            at: context.date, canControl: model.canControl
                         )
                         preview(snapshot)
                     }
@@ -156,7 +157,7 @@ struct WidgetSettingsView: View {
             model.runtime == nil ? "车辆服务未配置，暂时无法确认小组件读取。" :
                 "添加小组件后，等待系统安排首次读取。下拉可重新检查，本机预览不会确认连通。"
         case .connected:
-            "小组件已读取本次安装的共享数据。系统安排刷新时间，桌面操作需要本机认证。"
+            "小组件已读取过本次安装的共享数据。请看采样时间判断车况时效。系统安排刷新，桌面操作需要本机认证。"
         case .protectedData: "解锁设备后下拉重新检查。"
         case .migrationRequired: "请重新打开主 App 完成数据迁移，再查看小组件。"
         case .unavailable: "请稍后下拉重新检查。"
@@ -191,7 +192,7 @@ struct WidgetSettingsView: View {
                 fuelRangeKm: value.fuelRangeKm,
                 tireNormal: value.tireNormal, windowsClosed: value.windowsClosed, address: value.address,
                 sampledAt: value.sampleAtMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) },
-                status: snapshot.state == .stale ? "待刷新" : nil,
+                status: snapshot.statusText,
                 artwork: snapshot.artwork
             ) {
                 ForEach(snapshot.controls, id: \.symbol) { control in

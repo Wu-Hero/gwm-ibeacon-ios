@@ -14,14 +14,17 @@ struct QuickControls: View {
     var body: some View {
         let projection = screen.projection
         let trunk = model.direction(ControlRequest.trunk(projection))
+        let trunkOpen = trunk == nil ? nil : projection?.trunkOpen
+        let lockState = VehicleText.reading(.lock(projection?.locked), at: projection?.lockSampleAtMs)
         let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 4)
         VStack(spacing: 9) {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: count), spacing: 8) {
-                action(.unlock, symbol: "lock.open.fill", active: projection?.locked == false)
-                action(.lock, symbol: "lock.fill", active: projection?.locked == true)
+                action(.unlock, symbol: "lock.open.fill", active: projection?.locked == false, value: lockState)
+                action(.lock, symbol: "lock.fill", active: projection?.locked == true, value: lockState)
                 action(.find, symbol: "light.beacon.max.fill", active: false)
-                action(trunk, symbol: "car.side.rear.open.fill",
-                       active: projection?.trunkOpen == true)
+                action(trunk, symbol: "car.side.rear.open.fill", active: trunkOpen == true,
+                       value: VehicleText.reading(.trunk(trunkOpen), at: projection?.trunkSampleAtMs))
+                    .accessibilityRemoveTraits(.isSelected)
             }
             if !model.canControl || trunk == nil
                 || model.sending != nil || model.receipt != nil {
@@ -37,7 +40,7 @@ struct QuickControls: View {
                 Label("当前版本缺少控制配置，仅可查看车况。", systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(.secondary)
             } else if trunk == nil {
-                Text(model.checkingDirection ? "正在刷新后备箱状态…" : "后备箱状态未知，点按后备箱可刷新。")
+                Text(model.checkingDirection ? "正在刷新后备箱状态…" : "后备箱状态未知，点按只刷新。操作需再次点按。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if let sending = model.sending {
@@ -54,17 +57,24 @@ struct QuickControls: View {
         .font(.footnote)
     }
 
-    private func action(_ command: VehicleCommand?, symbol: String, active: Bool) -> some View {
+    private func action(_ command: VehicleCommand?, symbol: String, active: Bool, value: String = "") -> some View {
         let request = command.map { ControlRequest(command: $0, identity: identity) }
+        let title: String = switch command {
+        case .openTrunk: "开后备箱"
+        case .closeTrunk: "关后备箱"
+        default: command?.title ?? "刷新后备箱"
+        }
         return Button {
             if let request { model.request(request) }
             else { model.refreshDirection(for: identity) }
         } label: {
-            VehicleActionLabel(symbol: symbol, title: command?.title ?? "后备箱", active: active)
+            VehicleActionLabel(symbol: symbol, title: title, active: active)
                 .padding(.vertical, 5).gwmGlass(radius: 17)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(command?.title ?? "刷新后备箱状态")
+        .accessibilityValue(value)
+        .accessibilityHint(command == nil ? "仅刷新，操作需再次点按" : "")
         .disabled(!(request.map { model.allowed($0) } ?? model.canRefreshDirection))
     }
 }

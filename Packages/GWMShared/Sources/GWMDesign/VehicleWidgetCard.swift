@@ -99,11 +99,10 @@ public struct VehicleWidgetCard<Controls: View>: View {
             .background(color.opacity(0.11), in: Capsule())
     }
 
-    /// The stale / unconfigured hint replaces the removed model-name caption: still a
-    /// badge with an icon, so the card keeps saying what to do next.
+    /// The notice describes the readings separately from individual button availability.
     private func notice(_ text: String) -> some View {
         let color = VehicleStateTone.attention.color(scheme)
-        return Label(text, systemImage: "arrow.clockwise.circle")
+        return Label(text, systemImage: "info.circle")
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(color)
             .padding(.horizontal, 7).padding(.vertical, 2)
@@ -121,7 +120,7 @@ public struct VehicleWidgetCard<Controls: View>: View {
             Label(sampled, systemImage: "clock")
                 .monospacedDigit().layoutPriority(1)
                 .foregroundStyle(scheme == .dark ? Color.orange : Color(red: 0.61, green: 0.30, blue: 0.02))
-                .accessibilityLabel("采集时间 \(sampled)")
+                .accessibilityLabel(sampledAt == nil ? "暂无车况采样" : "车端上报时间 \(sampled)")
         }
         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
     }

@@ -23,12 +23,21 @@ final class ArtworkWidgetTests: XCTestCase {
         let preview = WidgetSnapshot.preview(screen, for: owner, artwork: bytes, at: now)
         XCTAssertEqual(preview.state, .ready)
         XCTAssertEqual(preview.artwork, bytes)
-        XCTAssertEqual(preview.controls.map(\.title), ["解锁", "闭锁", "寻车", "后备箱", "哨兵"])
+        XCTAssertEqual(preview.controls.map(\.title), ["解锁", "闭锁", "寻车", "开后备箱", "关哨兵"])
         XCTAssertEqual(preview.controls.map(\.active), [false, true, false, false, true])
         XCTAssertTrue(preview.controls.compactMap(\.action).isEmpty)
         let stale = WidgetSnapshot.preview(screen, for: owner, artwork: bytes, at: now.addingTimeInterval(301))
         XCTAssertEqual(stale.state, .stale)
         XCTAssertTrue(stale.actions.isEmpty)
+        XCTAssertEqual(stale.statusText, "上次上报")
+        let empty = WidgetSnapshot.preview(VehicleScreen(session: .ready(owner)), for: owner, artwork: bytes, at: now)
+        XCTAssertEqual(empty.statusText, "暂无车况")
+        XCTAssertEqual(empty.controls.count, 5)
+        XCTAssertTrue(empty.actions.isEmpty)
+        let unavailable = WidgetSnapshot.preview(screen, for: owner, artwork: bytes, at: now, canControl: false)
+        XCTAssertEqual(unavailable.state, .controlUnavailable)
+        XCTAssertTrue(unavailable.actions.isEmpty)
+        XCTAssertTrue(unavailable.statusText?.contains("车控未配置") == true)
         var changed = owner
         changed.identityEpoch = "second"
         for invalid in [screen, VehicleScreen(session: .ready(changed), projection: sample), VehicleScreen(session: .signedOut)] {
@@ -39,7 +48,7 @@ final class ArtworkWidgetTests: XCTestCase {
         }
     }
 
-    func testTimelineKeepsArtworkAndWithdrawsActionsOnExpiry() throws {
+    func testTimelineKeepsArtworkAndAllValidActionsWhenSampleAges() throws {
         let commands: [VehicleCommand] = [.unlock, .lock, .find, .openTrunk, .disableSentinel, .startEngine, .stopEngine]
         let actions = commands.map { WidgetAction(command: $0, binding: "test-only", id: UUID()) }
         let data = Data([4, 3, 2, 1])
@@ -55,8 +64,8 @@ final class ArtworkWidgetTests: XCTestCase {
         XCTAssertEqual(expired.artwork, data)
         XCTAssertEqual(snapshot.actions, Array(actions.prefix(5)))
         XCTAssertEqual(current.controls.compactMap(\.action), snapshot.actions)
-        XCTAssertTrue(expired.controls.compactMap(\.action).isEmpty)
-        XCTAssertTrue(expired.status?.contains("待刷新") == true)
+        XCTAssertEqual(expired.controls.compactMap(\.action), snapshot.actions)
+        XCTAssertTrue(expired.status?.contains("上次上报") == true)
         let fields = Mirror(reflecting: current).children.compactMap(\.label)
         XCTAssertTrue(Set(fields).isDisjoint(with: ["identity", "owner", "projection", "vin", "ssoId"]))
     }

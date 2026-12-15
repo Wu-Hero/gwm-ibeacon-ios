@@ -119,6 +119,26 @@ final class StorageTests: XCTestCase {
         XCTAssertNil(history.active(resource: .locked, nowMs: now + 60_000))
     }
 
+    func testExistingV3StateWithoutQueryMetadataKeepsParkedReadings() throws {
+        let previous = #"""
+        {"schemaVersion":3,"version":7,"entries":[],
+         "identity":{"vin":"ABC12345678901234","ssoId":"user","identityEpoch":"first"},
+         "observed":{"schemaVersion":2,"version":6,"generatedAtMs":1760000000000,
+                     "sampleAtMs":1759996400000,"trunkOpen":false,"trunkSampleAtMs":1759996400000,
+                     "identity":{"vin":"ABC12345678901234","ssoId":"user","identityEpoch":"first"},
+                     "stale":false,"phase":"none"}}
+        """#
+        let state = try JSONDecoder().decode(CommandLedger.self, from: Data(previous.utf8))
+        XCTAssertNil(state.lastStatusAttemptAtMs)
+        XCTAssertNil(state.lastStatusOutcome)
+        XCTAssertNil(state.lastStatusResultID)
+        let display = try XCTUnwrap(ProjectionBuilder.build(state, nowMs: Fixture.now.gwmMilliseconds))
+        XCTAssertTrue(display.stale)
+        XCTAssertEqual(display.trunkOpen, false)
+        XCTAssertTrue(VehicleActionPolicy.allowed(.openTrunk, in: display, at: Fixture.now, source: .widget))
+        XCTAssertEqual(try JSONDecoder().decode(CommandLedger.self, from: JSONEncoder().encode(state)), state)
+    }
+
     func testLegacyLedgerCannotBlockOrRestoreAnotherOwner() throws {
         let session = Fixture.session()
         let shared = SessionStore(layout: layout())

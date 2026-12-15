@@ -38,7 +38,7 @@ final class WidgetRuntimeTests: ServiceTestCase {
         return action
     }
 
-    func testAuthenticationMissingControlAndStaleCardsMakeNoRequests() async throws {
+    func testAuthenticationMissingControlAndInvalidBindingsMakeNoRequests() async throws {
         let mock = MockTransport { _ in XCTFail("No network"); return (500, "") }
         let widget = try await runtime(mock)
         let readOnly = try await runtime(mock, controls: false)
@@ -60,14 +60,69 @@ final class WidgetRuntimeTests: ServiceTestCase {
             let result = try await widget.performWidget(old, authenticated: true)
             XCTAssertEqual(result.status, .cancelled)
         }
-        time.advance(301)
-        let stale = try await widget.performWidget(lock, authenticated: true)
-        XCTAssertEqual(stale.status, .cancelled)
         try store.seed(Fixture.session(epoch: "second", vin: Fixture.otherVIN))
         let other = try await widget.performWidget(lock, authenticated: true)
         XCTAssertEqual(other.status, .cancelled)
         let count = await mock.count()
         XCTAssertEqual(count, 0)
+    }
+
+    func testRepeatedHourOldSampleKeepsAllFiveActionsAndOriginalTime() async throws {
+        let mock = MockTransport { request in
+            if request.httpMethod == "GET" {
+                return (200, #"""
+                {"code":"000000","data":{"acquisitionTime":1760000000000,"mileage":35017,
+                "evContnsDistance":126,"preMileage":136,"powerBatteryPercent":70,"remainOil":11,"cbnTemp":17,
+                "mainDrveDoorLockSts":0,"backDoorSts":0,"sentinelModests":0,"engineSts":0,
+                "airConditionSts":1,"frontFrost":0,"backFrost":0}}
+                """#)
+            }
+            return (200, #"{"code":0}"#)
+        }
+        let widget = try await runtime(mock)
+        time.advance(3600)
+        let snapshot = try await widget.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(snapshot.state, .stale)
+        XCTAssertEqual(snapshot.projection?.sampleAtMs, Fixture.now.gwmMilliseconds)
+        let clock = time
+        let log = DiagnosticsLog(layout: layout, now: { clock.now })
+        let report = try XCTUnwrap(log.report().latestStatus)
+        XCTAssertEqual(report.code, "000000")
+        XCTAssertEqual(report.status?.age, .hourOrMore)
+        XCTAssertEqual(report.status?.outcome, .repeated)
+        XCTAssertEqual(report.status?.present?.count, 13)
+        XCTAssertEqual(snapshot.actions.map(\.command), [.unlock, .lock, .find, .openTrunk, .enableSentinel])
+        let button = try XCTUnwrap(snapshot.actions.first { $0.command == .openTrunk })
+        let result = try await widget.performWidget(button, authenticated: true)
+        XCTAssertEqual(result.status, .accepted)
+        let reads = await mock.count("getLastStatus")
+        let sends = await mock.count("sendCmd")
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(sends, 1)
+    }
+
+    func testFirstCardHasThreeExplicitActionsAndNoFabricatedObservation() async throws {
+        try store.seed(Fixture.session(epoch: "new", vin: Fixture.otherVIN))
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.url?.lastPathComponent, "sendCmd")
+            return (200, #"{"code":0}"#)
+        }
+        let widget = try await runtime(mock)
+        let snapshot = try await widget.readForWidgetProvider(timeline: false)
+        XCTAssertEqual(snapshot.state, .noData)
+        XCTAssertEqual(snapshot.actions.map(\.command), [.unlock, .lock, .find])
+        XCTAssertEqual(snapshot.controls.count, 5)
+        XCTAssertNil(snapshot.projection?.sampleAtMs)
+        let button = try XCTUnwrap(snapshot.actions.first)
+        let cancelled = try await widget.performWidget(button, authenticated: false)
+        XCTAssertEqual(cancelled.status, .cancelled)
+        let sent = try await widget.performWidget(button, authenticated: true)
+        XCTAssertEqual(sent.status, .accepted)
+        let replay = try await widget.performWidget(button, authenticated: true)
+        XCTAssertEqual(replay.status, .cancelled)
+        XCTAssertNil(try ledger.load().observed)
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 1)
     }
 
     func testOldPresentationStartsClockAtTapAndRedeliverySendsOnce() async throws {
@@ -116,7 +171,8 @@ final class WidgetRuntimeTests: ServiceTestCase {
         XCTAssertEqual(before, 0)
         async let refresh = app.service.refresh()
         await entered.wait()
-        _ = try await widget.widgetSnapshot(allowDueReadback: true)
+        let concurrent = try await widget.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(concurrent.projection?.nextConfirmationAtMs, time.now.gwmMilliseconds + 8_000)
         await release.signal()
         let refreshed = try await refresh
         XCTAssertEqual(refreshed.sentinelControl?.phase, .confirmed)
@@ -147,6 +203,178 @@ final class WidgetRuntimeTests: ServiceTestCase {
         let receipt = try await first
         XCTAssertEqual(receipt.status, .accepted)
         XCTAssertNotEqual(second.status, .accepted)
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testTimelineAttemptIntervalIncludesFailuresAndRecoversWithoutChangingVehicleTime() async throws {
+        let clock = time
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.url?.lastPathComponent, "getLastStatus")
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertLessThanOrEqual(request.timeoutInterval, 8)
+            let elapsed = clock.now.timeIntervalSince(Fixture.now)
+            if elapsed == 0 { return (429, "") }
+            if elapsed == 900 { throw URLError(.timedOut) }
+            return (200, #"{"code":0,"data":{"acquisitionTime":1760000000000,"backDoorSts":0}}"#)
+        }
+        let widget = try await runtime(mock)
+        _ = try await widget.readForWidgetProvider(timeline: false)
+        XCTAssertNil(try ledger.load().lastStatusAttemptAtMs)
+        let limited = try await widget.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(limited.actions.count, 5)
+        XCTAssertEqual(limited.projection?.refreshFailed, true)
+        XCTAssertEqual(try ledger.load().lastStatusOutcome, .rateLimited)
+        for step in [0, 899, 1, 899, 1] {
+            clock.advance(TimeInterval(step))
+            _ = try await widget.readForWidgetProvider(timeline: true)
+            let calls = await mock.count()
+            XCTAssertEqual(calls, 1 + Int(clock.now.timeIntervalSince(Fixture.now)) / 900)
+        }
+        let state = try ledger.load()
+        XCTAssertNil(state.lastRead)
+        XCTAssertNotEqual(state.refreshFailed, true)
+        XCTAssertEqual(state.lastStatusOutcome, .repeated)
+        XCTAssertEqual(state.lastStatusAttemptAtMs, clock.now.gwmMilliseconds)
+        XCTAssertEqual(state.observed?.sampleAtMs, Fixture.now.gwmMilliseconds)
+        let log = DiagnosticsLog(layout: layout, now: { clock.now })
+        let report = try log.report()
+        XCTAssertEqual(report.attempts, 3)
+        XCTAssertEqual(report.latestStatus?.source, "widgetTimeline")
+        XCTAssertEqual(report.latestStatus?.status?.age, .fiveToSixtyMinutes)
+        XCTAssertEqual(report.latestStatus?.status?.outcome, .repeated)
+        let sends = await mock.count("sendCmd")
+        XCTAssertEqual(sends, 0)
+    }
+
+    func testConcurrentWidgetTimelineAndRecentAppQueryDoNotDuplicateGET() async throws {
+        let entered = TestLatch(), release = TestLatch()
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            await entered.signal()
+            await release.wait()
+            return (200, #"{"code":0,"data":{"acquisitionTime":1760000000000,"backDoorSts":0}}"#)
+        }
+        let one = try await runtime(mock), two = try await runtime(mock)
+        async let first = one.readForWidgetProvider(timeline: true)
+        await entered.wait()
+        let other = try await two.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(other.actions.count, 5)
+        await release.signal()
+        _ = try await first
+        let app = try await runtime(mock, role: .app)
+        time.advance(899)
+        _ = try await app.service.refresh()
+        time.advance(1)
+        _ = try await one.readForWidgetProvider(timeline: true)
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testTimelineConfirmationTakesPriorityOverRoutineCooldown() async throws {
+        let clock = time
+        let mock = MockTransport { request in
+            if request.httpMethod == "POST" { return (200, #"{"code":0}"#) }
+            let stamp = clock.now.gwmMilliseconds
+            let on = stamp > Fixture.now.gwmMilliseconds ? 1 : 0
+            return (200, #"{"code":0,"data":{"acquisitionTime":\#(stamp),"sentinelModests":\#(on)}}"#)
+        }
+        let widget = try await runtime(mock)
+        let card = try await widget.readForWidgetProvider(timeline: true)
+        let action = try XCTUnwrap(card.actions.first { $0.command == .enableSentinel })
+        let outcome = try await widget.performWidget(action, authenticated: true)
+        XCTAssertEqual(outcome.status, .accepted)
+        clock.advance(3)
+        _ = try await widget.readForWidgetProvider(timeline: false)
+        let prior = await mock.count("getLastStatus")
+        XCTAssertEqual(prior, 1)
+        let result = try await widget.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(result.projection?.sentinelControl?.phase, .confirmed)
+        XCTAssertEqual(result.projection?.sentinelOn, true)
+        _ = try await widget.readForWidgetProvider(timeline: true)
+        let reads = await mock.count("getLastStatus")
+        XCTAssertEqual(reads, 2)
+        let log = DiagnosticsLog(layout: layout, now: { clock.now })
+        XCTAssertEqual(try log.report().latestStatus?.kind, "readReturned")
+    }
+
+    func testExpiredAccessDoesNotRenewOrDiscardCachedWidget() async throws {
+        var expired = Fixture.session()
+        expired.accessTokenExpiresAt = Int64(time.now.timeIntervalSince1970)
+        try store.seed(expired)
+        let mock = MockTransport { _ in XCTFail("No renewal"); return (500, "") }
+        let widget = try await runtime(mock)
+        let view = try await widget.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(view.projection?.locked, true)
+        XCTAssertNil(try ledger.load().lastStatusAttemptAtMs)
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testFirstQueryFailureKeepsExplicitActionsAndIsVisibleToTheAppAndPreview() async throws {
+        try store.seed(Fixture.session(epoch: "next", vin: Fixture.otherVIN))
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            return (503, "")
+        }
+        let widget = try await runtime(mock)
+        let card = try await widget.readForWidgetProvider(timeline: true)
+        let screen = try await widget.observations.current()
+        let id = try XCTUnwrap(store.load()?.vehicleIdentity)
+        let preview = WidgetSnapshot.preview(screen, for: id, artwork: nil, at: time.now)
+        XCTAssertEqual(card.statusText, "刷新失败 · 暂无车况")
+        XCTAssertEqual(card.statusText, preview.statusText)
+        XCTAssertEqual(card.controls.compactMap(\.action).map(\.command), [.unlock, .lock, .find])
+        XCTAssertTrue(preview.actions.isEmpty)
+        XCTAssertTrue(screen.projection?.refreshFailed == true)
+        XCTAssertNil(screen.projection?.sampleAtMs)
+        XCTAssertNil(try ledger.load().observed)
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testLateResponseNeverExposesPreviousVehicleAfterSwitchOrLogout() async throws {
+        let lifecycle = SessionIdentityService(store: store)
+        let mock = MockTransport { _ in
+            try await lifecycle.switchActiveVIN(to: Fixture.otherVIN, expectedEpoch: "first")
+            return (200, #"{"code":0,"data":{"acquisitionTime":1760000000000,"backDoorSts":1}}"#)
+        }
+        let widget = try await runtime(mock)
+        let previous = try await action(.openTrunk, from: widget)
+        let switched = try await widget.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(switched.state, .noData)
+        XCTAssertNil(switched.projection?.trunkOpen)
+        XCTAssertEqual(switched.projection?.identity.vin, Fixture.otherVIN)
+        let rejected = try await widget.performWidget(previous, authenticated: true)
+        XCTAssertEqual(rejected.status, .cancelled)
+        let second = try await runtime(MockTransport { _ in
+            try await lifecycle.signOut()
+            return (200, #"{"code":0,"data":{"acquisitionTime":1760000000000,"backDoorSts":1}}"#)
+        })
+        let loggedOut = try await second.readForWidgetProvider(timeline: true)
+        XCTAssertEqual(loggedOut.state, .signedOut)
+        XCTAssertNil(loggedOut.projection)
+        XCTAssertTrue(loggedOut.actions.isEmpty)
+    }
+
+    func testTimelineRespectsRemainingBudgetAndDiscardsResponseAfterAccessRotation() async throws {
+        let clock = time, sessions = store
+        clock.advance(10)
+        let mock = MockTransport { request in
+            XCTAssertLessThanOrEqual(request.timeoutInterval, 2)
+            var next = Fixture.session()
+            next.sessionRevision += 1
+            next.accessToken = "new-fixture"
+            try sessions.seed(next)
+            return (200, #"{"code":0,"data":{"acquisitionTime":1760000010000,"backDoorSts":1}}"#)
+        }
+        let widget = try await runtime(mock)
+        _ = try await widget.readForWidgetProvider(timeline: true, started: Fixture.now)
+        XCTAssertNil(try ledger.load().lastStatusAttemptAtMs)
+        let result = try await widget.readForWidgetProvider(timeline: true, started: clock.now.addingTimeInterval(-6))
+        XCTAssertEqual(result.projection?.trunkOpen, false)
+        XCTAssertEqual(try ledger.load().lastStatusOutcome, .authorizationFailed)
+        XCTAssertNil(try ledger.load().lastRead)
         let calls = await mock.count()
         XCTAssertEqual(calls, 1)
     }
@@ -182,8 +410,10 @@ final class WidgetRuntimeTests: ServiceTestCase {
         XCTAssertEqual(opposite.projection?.displaySentinelOn(), false)
         time.advance(59)
         let expired = try await widget.widgetSnapshot(allowDueReadback: true)
-        XCTAssertEqual(expired.projection?.sentinelControl?.phase, .unconfirmed)
-        XCTAssertNil(expired.projection?.sentinelControl?.optimisticValue)
+        XCTAssertNil(expired.projection?.sentinelControl)
+        let screen = try await widget.observations.current()
+        XCTAssertEqual(screen.projection?.sentinelControl?.phase, .unconfirmed)
+        XCTAssertNil(screen.projection?.sentinelControl?.optimisticValue)
         XCTAssertNil(expired.projection?.nextConfirmationAtMs)
     }
 }

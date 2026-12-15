@@ -11,6 +11,7 @@ extension CommandLedgerEntry {
 struct CommandReconciler: Sendable {
     static let delayMs: Int64 = 3_000
     static let requestTimeoutMs: Int64 = 8_000
+    static let timelineIntervalMs: Int64 = 15 * 60 * 1000
     let ledger: CommandLedgerStore
     let gateway: GatewayClient
     let clock: @Sendable () -> Date
@@ -35,48 +36,49 @@ struct CommandReconciler: Sendable {
         }
     }
 
-    func observe(_ sample: VehicleSnapshot, identity: ProjectionIdentity, lease: StatusReadLease? = nil) throws -> WidgetProjection {
+    func observe(_ sample: VehicleSnapshot, identity: ProjectionIdentity) throws -> WidgetProjection {
         let now = clock().gwmMilliseconds
         let (_, projection) = try ledger.updateAndProject(identity: identity, nowMs: now) { state, _ in
-            if let lease {
-                guard state.lastRead == lease, now <= lease.expiresAtMs else { throw SessionIdentityFailure.stale }
-                state.lastRead = nil
-            }
-            ProjectionBuilder.merge(sample, into: &state, identity: identity, nowMs: now)
-            guard let measured = state.observed, !measured.stale,
-                  let captured = sample.capturedAtMs, captured <= now, captured == measured.sampleAtMs else { return }
-            for index in state.entries.indices {
-                var entry = state.entries[index]
-                guard entry.isOpen, let target = entry.target else { continue }
-                switch entry.resource {
-                case .locked:
-                    guard let locked = sample.locked, locked == target.locked, locked == measured.locked,
-                          sample.capturedAtMs == measured.lockSampleAtMs,
-                          entry.hasNewEvidence(at: measured.lockSampleAtMs) else { continue }
-                case .trunkOpen:
-                    guard let open = sample.trunkOpen, open == target.trunkOpen, open == measured.trunkOpen,
-                          sample.capturedAtMs == measured.trunkSampleAtMs,
-                          entry.hasNewEvidence(at: measured.trunkSampleAtMs) else { continue }
-                case .sentinelOn:
-                    guard let on = sample.sentinelOn, on == target.sentinelOn, on == measured.sentinelOn,
-                          sample.capturedAtMs == measured.sentinelSampleAtMs,
-                          entry.hasNewEvidence(at: measured.sentinelSampleAtMs) else { continue }
-                case .stateless: continue
-                case .airConditioner, .cabinClean, .purifier, .steeringHeat, .defrost,
-                     .leftFrontSeat, .rightFrontSeat, .leftBackSeat, .rightBackSeat,
-                     .leftFrontWindow, .rightFrontWindow, .leftBackWindow, .rightBackWindow, .windowPair:
-                    guard entry.hasNewEvidence(at: captured), let expected = target.comfort,
-                          expected.matches(sample.comfort, measured: measured.comfort, captured: captured)
-                    else { continue }
-                }
-                entry.phase = .confirmed
-                entry.settledAtMs = now
-                entry.confirmDueAtMs = nil
-                state.entries[index] = entry
-            }
+            Self.merge(sample, into: &state, identity: identity, now: now)
         }
         guard let projection else { throw VehicleServiceFailure.invalidStatus }
         return projection
+    }
+
+    private static func merge(_ sample: VehicleSnapshot, into state: inout CommandLedger,
+                              identity: ProjectionIdentity, now: Int64) {
+        ProjectionBuilder.merge(sample, into: &state, identity: identity, nowMs: now)
+        guard let measured = state.observed, !measured.stale,
+              let captured = sample.capturedAtMs, captured <= now, captured == measured.sampleAtMs else { return }
+        for index in state.entries.indices {
+            var entry = state.entries[index]
+            guard entry.isOpen, let target = entry.target else { continue }
+            switch entry.resource {
+            case .locked:
+                guard let locked = sample.locked, locked == target.locked, locked == measured.locked,
+                      sample.capturedAtMs == measured.lockSampleAtMs,
+                      entry.hasNewEvidence(at: measured.lockSampleAtMs) else { continue }
+            case .trunkOpen:
+                guard let open = sample.trunkOpen, open == target.trunkOpen, open == measured.trunkOpen,
+                      sample.capturedAtMs == measured.trunkSampleAtMs,
+                      entry.hasNewEvidence(at: measured.trunkSampleAtMs) else { continue }
+            case .sentinelOn:
+                guard let on = sample.sentinelOn, on == target.sentinelOn, on == measured.sentinelOn,
+                      sample.capturedAtMs == measured.sentinelSampleAtMs,
+                      entry.hasNewEvidence(at: measured.sentinelSampleAtMs) else { continue }
+            case .stateless: continue
+            case .airConditioner, .cabinClean, .purifier, .steeringHeat, .defrost,
+                 .leftFrontSeat, .rightFrontSeat, .leftBackSeat, .rightBackSeat,
+                 .leftFrontWindow, .rightFrontWindow, .leftBackWindow, .rightBackWindow, .windowPair:
+                guard entry.hasNewEvidence(at: captured), let expected = target.comfort,
+                      expected.matches(sample.comfort, measured: measured.comfort, captured: captured)
+                else { continue }
+            }
+            entry.phase = .confirmed
+            entry.settledAtMs = now
+            entry.confirmDueAtMs = nil
+            state.entries[index] = entry
+        }
     }
 
     private struct Readback {
@@ -84,7 +86,8 @@ struct CommandReconciler: Sendable {
         let headers: SessionHeaders
         let vin: String
         let entries: [CommandLedgerEntry]
-        let timeout: TimeInterval
+        let deviceID: String
+        let previousAttempt: Int64?
         let previousSample: Int64?
         let platform: StatusDiagnostics.Platform
     }
@@ -103,8 +106,9 @@ struct CommandReconciler: Sendable {
     }
 
     func readStatus(identity: ProjectionIdentity, trigger: StatusTrigger?,
-                    previous: StatusReport? = nil) async throws -> StatusReadResult {
-        let foreground = trigger != nil
+                    previous: StatusReport? = nil, deadlineMs: Int64? = nil) async throws -> StatusReadResult {
+        let timeline = trigger == .widgetTimeline
+        let foreground = trigger != nil && !timeline
         try Task.checkCancellation()
         let instant = clock()
         let now = instant.gwmMilliseconds
@@ -118,7 +122,8 @@ struct CommandReconciler: Sendable {
                 return foreground ? .join(other) : .cached
             }
             var due: [CommandLedgerEntry] = []
-            var budget = Self.requestTimeoutMs
+            var budget = min(now + Self.requestTimeoutMs, deadlineMs ?? .max) - now
+            guard budget > 0 else { return .cached }
             for index in state.entries.indices {
                 let entry = state.entries[index]
                 guard entry.isOpen, entry.target != nil, entry.sentAtMs != nil,
@@ -128,24 +133,40 @@ struct CommandReconciler: Sendable {
                 due.append(entry)
                 budget = min(budget, deadline - now)
             }
-            guard foreground || !due.isEmpty else { return .cached }
+            if !foreground && due.isEmpty {
+                guard timeline else { return .cached }
+                // Do not start a routine GET while a targeted confirmation is about to become due.
+                if state.entries.contains(where: { $0.isOpen && $0.confirmDueAtMs != nil }) { return .cached }
+                if let last = state.lastStatusAttemptAtMs, last > 0, last <= now,
+                   now - last < Self.timelineIntervalMs { return .cached }
+            }
             let lease = StatusReadLease(id: UUID(), expiresAtMs: now + budget)
+            let previousAttempt = state.lastStatusAttemptAtMs
             state.lastRead = lease
+            state.lastStatusAttemptAtMs = now
             return .owner(Readback(lease: lease, headers: SessionHeaders(accessToken: session.accessToken, vin: vin),
-                                   vin: vin, entries: due, timeout: TimeInterval(budget) / 1000,
+                                   vin: vin, entries: due, deviceID: session.deviceId,
+                                   previousAttempt: previousAttempt,
                                    previousSample: state.observed?.sampleAtMs, platform: .init(state.summary)))
         }
         switch claim {
         case .cached: return .init(projection: cached)
         case let .join(lease): return .init(projection: try await joinedResult(for: lease, identity: identity))
         case let .owner(read):
-            for entry in read.entries { ledger.log(entry, event: .readStarted, nowMs: now) }
+            let remaining = read.lease.expiresAtMs - clock().gwmMilliseconds
+            guard remaining > 0, !Task.isCancelled else {
+                let fallback = try releaseUnused(read, for: identity)
+                try Task.checkCancellation()
+                if foreground { throw URLError(.timedOut) }
+                return .init(projection: fallback)
+            }
             let service = VehicleStatusService(gateway: gateway, policy: .init(maxAttempts: 1))
             let sample: VehicleSnapshot?
             let report: StatusReport
             let failure: (any Error)?
             do {
-                let result = try await service.fetchStatus(vin: read.vin, session: read.headers, timeout: read.timeout)
+                let result = try await service.fetchStatus(vin: read.vin, session: read.headers,
+                                                           timeout: TimeInterval(remaining) / 1000)
                 sample = result.snapshot
                 report = StatusReport(result, previous: read.previousSample, platform: read.platform,
                                       nowMs: clock().gwmMilliseconds)
@@ -155,33 +176,67 @@ struct CommandReconciler: Sendable {
                 report = StatusReport(error: error, platform: read.platform)
                 failure = error
             }
-            guard let sample, !report.details.outcome.isFailure else {
-                let end = clock().gwmMilliseconds
-                let (owned, fallback) = try ledger.updateAndProject(identity: identity, nowMs: end) { state, _ in
-                    guard state.lastRead == read.lease else { return false }
-                    state.lastRead = nil
-                    if !Task.isCancelled { state.refreshFailed = true }
-                    return true
+            let end = clock().gwmMilliseconds
+            let expired = end > read.lease.expiresAtMs
+            let finalReport = expired ? StatusReport(error: URLError(.timedOut), platform: read.platform) : report
+            for entry in read.entries { ledger.log(entry, event: .readStarted, nowMs: now) }
+            let failed = finalReport.details.outcome.isFailure
+            // Only one diagnostic carries the GET result, even when it also checks several operations.
+            for (index, entry) in read.entries.enumerated() {
+                ledger.log(entry, event: failed ? .readFailed : .readReturned, nowMs: end,
+                           status: index == 0 ? finalReport : nil, requestedAtMs: now)
+            }
+            let (owned, projection) = try ledger.updateAndProject(identity: identity, nowMs: end) { state, session in
+                guard state.lastRead == read.lease else { return false }
+                state.lastRead = nil
+                state.lastStatusResultID = read.lease.id
+                guard session.accessToken == read.headers.accessToken, session.deviceId == read.deviceID,
+                      (session.accessTokenRemaining(now: Date(timeIntervalSince1970: Double(end) / 1000)) ?? 0) > 0 else {
+                    state.lastStatusOutcome = .authorizationFailed
+                    state.refreshFailed = true
+                    return false
                 }
-                // Due confirmations already have one event per operation. Do not add a second event for them.
-                for entry in read.entries {
-                    ledger.log(entry, event: .readFailed, nowMs: end, status: foreground ? nil : report)
+                state.lastStatusOutcome = finalReport.details.outcome
+                if !failed, let sample {
+                    // Persist a valid response even if the extension was cancelled while awaiting it.
+                    state.refreshFailed = nil
+                    Self.merge(sample, into: &state, identity: identity, now: end)
+                } else if !Task.isCancelled {
+                    state.refreshFailed = true
                 }
-                try Task.checkCancellation()
-                if owned, let trigger { ledger.log(report, trigger: trigger, nowMs: end) }
-                return .init(projection: fallback, report: report, failure: failure ?? VehicleServiceFailure.invalidStatus)
+                return true
             }
-            for entry in read.entries {
-                ledger.log(entry, event: .readReturned, nowMs: clock().gwmMilliseconds, status: foreground ? nil : report)
+            guard owned else {
+                if foreground { throw VehicleServiceFailure.invalidStatus }
+                if timeline { VehicleObservationService.notifyChange() }
+                return .init(projection: projection)
             }
-            // Persist returned evidence even if the system cancelled the extension meanwhile.
-            let projection = try observe(sample, identity: identity, lease: read.lease)
-            if let trigger, report.shouldRecord(trigger: trigger, previous: previous) {
-                ledger.log(report, trigger: trigger, nowMs: clock().gwmMilliseconds)
+            if read.entries.isEmpty, let trigger, finalReport.shouldRecord(trigger: trigger, previous: previous) {
+                ledger.log(finalReport, trigger: trigger, nowMs: end, requestedAtMs: now)
             }
+            if timeline { VehicleObservationService.notifyChange() }
             try Task.checkCancellation()
-            return .init(projection: projection, report: report)
+            if failed {
+                return .init(projection: projection, report: finalReport,
+                             failure: failure ?? VehicleServiceFailure.invalidStatus)
+            }
+            return .init(projection: projection, report: finalReport)
         }
+    }
+
+    /// Budget exhaustion before transport is neither a query attempt nor a confirmation.
+    private func releaseUnused(_ read: Readback, for identity: ProjectionIdentity) throws -> WidgetProjection? {
+        let (_, projection) = try ledger.updateAndProject(identity: identity, nowMs: clock().gwmMilliseconds) { state, _ in
+            guard state.lastRead == read.lease else { return }
+            state.lastRead = nil
+            state.lastStatusAttemptAtMs = read.previousAttempt
+            for due in read.entries {
+                guard let index = state.entries.firstIndex(where: { $0.id == due.id }),
+                      state.entries[index].isOpen, state.entries[index].confirmDueAtMs == nil else { continue }
+                state.entries[index].confirmDueAtMs = due.confirmDueAtMs
+            }
+        }
+        return projection
     }
 
     private func joinedResult(for lease: StatusReadLease, identity: ProjectionIdentity) async throws -> WidgetProjection? {
@@ -191,8 +246,7 @@ struct CommandReconciler: Sendable {
             let state = try ledger.load()
             guard state.identity == identity else { throw SessionIdentityFailure.stale }
             if state.lastRead != lease {
-                guard state.refreshFailed != true else { throw VehicleServiceFailure.invalidStatus }
-                return ProjectionBuilder.build(state, nowMs: clock().gwmMilliseconds)
+                return try state.joinedProjection(for: lease, nowMs: clock().gwmMilliseconds)
             }
             try await Task.sleep(for: .milliseconds(50))
         }
@@ -203,4 +257,20 @@ struct CommandReconciler: Sendable {
 struct StatusReadLease: Codable, Equatable, Sendable {
     let id: UUID
     let expiresAtMs: Int64
+}
+
+extension CommandLedger {
+    /// A cached observation is not proof that the request being joined succeeded.
+    func joinedProjection(for lease: StatusReadLease, nowMs: Int64) throws -> WidgetProjection? {
+        guard lastStatusResultID == lease.id, let outcome = lastStatusOutcome else {
+            throw VehicleServiceFailure.invalidStatus
+        }
+        switch outcome {
+        case .rateLimited: throw VehicleStatusFailure.upstream(.httpStatus(429))
+        case .authorizationFailed: throw VehicleStatusFailure.upstream(.httpStatus(403))
+        case .sessionExpired: throw VehicleStatusFailure.upstream(.httpStatus(401))
+        default: if outcome.isFailure { throw VehicleServiceFailure.invalidStatus }
+        }
+        return ProjectionBuilder.build(self, nowMs: nowMs)
+    }
 }

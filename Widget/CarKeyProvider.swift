@@ -4,9 +4,10 @@ import GWMKit
 import WidgetKit
 
 struct CarKeyProvider: TimelineProvider, Sendable {
-    var read: @Sendable (Bool) async throws -> WidgetSnapshot = { allowDueReadback in
+    var read: @Sendable (Bool) async throws -> WidgetSnapshot = { timeline in
+        let started = Date()
         let runtime = try await AppBootstrap.live(.widget)
-        return try await runtime.readForWidgetProvider(allowDueReadback: allowDueReadback)
+        return try await runtime.readForWidgetProvider(timeline: timeline, started: started)
     }
 
     func placeholder(in context: Context) -> CarKeyEntry { .preview(at: .now) }
@@ -46,7 +47,7 @@ struct CarKeyTimeline: Sendable {
     init(current: CarKeyEntry, future: [CarKeyEntry] = [], confirmation: Date? = nil) {
         self.current = current
         self.future = future
-        let routine = current.date.addingTimeInterval(15 * 60)
+        let routine = current.date.addingTimeInterval(WidgetSnapshot.routineReloadInterval)
         if let confirmation, confirmation > current.date {
             reloadAfter = min(confirmation, routine)
         } else {
@@ -92,20 +93,12 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
             content = .notice("尚未登录", "打开 App 登录后查看车况")
         case .needsVehicle:
             content = .notice("待选择车辆", "打开 App 选择要显示的车辆")
-        case .noData:
-            content = noData
-        case .ready, .controlUnavailable, .stale:
+        case .noData, .ready, .controlUnavailable, .stale:
             guard let projection = display.projection else {
                 content = noData
                 return
             }
-            let status: String?
-            let needsRefresh = display.state == .stale || projection.stale
-            if display.state == .controlUnavailable {
-                status = needsRefresh ? "待刷新 · 车控未配置" : "车控未配置 · 打开 App"
-            } else {
-                status = needsRefresh ? "待刷新 · 打开 App" : nil
-            }
+            let status = display.statusText
             content = .vehicle(CarKeyVehicle(
                 status: status, projection: projection,
                 controls: display.controls, artwork: display.artwork
@@ -171,6 +164,6 @@ struct CarKeyVehicle: Sendable, Equatable {
         address = nonblank(projection.address)
         sampledAt = projection.sampleAtMs.map(vehicleDate)
         self.controls = controls
-        self.status = status ?? (controls.contains { $0.action == nil } ? "打开 App 刷新" : nil)
+        self.status = status
     }
 }

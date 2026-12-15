@@ -284,8 +284,7 @@ final class AppModel {
             addresses.stop(clearCache: true)
         }
         prepared = true
-        screen = next
-        updateFeedback()
+        replaceScreen(next)
         if !isStandalone { widgets.observe(next, force: forceWidget) }
     }
 
@@ -401,12 +400,20 @@ final class AppModel {
         }
     }
 
+    private func replaceScreen(_ next: VehicleScreen?) {
+        if screen?.projection?.refreshFailed == true, let value = next?.projection,
+           value.refreshFailed != true, value.lastFetchAtMs != nil {
+            refreshError = nil
+        }
+        screen = next
+        updateFeedback()
+    }
+
     private func accept(_ next: VehicleScreen, for owner: ProjectionIdentity) -> Bool {
         guard next.session == .ready(owner), next.revision >= (screen?.revision ?? 0),
               next.projection.map({ owner.matches($0.identity) }) != false,
               next.summary.map({ $0.vin == owner.vin }) != false else { return false }
-        screen = next
-        updateFeedback()
+        replaceScreen(next)
         if !isStandalone { widgets.observe(next) }
         resolveAddress()
         return true
@@ -440,12 +447,14 @@ final class AppModel {
 
     var engineDetail: String {
         let time = Int64(now().timeIntervalSince1970 * 1000)
-        if let target = screen?.projection?.engineTarget, target.valid(at: time) { return "已受理 · 执行待核实" }
-        if let sample = screen?.projection?.engineSampleAtMs, sample > 0, sample <= time, time - sample < 300_000,
-           let running = screen?.projection?.engineRunning {
-            return running ? "实测运行中" : "已熄火 · 启动 30 分钟"
+        let value = screen?.projection
+        let pending = value?.engineTarget?.valid(at: time) == true
+        guard let sample = value?.engineSampleAtMs, sample > 0, sample <= time,
+              let running = value?.engineRunning else {
+            return pending ? "已受理 · 执行待核实" : "状态未知 · 启动 30 分钟"
         }
-        return "状态未知 · 启动 30 分钟"
+        let measured = "上次上报\(running ? "运行中" : "已熄火") · \(VehicleText.time(sample))"
+        return pending ? "已受理，待核实\n" + measured : measured
     }
 
     func direction(_ command: VehicleCommand?) -> VehicleCommand? {
@@ -490,7 +499,8 @@ final class AppModel {
     }
 
     private func dispatch(_ request: ControlRequest) {
-        guard let services else { return }
+        guard let services, let screen,
+              let binding = VehicleActionPolicy.observation(request.command, in: screen) else { return }
         let ticket = generation
         sending = request.command
         dismissReceipt()
@@ -504,7 +514,7 @@ final class AppModel {
             }
             let result: String
             do {
-                let outcome = try await services.perform(request.command, request.identity)
+                let outcome = try await services.perform(request.command, request.identity, binding)
                 guard valid(ticket), identity == request.identity else { return }
                 result = request.message(for: outcome)
                 if outcome.status == .accepted || outcome.status == .unknown {

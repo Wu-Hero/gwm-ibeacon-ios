@@ -81,8 +81,9 @@ struct SettingsView: View {
     }
 
     private var widgetStatus: String {
-        guard let projection = screen.projection, projection.sampleAtMs != nil else { return "本机暂无车况 · 查看共享状态" }
-        return projection.stale ? "本机车况已过期 · 查看共享状态" : "本机车况已保存 · 查看共享状态"
+        let report = VehicleText.report(screen)
+        let status = screen.projection?.refreshFailed == true ? "刷新失败 · " + report : report
+        return status + "\n「已连通」仅表示小组件读取过共享数据。请以上报时间判断车况时效。"
     }
 }
 

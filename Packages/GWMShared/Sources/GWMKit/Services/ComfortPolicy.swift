@@ -2,13 +2,19 @@ import Foundation
 import GWMCore
 
 extension VehicleActionPolicy {
-    /// Partial updates never extend the lifetime of a different sensor.
+    /// Return measured history only. Its age and the most recent network result are display hints.
     public static func measuredComfort(in value: WidgetProjection?, at date: Date = .now) -> VehicleComfort {
         let now = date.gwmMilliseconds
-        guard let value, !value.stale, value.identity.matches(value.identity),
-              ProjectionBuilder.fresh(value.sampleAtMs, at: now), var readings = value.comfort else { return .init() }
-        readings.readings = readings.readings.filter { ProjectionBuilder.fresh($0.value.sampledAtMs, at: now) }
+        guard let value, value.identity.matches(value.identity), var readings = value.comfort else { return .init() }
+        readings.readings = readings.readings.filter { ProjectionBuilder.valid($0.value.sampledAtMs, at: now) }
         return readings
+    }
+}
+
+extension VehicleComfort {
+    public func isHistorical(_ seat: VehicleCorner, _ mode: SeatMode, relativeTo latest: Int64?, at date: Date) -> Bool {
+        guard let stamp = readings[.seat(seat, mode)]?.sampledAtMs else { return false }
+        return stamp < (latest ?? stamp) || !ProjectionBuilder.fresh(stamp, at: date.gwmMilliseconds)
     }
 }
 
@@ -39,24 +45,17 @@ extension ComfortCommand {
             return false
         }
         let measured = VehicleActionPolicy.measuredComfort(in: value, at: date)
-        let current = value?.stale == false && ProjectionBuilder.fresh(value?.sampleAtMs, at: now)
-        if !current {
-            switch self {
-            case .seat, .windows: return true
-            default: return false
-            }
-        }
         let airOn = measured[.airConditioner] == true
         guard !requiresAir || airOn else { return false }
         switch self {
         case let .airConditioner(action, _, _):
-            return action == .start ? !airOn : airOn
-        case let .cabinClean(on, _): return on != (measured[.cabinClean] == true)
-        case let .purifier(on, _): return on != (measured[.purifier] == true)
-        case let .steeringHeat(on, _): return on != (measured[.steeringHeat] == true)
+            return measured[.airConditioner] == (action != .start)
+        case let .cabinClean(on, _): return measured[.cabinClean] == !on
+        case let .purifier(on, _): return measured[.purifier] == !on
+        case let .steeringHeat(on, _): return measured[.steeringHeat] == !on
         case let .defrost(side, on, other, _):
             // The wire format always writes both sides. Never guess the untouched one.
-            return measured[side.otherSensor] == other && on != (measured[side.sensor] == true)
+            return measured[side.otherSensor] == other && measured[side.sensor] == !on
         case .seat, .windows: return true
         }
     }

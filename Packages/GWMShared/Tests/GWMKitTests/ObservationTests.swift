@@ -38,11 +38,34 @@ final class ObservationTests: ServiceTestCase {
         XCTAssertEqual(current.snapshot?.sampleTimesMs?["charge"], base)
         XCTAssertEqual(current.projection?.sentinelSampleAtMs, initial.capturedAtMs)
         XCTAssertEqual(current.projection?.stale, false)
-        XCTAssertFalse(VehicleActionPolicy.allowed(.openTrunk, in: try XCTUnwrap(current.projection), at: Fixture.now))
+        XCTAssertTrue(VehicleActionPolicy.allowed(.openTrunk, in: try XCTUnwrap(current.projection), at: Fixture.now))
+        XCTAssertEqual(current.projection?.hasRetainedControls, true)
+        XCTAssertEqual(current.projection?.hasRetainedMetrics, true)
         try await observer.markFailure(for: id)
         let failed = try await observer.current()
         XCTAssertEqual(failed.projection?.stale, true)
+        XCTAssertEqual(failed.projection?.refreshFailed, true)
+        XCTAssertTrue(VehicleActionPolicy.allowed(.disableSentinel, in: failed.projection, at: Fixture.now))
         XCTAssertEqual(failed.snapshot, current.snapshot)
+    }
+
+    func testPartialTireTemperaturesRetainPressureHistoryAndItsOwnTime() throws {
+        let id = try XCTUnwrap(store.load()?.vehicleIdentity)
+        var state = CommandLedger(identity: id)
+        let before = base - 86_400_000
+        let tires = TireReadings(leftFrontKPa: 242, rightFrontKPa: 243, leftRearKPa: 240, rightRearKPa: 244,
+                                 allNormal: true)
+        ProjectionBuilder.merge(.init(capturedAtMs: before, tires: tires), into: &state, identity: id, nowMs: base)
+        ProjectionBuilder.merge(.init(capturedAtMs: base, tires: .init(leftFrontC: 20)),
+                                into: &state, identity: id, nowMs: base)
+        XCTAssertEqual(state.observed?.tireNormal, true)
+        XCTAssertEqual(state.snapshot?.sampleTimesMs?["tireStatus"], before)
+        XCTAssertEqual(state.snapshot?.sampleTimesMs?["lfC"], base)
+        XCTAssertTrue(try XCTUnwrap(ProjectionBuilder.build(state, nowMs: base)).hasRetainedMetrics)
+        ProjectionBuilder.merge(.init(capturedAtMs: base + 1, tires: .init(leftFrontKPa: 190)),
+                                into: &state, identity: id, nowMs: base + 1)
+        XCTAssertNil(state.observed?.tireNormal)
+        XCTAssertEqual(state.snapshot?.tires?.rightFrontKPa, 243)
     }
 
     func testGeocoderRejectsMovedCarAndChangedEpoch() async throws {
