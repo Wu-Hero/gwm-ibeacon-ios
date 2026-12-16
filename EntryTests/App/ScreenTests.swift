@@ -310,9 +310,43 @@ final class ScreenTests: XCTestCase {
         alert.trunkOpen = true
         alert.sentinelOn = true
         alert.tires?.allNormal = false
+        let alertControls = VehicleActiveControls.resolve(
+            locked: alert.locked, windowsClosed: alert.windowsClosed, trunkOpen: alert.trunkOpen,
+            engineRunning: nil, sentinelOn: alert.sentinelOn, comfort: nil)
+        XCTAssertEqual(alertControls, [.init(kind: .lock), .init(kind: .windows),
+                                       .init(kind: .trunk), .init(kind: .sentinel)])
         try await capture(ScrollView {
-            VehicleMetrics(snapshot: alert).padding(.horizontal, 14).padding(.vertical, 8)
+            VehicleMetrics(snapshot: alert, activeControls: alertControls)
+                .padding(.horizontal, 14).padding(.vertical, 8)
         }, "vehicle-alert", height: 430)
+        let normalControls = VehicleActiveControls.resolve(
+            locked: sample.locked, windowsClosed: sample.windowsClosed, trunkOpen: sample.trunkOpen,
+            engineRunning: false, sentinelOn: sample.sentinelOn, comfort: nil)
+        XCTAssertTrue(normalControls.isEmpty)
+        try await capture(ScrollView {
+            VehicleMetrics(snapshot: sample, activeControls: normalControls)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+        }, "vehicle-normal", height: 430)
+        var busy = VehicleComfort()
+        busy[.airConditioner] = true
+        busy[.cabinClean] = true
+        busy[.purifier] = true
+        busy[.frontDefrost] = true
+        busy[.rearDefrost] = true
+        busy[.steeringHeat] = true
+        for corner in VehicleCorner.allCases {
+            busy[corner, .heat] = .high
+            busy[corner, .ventilate] = .low
+            busy[windowOpen: corner] = true
+        }
+        let busyControls = VehicleActiveControls.resolve(
+            locked: false, windowsClosed: false, trunkOpen: true, engineRunning: true,
+            sentinelOn: true, comfort: busy)
+        XCTAssertEqual(busyControls.count, 5 + 5 + 1 + 8 + 4)
+        try await capture(ScrollView {
+            VehicleMetrics(snapshot: alert, activeControls: busyControls)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+        }, "vehicle-active-many", height: 520)
         try await capture(ScrollView {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 4), spacing: 7) {
                 TireCard(title: "左前", kPa: 242, degrees: -4.5, normal: true)

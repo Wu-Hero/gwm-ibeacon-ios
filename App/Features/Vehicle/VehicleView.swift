@@ -25,7 +25,8 @@ struct VehicleView: View {
             ScrollView {
                 VStack(spacing: 8) {
                     header
-                    VehicleMetrics(snapshot: screen.snapshot, projection: model.presented(screen.projection))
+                    VehicleMetrics(snapshot: screen.snapshot, projection: model.presented(screen.projection),
+                                   activeControls: model.activeControls(screen))
                     ZStack {
                         Color.clear
                         if VehiclePlace(screen) == nil {

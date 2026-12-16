@@ -7,6 +7,7 @@ struct SettingsView: View {
     let screen: VehicleScreen
     let identity: ProjectionIdentity
     var beacon: BeaconAutomationController? = nil
+    var checkin: CheckinController? = nil
 
     var body: some View {
         List {
@@ -57,6 +58,31 @@ struct SettingsView: View {
                 } else {
                     row("自动解闭锁", "当前环境不可用", "location.north.circle.fill", .gray)
                 }
+            }
+            Section {
+                if let checkin {
+                    Toggle("每天随机时间自动签到", isOn: Binding(
+                        get: { checkin.enabled },
+                        set: { next in Task { await checkin.setEnabled(next) } }
+                    ))
+                    .disabled(checkin.working || !checkin.available)
+                    .accessibilityIdentifier("checkin.toggle")
+                    LabeledContent("状态", value: checkin.statusText)
+                        .accessibilityIdentifier("checkin.status")
+                    Button("立即签到") { Task { await checkin.signNow() } }
+                        .disabled(checkin.working || !checkin.available)
+                        .accessibilityIdentifier("checkin.now")
+                    if let message = checkin.message {
+                        Text(message).font(.caption).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("checkin.message")
+                    }
+                } else {
+                    row("自动签到", "当前环境不可用", "checkmark.seal.fill", .gray)
+                }
+            } header: {
+                Text("自动签到")
+            } footer: {
+                Text("每天 9:00–21:00 之间按日期随机定一个时刻，当日成功后不再重复，失败当日最多尝试 5 次。仅 App 运行期间执行，当日计划时刻之后打开 App 会立即补签。")
             }
             Section("记录与支持") {
                 NavigationLink {

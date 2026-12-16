@@ -92,11 +92,14 @@ struct VehicleHeading: View {
 struct VehicleMetrics: View {
     let snapshot: VehicleSnapshot?
     let projection: WidgetProjection?
+    let activeControls: [VehicleActiveControl]
     @Environment(\.dynamicTypeSize) private var size
 
-    init(snapshot: VehicleSnapshot?, projection: WidgetProjection? = nil) {
+    init(snapshot: VehicleSnapshot?, projection: WidgetProjection? = nil,
+         activeControls: [VehicleActiveControl] = []) {
         self.snapshot = snapshot
         self.projection = projection
+        self.activeControls = activeControls
     }
 
     private var columns: [GridItem] {
@@ -123,7 +126,7 @@ struct VehicleMetrics: View {
                 tire("左后", snapshot?.tires?.leftRearKPa, snapshot?.tires?.leftRearC)
                 tire("右后", snapshot?.tires?.rightRearKPa, snapshot?.tires?.rightRearC)
             }
-            VehicleStatusCard(snapshot: snapshot, projection: projection)
+            VehicleStatusCard(active: activeControls)
             if (snapshot?.tires?.allNormal ?? projection?.tireNormal) == false {
                 Label("胎压异常，请检查轮胎", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.bold()).padding(8).gwmGlass(radius: 14)
@@ -204,11 +207,21 @@ struct TireCard: View {
 
 #Preview("合成车况") {
     ScrollView {
-        VehicleMetrics(snapshot: VehicleSnapshot(
-            capturedAtMs: 1_760_000_000_000, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70, cabinTemperatureC: 17,
-            tires: TireReadings(leftFrontKPa: 242, rightFrontKPa: 240, leftRearKPa: 245, rightRearKPa: 244,
-                               leftFrontC: 23, rightFrontC: 22, leftRearC: 21, rightRearC: 22), fuelRangeKm: 136
-        )).padding()
+        VehicleMetrics(
+            snapshot: VehicleSnapshot(
+                capturedAtMs: 1_760_000_000_000, evRangeKm: 126, fuelLiters: 11, batteryPercent: 70,
+                cabinTemperatureC: 17,
+                tires: TireReadings(leftFrontKPa: 242, rightFrontKPa: 240, leftRearKPa: 245, rightRearKPa: 244,
+                                    leftFrontC: 23, rightFrontC: 22, leftRearC: 21, rightRearC: 22),
+                fuelRangeKm: 136
+            ),
+            activeControls: [
+                VehicleActiveControl(kind: .lock), VehicleActiveControl(kind: .trunk),
+                VehicleActiveControl(kind: .climate(.airConditioner)),
+                VehicleActiveControl(kind: .seat(.leftFront, .heat), level: .medium),
+                VehicleActiveControl(kind: .windowVent(.leftFront))
+            ]
+        ).padding()
     }
     .background(Color(uiColor: .systemGroupedBackground))
 }

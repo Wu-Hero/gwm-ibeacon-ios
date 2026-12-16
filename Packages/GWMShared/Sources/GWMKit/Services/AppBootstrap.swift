@@ -87,8 +87,10 @@ public struct ApplicationAccess: Sendable {
     }
 
     public func signOut() async throws {
-        let store = SessionStore(layout: observations.store.db.layout)
+        let layout = observations.store.db.layout
+        let store = SessionStore(layout: layout)
         _ = try await SessionIdentityService(store: store).signOut()
+        try? CheckinStore(layout: layout).clear()
     }
 }
 

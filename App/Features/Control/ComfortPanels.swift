@@ -47,7 +47,7 @@ struct SeatPanel: View {
                     controls.send(action)
                 } label: {
                     Text(String(level.rawValue))
-                        .font(.footnote.weight(selected ? .bold : .regular))
+                        .font(.footnote.weight(selected ? .heavy : .bold))
                         .vehicleControlText(selected)
                         .frame(maxWidth: .infinity, minHeight: 36)
                         .contentShape(Rectangle())
@@ -97,7 +97,7 @@ struct WindowPanel: View {
                     controls.send(command)
                 } label: {
                     Text("通风")
-                        .font(.footnote.weight(open == true ? .bold : .regular))
+                        .font(.footnote.weight(open == true ? .heavy : .bold))
                         .vehicleControlText(open)
                         .frame(maxWidth: .infinity, minHeight: 36, alignment: .center)
                         .contentShape(Rectangle())

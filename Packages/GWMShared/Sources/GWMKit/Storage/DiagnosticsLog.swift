@@ -163,6 +163,10 @@ private extension DiagnosticEvent {
                 outcome: outcomes.contains(outcome) ? outcome : "unknown"
             )
         }
+        if kind == "checkin" {
+            let allowed = ["signed", "already", "failed", "skipped"]
+            return DiagnosticEvent(ts: ts, kind: "checkin", outcome: allowed.contains(outcome) ? outcome : "unknown")
+        }
         let label = CommandEvent(rawValue: kind)?.rawValue ?? (["read", "status_poll"].contains(kind) ? kind : "other")
         let origin = source.flatMap { CommandLedgerEntry.Source(rawValue: $0)?.rawValue }
         let result = WidgetProjection.Phase(rawValue: outcome)?.rawValue ?? (outcome == "ok" ? "ok" : "unknown")

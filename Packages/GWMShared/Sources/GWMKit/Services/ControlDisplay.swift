@@ -35,6 +35,20 @@ extension WidgetProjection {
         engineTarget?.running ?? measured
     }
 
+    /// Active or attention-needing controls shown under the vehicle page tires.
+    /// Display values include in-flight targets; a missing reading never appears.
+    public func activeControls(snapshot: VehicleSnapshot?, measuredComfort: VehicleComfort,
+                               engineRunning: Bool?) -> [VehicleActiveControl] {
+        VehicleActiveControls.resolve(
+            locked: displayLocked() ?? snapshot?.locked,
+            windowsClosed: snapshot?.windowsClosed ?? windowsClosed,
+            trunkOpen: displayTrunkOpen() ?? snapshot?.trunkOpen,
+            engineRunning: displayEngineRunning(measured: engineRunning),
+            sentinelOn: displaySentinelOn() ?? snapshot?.sentinelOn,
+            comfort: presentedComfort(measured: measuredComfort)
+        )
+    }
+
     /// The app's in-flight command, expressed with the same fields the ledger produces for
     /// the widget. The caller clears the override when the outcome is known.
     public func applyingPending(_ command: VehicleCommand, at nowMs: Int64,

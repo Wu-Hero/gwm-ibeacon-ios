@@ -114,17 +114,6 @@ public struct VehicleFlagStyle: Sendable, Equatable {
         )
     }
 
-    public static func windows(_ closed: Bool?) -> Self {
-        let state = VehicleFlagState(safeWhenTrue: closed)
-        return Self(
-            name: "车窗",
-            label: word(state, safe: "已关闭", attention: "未关严"),
-            state: state,
-            icon: .glyph(.window),
-            tone: toneOf(state, safe: .safe, attention: .attention)
-        )
-    }
-
     public static func trunk(_ open: Bool?) -> Self {
         let state = VehicleFlagState(attentionWhenTrue: open)
         return Self(
@@ -136,16 +125,71 @@ public struct VehicleFlagStyle: Sendable, Equatable {
         )
     }
 
-    /// Sentinel off is a setting, not a risk: it reads neutral instead of alarming.
-    public static func sentinel(_ on: Bool?) -> Self {
-        let state = VehicleFlagState(safeWhenTrue: on)
-        return Self(
-            name: "哨兵",
-            label: word(state, safe: "已开启", attention: "已关闭"),
-            state: state,
-            icon: .glyph(.sentinel),
-            tone: toneOf(state, safe: .active, attention: .neutral)
-        )
+    /// One active or attention-needing control from the vehicle page strip. The label
+    /// is self-contained because a dynamic chip has no fixed position to explain it.
+    public static func active(_ control: VehicleActiveControl) -> Self {
+        switch control.kind {
+        case .lock:
+            return flagged("车锁已解锁", state: .attention, icon: .symbol("lock.open.fill"), tone: .attention)
+        case .windows:
+            return flagged("车窗未关严", state: .attention, icon: .glyph(.window), tone: .attention)
+        case .trunk:
+            return flagged("后备箱已开启", state: .attention,
+                           icon: .symbol("car.side.rear.open.fill"), tone: .attention)
+        case .engine:
+            return flagged("远程启动中", state: .safe, icon: .symbol("power"), tone: .active)
+        case .sentinel:
+            return flagged("哨兵已开启", state: .safe, icon: .glyph(.sentinel), tone: .active)
+        case let .climate(feature):
+            let look = climateLook(feature)
+            return flagged(look.text, state: .safe, icon: .symbol(look.symbol), tone: .active)
+        case .steeringHeat:
+            return flagged("方向盘加热已开启", state: .safe,
+                           icon: .symbol("steeringwheel.and.heat.waves"), tone: .active)
+        case let .seat(corner, mode):
+            let name = seatRole(corner) + (mode == .heat ? "加热" : "通风")
+            let text = control.level.map { "\(name) \($0.rawValue) 档" } ?? name
+            return flagged(text, state: .safe,
+                           icon: .glyph(mode == .heat ? .heatedSeat : .ventilatedSeat), tone: .active)
+        case let .windowVent(corner):
+            return flagged(cornerName(corner) + "车窗通风", state: .attention,
+                           icon: .glyph(.window), tone: .attention)
+        }
+    }
+
+    private static func flagged(_ text: String, state: VehicleFlagState,
+                                icon: VehicleFlagIcon, tone: VehicleStateTone) -> Self {
+        Self(name: "", label: text, state: state, icon: icon, tone: tone)
+    }
+
+    private static func climateLook(_ feature: ClimateSwitch) -> (text: String, symbol: String) {
+        switch feature {
+        case .airConditioner: return (text: "空调已开启", symbol: "snowflake")
+        case .automatic: return (text: "自动空调已开启", symbol: "a.circle")
+        case .cabinClean: return (text: "座舱清洁已开启", symbol: "sparkles")
+        case .purifier: return (text: "空气净化已开启", symbol: "leaf")
+        case .steeringHeat: return (text: "方向盘加热已开启", symbol: "steeringwheel.and.heat.waves")
+        case .frontDefrost: return (text: "前除霜已开启", symbol: "windshield.front.and.heat.waves")
+        case .rearDefrost: return (text: "后除霜已开启", symbol: "windshield.rear.and.heat.waves")
+        }
+    }
+
+    private static func seatRole(_ corner: VehicleCorner) -> String {
+        switch corner {
+        case .leftFront: "主驾"
+        case .rightFront: "副驾"
+        case .leftBack: "左后"
+        case .rightBack: "右后"
+        }
+    }
+
+    private static func cornerName(_ corner: VehicleCorner) -> String {
+        switch corner {
+        case .leftFront: "左前"
+        case .rightFront: "右前"
+        case .leftBack: "左后"
+        case .rightBack: "右后"
+        }
     }
 
     private static func word(_ state: VehicleFlagState, safe: String, attention: String) -> String {

@@ -465,6 +465,28 @@ final class AppModel {
         return value.engineRunning
     }
 
+    /// Controls that are currently on or need attention, ready for the vehicle page strip.
+    /// Reads the passed screen only, so a stale model screen can never leak into it.
+    func activeControls(_ screen: VehicleScreen) -> [VehicleActiveControl] {
+        let projection = presented(screen.projection)
+        let instant = now()
+        let measured = VehicleActionPolicy.measuredComfort(in: projection, at: instant)
+        guard let projection else {
+            return VehicleActiveControls.resolve(
+                locked: screen.snapshot?.locked, windowsClosed: screen.snapshot?.windowsClosed,
+                trunkOpen: screen.snapshot?.trunkOpen, engineRunning: nil,
+                sentinelOn: screen.snapshot?.sentinelOn, comfort: screen.snapshot?.comfort
+            )
+        }
+        let nowMs = Int64((instant.timeIntervalSince1970 * 1000).rounded())
+        let engineRunning: Bool? = {
+            guard let stamp = projection.engineSampleAtMs, stamp > 0, stamp <= nowMs else { return nil }
+            return projection.engineRunning
+        }()
+        return projection.activeControls(snapshot: screen.snapshot, measuredComfort: measured,
+                                         engineRunning: engineRunning)
+    }
+
     func direction(_ command: VehicleCommand?) -> VehicleCommand? {
         guard let command,
               VehicleActionPolicy.hasDirection(for: command, in: presented(screen?.projection), at: now()) else {
