@@ -304,12 +304,6 @@ final class ScreenTests: XCTestCase {
         try await capture(ParkingPhotosView(model: model, identity: owner), "parking-no-number",
                           ready: { stub.photoDownloads > 0 })
         XCTAssertEqual(stub.photoDownloads, 1)
-        var positioned = sample
-        positioned.latitude = 25
-        positioned.longitude = 40
-        positioned.sampleTimesMs = ["position": stamp - 60_000]
-        let located = VehicleScreen(session: .ready(owner), summary: summary, snapshot: positioned, projection: card)
-        try await capture(VehicleLocationDetailsView(screen: located, identity: owner), "location", height: 530)
         var alert = sample
         alert.locked = false
         alert.windowsClosed = false

@@ -2,6 +2,7 @@ import GWMCore
 import GWMDesign
 import GWMKit
 import SwiftUI
+import UIKit
 
 typealias VehicleMapLayer = @MainActor (AppModel, VehicleMapViewport, Int) -> AnyView
 
@@ -11,7 +12,7 @@ struct VehicleView: View {
     let identity: ProjectionIdentity
     let mapLayer: VehicleMapLayer
     enum Panel: String, Identifiable {
-        case location, parking
+        case parking
         var id: String { rawValue }
     }
     @State private var panel: Panel?
@@ -72,8 +73,6 @@ struct VehicleView: View {
                 case .parking:
                     ParkingPhotosView(model: model, identity: identity)
                         .presentationDragIndicator(.visible)
-                case .location:
-                    VehicleLocationDetailsView(screen: screen, identity: identity)
                 }
             }
         }
@@ -84,20 +83,23 @@ struct VehicleView: View {
 
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Button { panel = .location } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "mappin.and.ellipse").foregroundStyle(.blue)
-                        Text(VehicleLocationDetailsView.address(screen, identity: identity))
-                            .font(.caption.weight(.semibold)).lineLimit(2)
-                        Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).privacySensitive().disabled(!model.available)
-                .accessibilityHint("查看车辆位置与车锁状态")
-                .accessibilityIdentifier("vehicle.location")
+        let address = VehicleText.address(screen, identity: identity)
+        return VStack(alignment: .leading, spacing: VehicleHeading.rowSpacing) {
+            HStack(spacing: 5) {
+                Image(systemName: "mappin.and.ellipse").foregroundStyle(.blue)
+                    .accessibilityHidden(true)
+                MarqueeText(address,
+                            font: UIFontMetrics(forTextStyle: .caption1).scaledFont(
+                                for: UIFont.systemFont(ofSize: 13, weight: .semibold)),
+                            height: 18)
+            }
+            .padding(.trailing, 96)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("位置 \(address)")
+            .accessibilityIdentifier("vehicle.location")
+            .privacySensitive()
+            .overlay(alignment: .trailing) {
                 VehicleRefreshButton(model: model, screen: screen, beforeRefresh: { retry += 1 })
                     .accessibilityLabel("刷新车况、停车信息和地图")
             }

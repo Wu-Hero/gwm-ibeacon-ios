@@ -168,6 +168,22 @@ final class CarKeyWidgetTests: XCTestCase {
         XCTAssertEqual(late.current, expired)
     }
 
+    func testLongAddressAddsOrderedScrollFramesToTheTimeline() throws {
+        var value = sample
+        value.address = "重庆市两江新区金开大道与人和大道交叉口地下停车场"
+        let snapshot = WidgetSnapshot(state: .ready, projection: value)
+        let plan = CarKeyTimeline(snapshot: snapshot, at: now)
+        XCTAssertEqual(plan.reloadAfter, now.addingTimeInterval(WidgetSnapshot.routineReloadInterval))
+        XCTAssertEqual(plan.current.addressProgress, 0)
+        let scroll = plan.future.filter { $0.addressProgress > 0 }
+        XCTAssertGreaterThan(scroll.count, 10)
+        XCTAssertLessThanOrEqual(scroll.count, 120)
+        XCTAssertEqual(plan.future.map(\.date), plan.future.map(\.date).sorted())
+        XCTAssertTrue(plan.future.allSatisfy { (0...1).contains($0.addressProgress) })
+        let short = CarKeyTimeline(snapshot: WidgetSnapshot(state: .ready, projection: sample), at: now)
+        XCTAssertTrue(short.future.allSatisfy { $0.addressProgress == 0 })
+    }
+
     @MainActor
     func testLocalAuthenticationAndNavigation() {
         XCTAssertFalse(CarActionIntent.isDiscoverable)

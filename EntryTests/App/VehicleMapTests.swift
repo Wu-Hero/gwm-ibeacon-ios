@@ -67,17 +67,17 @@ final class VehicleMapTests: XCTestCase {
         snapshot.sampleTimesMs = ["position": now - 299_999]
         let card = WidgetProjection(version: 1, generatedAtMs: now, identity: owner, address: " 示例公园 ")
         let screen = VehicleScreen(session: .ready(owner), snapshot: snapshot, projection: card)
-        XCTAssertEqual(VehicleLocationDetailsView.address(screen, identity: owner), "示例公园")
+        XCTAssertEqual(VehicleText.address(screen, identity: owner), "示例公园")
         XCTAssertEqual(VehicleText.fetchLabel(screen), "—")
         var mismatch = owner
         mismatch.identityEpoch = "other"
-        XCTAssertEqual(VehicleLocationDetailsView.address(screen, identity: mismatch), "暂无车辆位置")
+        XCTAssertEqual(VehicleText.address(screen, identity: mismatch), "暂无车辆位置")
         var disabled = snapshot
         disabled.gpsEnabled = false
         let hidden = VehicleScreen(session: .ready(owner), snapshot: disabled, projection: card)
-        XCTAssertEqual(VehicleLocationDetailsView.address(hidden, identity: owner), "暂无车辆位置")
+        XCTAssertEqual(VehicleText.address(hidden, identity: owner), "暂无车辆位置")
         let absent = VehicleScreen(session: .ready(owner), snapshot: VehicleSnapshot(capturedAtMs: now), projection: card)
-        XCTAssertEqual(VehicleLocationDetailsView.address(absent, identity: owner), "暂无车辆位置")
+        XCTAssertEqual(VehicleText.address(absent, identity: owner), "暂无车辆位置")
     }
 
     @MainActor

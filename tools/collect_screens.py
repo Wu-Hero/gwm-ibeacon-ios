@@ -8,7 +8,7 @@ def collect(folder: Path, dest: Path) -> None:
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     names = {"login", "login-small", "login-unconfigured", "vehicle", "vehicle-numbered", "control",
              "surround", "settings", "widget-settings", "widget", "widget-opaque", "tire-compact",
-             "vehicle-picker", "location", "parking", "parking-no-number", "settings-connected", "artwork",
+             "vehicle-picker", "parking", "parking-no-number", "settings-connected", "artwork",
              "history", "diagnostics", "vehicle-alert", "control-dark"}
     names.update(f"{page}-{scene}" for page in ("vehicle", "control", "widget")
                  for scene in ("first", "unknown", "parked", "failed", "recovered", "partial", "target"))

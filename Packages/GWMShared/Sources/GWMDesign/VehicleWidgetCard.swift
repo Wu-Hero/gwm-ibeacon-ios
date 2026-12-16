@@ -16,13 +16,14 @@ public struct VehicleWidgetCard<Controls: View>: View {
     private let fetchLabel: String
     private let status: String?
     private let artwork: Data?
+    private let addressScroll: Double
     private let controls: Controls
     @Environment(\.colorScheme) private var scheme
     @Environment(\.redactionReasons) private var redaction
 
     public init(rangeKm: Int?, evRangeKm: Int?, fuelRangeKm: Int?, tireNormal: Bool?,
                 windowsClosed: Bool?, address: String?, fetchLabel: String, status: String?,
-                artwork: Data?, @ViewBuilder controls: () -> Controls) {
+                artwork: Data?, addressScroll: Double = 0, @ViewBuilder controls: () -> Controls) {
         self.rangeKm = rangeKm
         self.evRangeKm = evRangeKm
         self.fuelRangeKm = fuelRangeKm
@@ -32,6 +33,7 @@ public struct VehicleWidgetCard<Controls: View>: View {
         self.fetchLabel = fetchLabel
         self.status = status
         self.artwork = artwork
+        self.addressScroll = addressScroll
         self.controls = controls()
     }
 
@@ -48,7 +50,7 @@ public struct VehicleWidgetCard<Controls: View>: View {
                     HStack(spacing: 8) {
                         metrics(height: bounds.size.height)
                         VehicleWidgetArtwork(data: artwork)
-                            .frame(width: bounds.size.width * 0.44)
+                            .frame(width: bounds.size.width * 0.50)
                     }
                     .frame(height: bounds.size.height)
                 }
@@ -68,20 +70,22 @@ public struct VehicleWidgetCard<Controls: View>: View {
     private func metrics(height: CGFloat) -> some View {
         let distance = (rangeKm ?? evRangeKm ?? fuelRangeKm).map { String($0) } ?? "—"
         let title = rangeKm != nil ? "可续航" : (evRangeKm != nil ? "纯电续航" : (fuelRangeKm != nil ? "燃油续航" : "可续航"))
-        return VStack(alignment: .leading, spacing: 1) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(distance).font(.system(size: min(34, max(22, height * 0.40)), weight: .bold, design: .rounded))
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(distance).font(.system(size: min(32, max(21, height * 0.38)), weight: .bold, design: .rounded))
                 Text("\(title) km").font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(title) \(distance) 公里")
-            HStack(spacing: 7) {
-                Text("电 \(evRangeKm.map { String($0) } ?? "—") km")
-                Text("油 \(fuelRangeKm.map { String($0) } ?? "—") km")
+            HStack(spacing: 4) {
+                energy("电", evRangeKm)
+                Text("·").foregroundStyle(.tertiary)
+                energy("油", fuelRangeKm)
             }
-            .font(.caption2.weight(.medium)).minimumScaleFactor(0.67)
-            .accessibilityElement(children: .combine)
-            HStack(spacing: 5) {
+            .font(.caption2.weight(.medium)).minimumScaleFactor(0.62)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("电 \(evRangeKm.map { String($0) } ?? "未知") 公里，油 \(fuelRangeKm.map { String($0) } ?? "未知") 公里")
+            HStack(spacing: 4) {
                 badge(tireNormal.map { $0 ? "胎压 正常" : "胎压 异常" } ?? "胎压 —", state: tireNormal)
                 badge(windowsClosed.map { $0 ? "车窗 已关" : "车窗 未关" } ?? "车窗 —", state: windowsClosed)
             }
@@ -91,34 +95,45 @@ public struct VehicleWidgetCard<Controls: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func energy(_ name: String, _ km: Int?) -> some View {
+        HStack(spacing: 2) {
+            Text(name).foregroundStyle(.secondary)
+            Text(km.map(String.init) ?? "—")
+            Text("km").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+        }
+    }
+
     private func badge(_ text: String, state: Bool?) -> some View {
         let color: Color = state == nil ? .secondary : (state == true ? accent : .red)
-        return Text(text).font(.system(size: 10, weight: .semibold))
+        return Text(text).font(.system(size: 9.5, weight: .semibold))
             .foregroundStyle(color)
-            .padding(.horizontal, 7).padding(.vertical, 2)
+            .padding(.horizontal, 6).padding(.vertical, 1.5)
             .background(color.opacity(0.11), in: Capsule())
+            .minimumScaleFactor(0.8)
     }
 
     /// The notice describes the readings separately from individual button availability.
     private func notice(_ text: String) -> some View {
         let color = VehicleStateTone.attention.color(scheme)
         return Label(text, systemImage: "info.circle")
-            .font(.system(size: 10, weight: .semibold))
+            .font(.system(size: 9.5, weight: .semibold))
             .foregroundStyle(color)
-            .padding(.horizontal, 7).padding(.vertical, 2)
+            .padding(.horizontal, 6).padding(.vertical, 1.5)
             .background(color.opacity(0.11), in: Capsule())
             .minimumScaleFactor(0.8)
             .accessibilityLabel("车况提示 \(text)")
     }
 
     private var location: some View {
-        return HStack(spacing: 4) {
+        HStack(spacing: 4) {
             Image(systemName: "location.fill").accessibilityHidden(true)
-            Text(address ?? "—").accessibilityLabel("位置 \(address ?? "未知")")
-            Spacer(minLength: 1)
+            MarqueeLine(address ?? "—", font: UIFont.systemFont(ofSize: 11, weight: .medium),
+                        progress: addressScroll, height: 15)
             Text(fetchLabel).monospacedDigit().layoutPriority(1).foregroundStyle(.secondary)
         }
         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("位置 \(address ?? "未知")，\(fetchLabel)")
     }
 }
 
@@ -141,7 +156,7 @@ public struct VehicleWidgetArtwork: View {
                         colors: scheme == .dark ? [.white, .gray] : [.gray, .black.opacity(0.8)],
                         startPoint: .top, endPoint: .bottom
                     ))
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 2)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

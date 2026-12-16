@@ -25,7 +25,8 @@ struct CarKeyWidgetView: View {
                     fuelRangeKm: vehicle.fuelRangeKm,
                     tireNormal: vehicle.tireNormal, windowsClosed: vehicle.windowsClosed,
                     address: vehicle.address, fetchLabel: vehicle.fetchLabel,
-                    status: vehicle.status, artwork: vehicle.artwork
+                    status: vehicle.status, artwork: vehicle.artwork,
+                    addressScroll: entry.addressProgress
                 ) {
                     ForEach(vehicle.controls, id: \.symbol) { control in
                         controlView(control)

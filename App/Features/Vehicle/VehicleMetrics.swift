@@ -29,6 +29,15 @@ enum VehicleText {
         guard let number, number.isFinite else { return "—" }
         return number.formatted(.number.precision(.fractionLength(0...1)))
     }
+
+    /// Location string for the vehicle header. A missing coordinate or an empty address
+    /// keeps its own short placeholder.
+    static func address(_ screen: VehicleScreen, identity: ProjectionIdentity) -> String {
+        guard VehiclePlace(screen)?.identity.matches(identity) == true else { return "暂无车辆位置" }
+        guard let address = screen.projection?.address?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !address.isEmpty else { return "暂无详细地址" }
+        return address
+    }
 }
 
 struct VehicleHeading: View {
@@ -36,8 +45,11 @@ struct VehicleHeading: View {
     let error: String?
     var showMileage = false
 
+    /// One spacing between address, model and plate rows, so the header reads as one block.
+    static let rowSpacing: CGFloat = 6
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: Self.rowSpacing) {
             if showMileage {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) { vehicle; Spacer(minLength: 0); mileage }
@@ -57,7 +69,7 @@ struct VehicleHeading: View {
     }
 
     private var vehicle: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: Self.rowSpacing) {
             Text(VehicleText.value(screen.summary?.modelName))
                 .font(.title3.bold()).accessibilityAddTraits(.isHeader)
             Text(VehicleText.value(screen.summary?.licenseNumber))

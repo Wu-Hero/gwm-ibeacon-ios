@@ -58,9 +58,29 @@ struct CarKeyTimeline: Sendable {
     init(snapshot: WidgetSnapshot, at now: Date) {
         // Future entries are pure projections of the same read. WidgetKit can wake after any node.
         let dates = Set(snapshot.transitionDates(after: now).filter { $0 > now }).sorted()
+        var future = dates.map { CarKeyEntry(snapshot: snapshot, at: $0) }
+        // Home-screen widgets render static snapshots, so a long address scrolls in
+        // timeline steps: 0.5 second frames over one 10 second pass, bounded to a minute.
+        if let address = snapshot.projection?.address, address.count > 10 {
+            let routine = now.addingTimeInterval(WidgetSnapshot.routineReloadInterval)
+            let confirmation = snapshot.projection?.nextConfirmationAtMs.map(vehicleDate)
+            let reloadAfter = confirmation.map { $0 > now ? min($0, routine) : routine } ?? routine
+            let end = min(reloadAfter, now.addingTimeInterval(60))
+            var time = 0.5
+            while now.addingTimeInterval(time) < end {
+                let phase = (time.truncatingRemainder(dividingBy: 10)) / 10
+                let progress = phase <= 0.5 ? phase * 2 : (1 - phase) * 2
+                if progress > 0.001 {
+                    future.append(CarKeyEntry(snapshot: snapshot, at: now.addingTimeInterval(time),
+                                              addressProgress: progress))
+                }
+                time += 0.5
+            }
+            future.sort { $0.date < $1.date }
+        }
         self.init(
             current: CarKeyEntry(snapshot: snapshot, at: now),
-            future: dates.map { CarKeyEntry(snapshot: snapshot, at: $0) },
+            future: future,
             confirmation: snapshot.projection?.nextConfirmationAtMs.map(vehicleDate)
         )
     }
@@ -78,14 +98,18 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
 
     let date: Date
     let content: Content
+    /// Horizontal progress for a long address inside the widget snapshot (0 start, 1 end).
+    let addressProgress: Double
 
-    private init(date: Date, content: Content) {
+    private init(date: Date, content: Content, addressProgress: Double = 0) {
         self.date = date
         self.content = content
+        self.addressProgress = addressProgress
     }
 
-    init(snapshot: WidgetSnapshot, at date: Date) {
+    init(snapshot: WidgetSnapshot, at date: Date, addressProgress: Double = 0) {
         self.date = date
+        self.addressProgress = addressProgress
         let display = snapshot.forDisplay(at: date)
         let noData = Content.notice("暂无车况", "打开 App 刷新车辆数据")
         switch display.state {
