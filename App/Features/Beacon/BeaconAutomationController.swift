@@ -48,8 +48,11 @@ final class BeaconAutomationController {
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var eventsToken: UUID?
     @ObservationIgnored private var wakeTail: Task<Void, Never>?
+    @ObservationIgnored private var eventsFailures = 0
+    @ObservationIgnored private var eventsRetryTask: Task<Void, Never>?
 
     private static let monitorName = "gwmBeaconV1"
+    private static let eventsRetryDelaysMs: [Int64] = [5_000, 30_000, 120_000]
     private static let identifierPrefix = "gwm.beacon.v1."
 
     init() {}
@@ -117,6 +120,7 @@ final class BeaconAutomationController {
         guard let current = try? engine.currentIdentity() else { return "请先登录并选择车辆。" }
         identity = current
         requestingPermission = false
+        lastOutcome = nil
         if on {
             guard let binding else { return "请先保存信标身份。" }
             guard BeaconEnableEligibility.allowsToggleOn(canControl: canControl, identity: current, binding: binding) else {
@@ -127,6 +131,7 @@ final class BeaconAutomationController {
             } catch {
                 return "无法保存开关状态，请重试。"
             }
+            cancelEventsRetry()
             refreshState()
             await reconcileMonitor(probe: true)
         } else {
@@ -135,6 +140,7 @@ final class BeaconAutomationController {
             } catch {
                 try? engine.clearForIdentityChange()
             }
+            cancelEventsRetry()
             refreshState()
             await reconcileMonitor(probe: false)
         }
@@ -321,6 +327,7 @@ final class BeaconAutomationController {
     private func ensureMonitor() async -> CLMonitor {
         if let monitor { return monitor }
         let created = await CLMonitor(Self.monitorName)
+        if let existing = monitor { return existing }
         monitor = created
         return created
     }
@@ -360,33 +367,61 @@ final class BeaconAutomationController {
             engine?.trace("conditionRemoved", source: "foreground")
         }
         conditionPresent = false
+        self.monitor = nil
     }
 
     private func startEvents() {
-        guard eventsTask == nil else { return }
+        guard eventsTask == nil, eventsRetryTask == nil else { return }
         let token = UUID()
         eventsToken = token
         eventsTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let monitor = await self.ensureMonitor()
             let events = await monitor.events
+            var lost = false
             do {
                 for try await event in events {
                     if Task.isCancelled { break }
+                    self.eventsFailures = 0
                     self.handle(event: event)
                 }
-                if !Task.isCancelled {
-                    self.engine?.trace("monitorFailed", source: "foreground")
-                }
+                lost = !Task.isCancelled
             } catch is CancellationError {
                 // Stopped by disable or reconcile.
             } catch {
+                lost = !Task.isCancelled
+            }
+            if lost {
+                self.eventsFailures += 1
                 self.engine?.trace("monitorFailed", source: "foreground")
             }
             if self.eventsToken == token {
                 self.eventsTask = nil
                 self.eventsToken = nil
             }
+            if lost, self.eventsToken == nil {
+                // The iteration ended on its own. Never iterate the same CLMonitor twice:
+                // drop the instance so the retry rebuilds it from scratch.
+                self.monitor = nil
+                self.conditionPresent = false
+                self.refreshState()
+                self.scheduleEventsRetry()
+            }
+        }
+    }
+
+    /// Bounded restart after a lost event stream, so one dead monitor cannot turn every
+    /// foreground sync into another "monitorFailed" line.
+    private func scheduleEventsRetry() {
+        guard eventsRetryTask == nil, eventsFailures > 0 else { return }
+        let index = min(eventsFailures - 1, Self.eventsRetryDelaysMs.count - 1)
+        let delay = Self.eventsRetryDelaysMs[index]
+        eventsRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(delay)))
+            guard let self, !Task.isCancelled else { return }
+            self.eventsRetryTask = nil
+            await self.reconcileMonitor(probe: false)
+            self.refreshState()
         }
     }
 
@@ -394,6 +429,15 @@ final class BeaconAutomationController {
         eventsToken = nil
         eventsTask?.cancel()
         eventsTask = nil
+        cancelEventsRetry()
+        monitor = nil
+    }
+
+    /// A deliberate user toggle always starts the stream fresh, without waiting out a backoff.
+    private func cancelEventsRetry() {
+        eventsRetryTask?.cancel()
+        eventsRetryTask = nil
+        eventsFailures = 0
     }
 
     /// Foreground activation probe: adopts the current presence once, never dispatches.
@@ -607,6 +651,7 @@ final class BeaconAutomationController {
 
     private func apply(state: BeaconAutomationState) {
         enabled = state.enabled
+        if !state.enabled { lastOutcome = nil }
         binding = state.binding
         deferredLock = state.deferredLock
         if let adopted = state.boundary.adopted, adopted != .unknown,

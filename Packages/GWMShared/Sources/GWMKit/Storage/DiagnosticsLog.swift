@@ -150,11 +150,12 @@ private extension DiagnosticEvent {
                 "persistenceUnavailable", "servicesSessionRequired", "insufficientlyInUse",
                 "authorizationDenied", "alwaysAuthorizationDenied", "authorizationRestricted",
                 "authorizationDeniedGlobally", "authorizationRequestInProgress", "adopted",
-                "boundary", "deduped", "stale", "conflict", "invalidDate", "unknownState",
+                "boundary", "duplicate", "stale", "conflict", "invalidDate", "unknownState",
                 "clockRollback", "wake", "accepted", "rejected", "unknown", "busy", "cancelled",
                 "noSession", "identityChanged", "protectedData", "unlockBrake", "lockPending",
                 "lockDeferredRead", "lockDeferredResolved", "lockDeferredDropped",
-                "budgetUnavailable", "deadline", "osExpired", "permission", "disabled", "corrupted"
+                "budgetUnavailable", "deadline", "osExpired", "permission", "disabled", "corrupted",
+                "monitorFailed"
             ]
             return DiagnosticEvent(
                 ts: ts, kind: "beacon",

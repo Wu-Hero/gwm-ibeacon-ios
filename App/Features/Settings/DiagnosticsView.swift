@@ -298,6 +298,8 @@ private extension DiagnosticEvent {
             case "osExpired": return "系统收回后台时间"
             case "budgetUnavailable": return "后台预算不可用"
             case "corrupted": return "配置损坏已重置"
+            case "monitorFailed": return "监控事件流中断"
+            case "duplicate": return "重复事件已忽略"
             default: return outcome
             }
         }
