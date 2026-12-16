@@ -184,7 +184,7 @@ final class BeaconAutomationController {
             message = failure.errorDescription
             ready = false
         } catch {
-            message = BootstrapFailure.mapped(error).errorDescription
+            message = "无法读取自动解闭锁配置。"
             ready = false
         }
     }
