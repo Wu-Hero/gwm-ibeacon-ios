@@ -48,7 +48,7 @@ final class ActiveControlDisplayTests: XCTestCase {
                                              engineRunning: false), [.init(kind: .engine)])
     }
 
-    func testStaleComfortIsFilteredBeforeTheStripIsBuilt() {
+    func testRetainedComfortStaysVisibleWhileFutureReadingsAreFiltered() {
         var measured = VehicleComfort()
         measured[.airConditioner] = true
         measured[.leftFront, .heat] = .high
@@ -56,17 +56,20 @@ final class ActiveControlDisplayTests: XCTestCase {
         ProjectionBuilder.merge(.init(capturedAtMs: base - 600_000, comfort: measured),
                                 into: &ledger, identity: owner, nowMs: base)
         let value = ProjectionBuilder.build(ledger, nowMs: base)!
-        let fresh = VehicleActionPolicy.measuredComfort(in: value, at: at(0))
-        XCTAssertTrue(fresh.isEmpty)
-        XCTAssertEqual(value.activeControls(snapshot: nil, measuredComfort: fresh, engineRunning: nil), [])
-        // The same readings do appear while they are still fresh.
-        ProjectionBuilder.merge(.init(capturedAtMs: base - 1_000, comfort: measured),
-                                into: &ledger, identity: owner, nowMs: base)
-        let recent = ProjectionBuilder.build(ledger, nowMs: base)!
-        let current = VehicleActionPolicy.measuredComfort(in: recent, at: at(0))
-        XCTAssertEqual(recent.activeControls(snapshot: nil, measuredComfort: current, engineRunning: nil), [
+        // Older but valid readings are retained, exactly as the control page displays them.
+        let retained = VehicleActionPolicy.measuredComfort(in: value, at: at(0))
+        XCTAssertEqual(value.activeControls(snapshot: nil, measuredComfort: retained, engineRunning: nil), [
             .init(kind: .climate(.airConditioner)),
             .init(kind: .seat(.leftFront, .heat), level: .high)
         ])
+
+        // A reading sampled after the injected clock is not usable evidence.
+        var futureComfort = VehicleComfort()
+        futureComfort[.airConditioner] = true
+        let future = WidgetProjection(version: 1, sampleAtMs: base + 600_000, generatedAtMs: base,
+                                      identity: owner, comfort: futureComfort)
+        let usable = VehicleActionPolicy.measuredComfort(in: future, at: at(0))
+        XCTAssertTrue(usable.isEmpty)
+        XCTAssertEqual(future.activeControls(snapshot: nil, measuredComfort: usable, engineRunning: nil), [])
     }
 }
