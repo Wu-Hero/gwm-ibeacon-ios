@@ -99,7 +99,7 @@ struct WindowPanel: View {
                     Text("通风")
                         .font(.footnote.weight(open == true ? .bold : .regular))
                         .vehicleControlText(open)
-                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .center)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(ControlPressStyle()).disabled(!controls.allowed(command))
