@@ -33,7 +33,7 @@ private actor CheckinStubTransport: HTTPTransporting {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         seen.append(Seen(
             url: request.url?.absoluteString ?? "", method: request.httpMethod ?? "",
-            headers: request.allHTTPHeaderFields ?? {},
+            headers: request.allHTTPHeaderFields ?? [:],
             body: request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? "",
             timeout: request.timeoutInterval
         ))
