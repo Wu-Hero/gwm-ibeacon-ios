@@ -217,7 +217,7 @@ final class BeaconBoundaryTests: XCTestCase {
         XCTAssertEqual(BeaconAuthorizationSignals().status, .always)
         XCTAssertEqual(BeaconAuthorizationSignals(alwaysAuthorizationDenied: true).status, .whenInUse)
         XCTAssertEqual(
-            BeaconAuthorizationSignals(authorizationDenied: true, alwaysAuthorizationDenied: true).status,
+            BeaconAuthorizationSignals(alwaysAuthorizationDenied: true, authorizationDenied: true).status,
             .denied
         )
         XCTAssertEqual(BeaconAuthorizationSignals(authorizationDeniedGlobally: true).status, .globallyDenied)
@@ -228,7 +228,7 @@ final class BeaconBoundaryTests: XCTestCase {
             .restricted
         )
         XCTAssertEqual(
-            BeaconAuthorizationSignals(servicesSessionRequired: true, insufficientlyInUse: true).status,
+            BeaconAuthorizationSignals(insufficientlyInUse: true, servicesSessionRequired: true).status,
             .always
         )
     }
