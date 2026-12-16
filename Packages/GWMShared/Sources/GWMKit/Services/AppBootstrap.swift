@@ -103,6 +103,17 @@ public enum AppBootstrap {
         } catch { throw BootstrapFailure.mapped(error) }
     }
 
+    /// App-role storage layout only. The beacon controller resolves it at process start
+    /// before any runtime exists; a background wake may never need a full bootstrap.
+    public static func applicationLayout(protectedDataAvailable: Bool) throws -> StorageLayout {
+        do {
+            let config = try configuration()
+            return try storage(.app, config: config, available: protectedDataAvailable)
+        } catch {
+            throw BootstrapFailure.mapped(error)
+        }
+    }
+
     static func application(config: RuntimeConfiguration, db: AtomicJSONStore,
                             transport: any HTTPTransporting) async throws -> ApplicationAccess {
         if config.signing == nil {

@@ -179,6 +179,17 @@ public struct VehicleService: Sendable {
         return try await reconciler.readStatus(identity: identity, trigger: trigger, previous: previous)
     }
 
+    /// One bounded readback used by a beacon exit while the lock resource is still unsettled.
+    /// It never dispatches a command and never extends the caller's deadline.
+    func confirmBeaconReadback(for identity: ProjectionIdentity, deadlineMs: Int64) async throws {
+        guard try selectedIdentity().matches(identity) else { throw SessionIdentityFailure.stale }
+        _ = try await authorized(epoch: identity.identityEpoch, deadlineMs: deadlineMs)
+        let result = try await reconciler.readStatus(
+            identity: identity, trigger: .manual, previous: nil, deadlineMs: deadlineMs
+        )
+        if let failure = result.failure { throw failure }
+    }
+
     /// A real timeline may use an existing query authorization. Never renew or prepare control access here.
     func refreshTimelineIfNeeded(deadlineMs: Int64) async throws {
         guard let session = try store.load(), let identity = session.vehicleIdentity else { return }

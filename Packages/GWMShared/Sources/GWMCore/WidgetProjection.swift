@@ -227,7 +227,7 @@ public struct CommandLedgerEntry: Codable, Sendable, Equatable {
     }
 
     public enum Source: String, Codable, Sendable {
-        case app, widget
+        case app, widget, beacon
     }
 
     // Legacy records lack identity or deadline and are never eligible for recovery.

@@ -226,6 +226,7 @@ private extension DiagnosticEvent {
         case "loginSign": "登录签名校验"
         case "signKeys": "登录密钥指纹"
         case "loginFormat": "登录响应解析"
+        case "beacon": "信标自动解闭锁"
         case "admitted": "操作排队"
         case "dispatch": "操作发送"
         case "receipt": "操作回执"
@@ -276,6 +277,28 @@ private extension DiagnosticEvent {
             case "missingUserId": return "响应缺少 userId" + key
             case "missingSsoToken": return "响应缺少 ssoToken" + key
             default: return "—"
+            }
+        }
+        if kind == "beacon" {
+            switch outcome {
+            case "accepted": return "已受理"
+            case "rejected": return "未获受理"
+            case "unknown": return "结果未知"
+            case "busy": return "资源占用，未发送"
+            case "cancelled": return "未发送"
+            case "noSession": return "登录状态不可用"
+            case "identityChanged": return "账号或车辆已变化"
+            case "protectedData": return "设备数据受保护"
+            case "unlockBrake": return "自动解锁已限频"
+            case "lockPending": return "闭锁待补发"
+            case "lockDeferredRead": return "核对在途操作"
+            case "lockDeferredResolved": return "补发闭锁完成"
+            case "lockDeferredDropped": return "补发闭锁已放弃"
+            case "deadline": return "已到后台截止时间"
+            case "osExpired": return "系统收回后台时间"
+            case "budgetUnavailable": return "后台预算不可用"
+            case "corrupted": return "配置损坏已重置"
+            default: return outcome
             }
         }
         if outcome == "ok" { return "成功" }

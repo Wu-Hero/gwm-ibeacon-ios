@@ -142,6 +142,26 @@ private extension DiagnosticEvent {
                 outcome: allowed.contains(outcome) ? outcome : "unknown"
             )
         }
+        if kind == "beacon" {
+            let sources = ["enter", "exit", "initial", "foreground", "reconcile"]
+            let outcomes: Set<String> = [
+                "processStart", "sessionCreated", "sessionInvalidated", "sessionFailed",
+                "conditionAdded", "conditionPresent", "conditionRemoved", "conditionUnsupported",
+                "persistenceUnavailable", "servicesSessionRequired", "insufficientlyInUse",
+                "authorizationDenied", "alwaysAuthorizationDenied", "authorizationRestricted",
+                "authorizationDeniedGlobally", "authorizationRequestInProgress", "adopted",
+                "boundary", "deduped", "stale", "conflict", "invalidDate", "unknownState",
+                "clockRollback", "wake", "accepted", "rejected", "unknown", "busy", "cancelled",
+                "noSession", "identityChanged", "protectedData", "unlockBrake", "lockPending",
+                "lockDeferredRead", "lockDeferredResolved", "lockDeferredDropped",
+                "budgetUnavailable", "deadline", "osExpired", "permission", "disabled", "corrupted"
+            ]
+            return DiagnosticEvent(
+                ts: ts, kind: "beacon",
+                source: source.flatMap { sources.contains($0) ? $0 : nil },
+                outcome: outcomes.contains(outcome) ? outcome : "unknown"
+            )
+        }
         let label = CommandEvent(rawValue: kind)?.rawValue ?? (["read", "status_poll"].contains(kind) ? kind : "other")
         let origin = source.flatMap { CommandLedgerEntry.Source(rawValue: $0)?.rawValue }
         let result = WidgetProjection.Phase(rawValue: outcome)?.rawValue ?? (outcome == "ok" ? "ok" : "unknown")

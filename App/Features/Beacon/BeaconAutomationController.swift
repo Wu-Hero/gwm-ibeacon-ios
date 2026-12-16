@@ -1,0 +1,658 @@
+import CoreLocation
+import Foundation
+import GWMCore
+import GWMKit
+import Observation
+import UIKit
+
+struct BeaconBoundarySummary: Equatable {
+    let presence: BeaconPresence
+    let dateMs: Int64
+}
+enum BeaconMonitoring: Equatable {
+    case inactive
+    case disabled
+    case awaitingPermission
+    case registered
+    case failed
+}
+
+/// Owns the Core Location service session, the fixed-name monitor, the single event
+/// iteration task and the bounded background dispatch for automatic beacon control.
+@MainActor
+@Observable
+final class BeaconAutomationController {
+    private(set) var enabled = false
+    private(set) var binding: BeaconBinding?
+    private(set) var authorization: BeaconAuthorizationStatus = .undetermined
+    private(set) var monitoring: BeaconMonitoring = .inactive
+    private(set) var lastBoundary: BeaconBoundarySummary?
+    private(set) var lastOutcome: String?
+    private(set) var deferredLock: BeaconDeferredLock?
+    private(set) var identity: ProjectionIdentity?
+    private(set) var canControl = false
+    private(set) var conditionPresent = false
+    private(set) var ready = false
+    private(set) var message: String?
+
+    @ObservationIgnored private var engine: BeaconAutomationEngine?
+    @ObservationIgnored private var didBootstrap = false
+    @ObservationIgnored private var prepared = false
+    @ObservationIgnored private var preparing = false
+    @ObservationIgnored private var requestingPermission = false
+    @ObservationIgnored private var deferredLockAttempted = false
+    @ObservationIgnored private var session: CLServiceSession?
+    @ObservationIgnored private var sessionDiagnosticsTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionToken: UUID?
+    @ObservationIgnored private var monitor: CLMonitor?
+    @ObservationIgnored private var eventsTask: Task<Void, Never>?
+    @ObservationIgnored private var eventsToken: UUID?
+    @ObservationIgnored private var wakeTail: Task<Void, Never>?
+
+    private static let monitorName = "gwmBeaconV1"
+    private static let identifierPrefix = "gwm.beacon.v1."
+
+    init() {}
+
+    // MARK: - Entry points
+
+    /// Called from `didFinishLaunching`. Never reads launch options or shows UI.
+    func bootstrap() {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        Task { @MainActor [weak self] in
+            await self?.prepareIfNeeded()
+            await self?.sync()
+        }
+    }
+
+    /// Account, vehicle or scene changes call this. Identity mismatches revoke authority.
+    func reconcile(identity: ProjectionIdentity?, canControl: Bool) {
+        self.canControl = canControl
+        Task { @MainActor [weak self] in
+            await self?.sync()
+        }
+    }
+
+    func refreshAll() async {
+        await sync()
+    }
+
+    /// Saves the user-maintained beacon identity for the current account and vehicle.
+    /// Returns a user-facing message or nil.
+    func saveBinding(uuid: String, major: String, minor: String) async -> String? {
+        if let message = BeaconIdentity.validate(uuid: uuid, major: major, minor: minor) { return message }
+        let trimmedMajor = major.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedMinor = minor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let majorValue = Int(trimmedMajor), let minorValue = Int(trimmedMinor),
+              let beacon = BeaconIdentity(uuid: uuid, major: majorValue, minor: minorValue) else {
+            return "信标参数不合法。"
+        }
+        await prepareIfNeeded()
+        await sync()
+        guard let engine else { return "自动解闭锁暂不可用。" }
+        guard let current = try? engine.currentIdentity() else { return "请先登录并选择车辆。" }
+        guard canControl else { return "当前安装包未配置车控授权。" }
+        let oldIdentifier = binding?.beacon.identifier
+        do {
+            _ = try engine.saveBinding(beacon, owner: current)
+        } catch {
+            return "无法保存绑定，请确认当前账号与车辆。"
+        }
+        identity = current
+        if let oldIdentifier, oldIdentifier != beacon.identifier, conditionPresent {
+            await removeCondition()
+        }
+        refreshState()
+        await reconcileMonitor(probe: true)
+        refreshState()
+        return nil
+    }
+
+    /// Returns a user-facing message or nil.
+    func setEnabled(_ on: Bool) async -> String? {
+        await prepareIfNeeded()
+        await sync()
+        guard let engine else { return "自动解闭锁暂不可用。" }
+        guard let current = try? engine.currentIdentity() else { return "请先登录并选择车辆。" }
+        identity = current
+        requestingPermission = false
+        if on {
+            guard let binding else { return "请先保存信标身份。" }
+            guard BeaconEnableEligibility.allowsToggleOn(canControl: canControl, identity: current, binding: binding) else {
+                return canControl ? "信标绑定与当前账号或车辆不匹配，请重新保存绑定。" : "当前安装包未配置车控授权。"
+            }
+            do {
+                try engine.setEnabled(true, owner: current)
+            } catch {
+                return "无法保存开关状态，请重试。"
+            }
+            refreshState()
+            await reconcileMonitor(probe: true)
+        } else {
+            do {
+                try engine.setEnabled(false, owner: current)
+            } catch {
+                try? engine.clearForIdentityChange()
+            }
+            refreshState()
+            await reconcileMonitor(probe: false)
+        }
+        refreshState()
+        return nil
+    }
+
+    /// Creates the service session that asks the system for Always authorization.
+    func requestAuthorization() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.prepareIfNeeded()
+            guard self.engine != nil else { return }
+            self.requestingPermission = true
+            if self.session == nil {
+                self.createSession()
+            } else {
+                self.engine?.trace("permission", source: "foreground")
+            }
+        }
+    }
+
+    func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    // MARK: - Preparation
+
+    private func prepareIfNeeded() async {
+        if prepared || preparing { return }
+        preparing = true
+        defer { preparing = false }
+        do {
+            let layout = try AppBootstrap.applicationLayout(
+                protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable
+            )
+            let engine = BeaconAutomationEngine(layout: layout)
+            self.engine = engine
+            engine.trace("processStart", source: "foreground")
+            prepared = true
+            ready = true
+            message = nil
+            identity = try engine.currentIdentity()
+            apply(state: try engine.state())
+        } catch let failure as BootstrapFailure {
+            message = failure.errorDescription
+            ready = false
+        } catch {
+            message = BootstrapFailure.mapped(error).errorDescription
+            ready = false
+        }
+    }
+
+    private func sync() async {
+        await prepareIfNeeded()
+        guard let engine, ready else { return }
+        do {
+            let current = try engine.currentIdentity()
+            identity = current
+            var state = try engine.state()
+            if state.enabled, let binding = state.binding, !binding.matches(current) {
+                try engine.clearForIdentityChange()
+                engine.trace("identityChanged", source: "reconcile")
+                state = try engine.state()
+            }
+            apply(state: state)
+        } catch {
+            message = "无法读取自动解闭锁配置。"
+            return
+        }
+        await reconcileMonitor(probe: false)
+        await runDeferredLockIfDue()
+        refreshState()
+    }
+
+    // MARK: - Core Location lifecycle
+
+    private func reconcileMonitor(probe: Bool) async {
+        guard let engine else { return }
+        let state = (try? engine.state()) ?? BeaconAutomationState()
+        let matches = state.binding?.matches(identity) ?? false
+        let plan = BeaconMonitorPlan.resolve(
+            enabled: state.enabled,
+            bindingMatches: matches,
+            authorization: authorization,
+            conditionPresent: conditionPresent,
+            eventsRunning: eventsTask != nil
+        )
+        if plan.invalidateSession, !requestingPermission {
+            invalidateSession()
+        }
+        if plan.createSession || (requestingPermission && session == nil), session == nil {
+            createSession()
+        }
+        if plan.removeCondition {
+            await removeCondition()
+        }
+        if plan.addCondition, let binding = state.binding, matches {
+            await addConditionIfNeeded(binding)
+        }
+        if plan.stopEvents {
+            stopEvents()
+        }
+        if plan.startEvents {
+            startEvents()
+        }
+        updateMonitoring(state: state)
+        if probe, state.enabled, matches, authorization == .always, conditionPresent,
+           let binding = state.binding, binding.matches(identity) {
+            await probeInitial(binding: binding)
+        }
+    }
+
+    private func createSession() {
+        let created = CLServiceSession(authorization: .always)
+        session = created
+        let token = UUID()
+        sessionToken = token
+        engine?.trace("sessionCreated", source: "foreground")
+        sessionDiagnosticsTask?.cancel()
+        sessionDiagnosticsTask = Task { @MainActor [weak self] in
+            guard let self, let active = self.session else { return }
+            do {
+                for try await diagnostic in active.diagnostics {
+                    if Task.isCancelled || self.sessionToken != token { break }
+                    self.apply(diagnostic: diagnostic)
+                }
+            } catch {
+                // The diagnostics stream ended or was cancelled; the owner decides whether to recreate it.
+            }
+        }
+    }
+
+    private func invalidateSession() {
+        guard session != nil else { return }
+        sessionToken = nil
+        sessionDiagnosticsTask?.cancel()
+        sessionDiagnosticsTask = nil
+        session?.invalidate()
+        session = nil
+        engine?.trace("sessionInvalidated", source: "foreground")
+    }
+
+    private func apply(diagnostic: CLServiceSession.Diagnostic) {
+        let signals = BeaconAuthorizationSignals(
+            alwaysAuthorizationDenied: diagnostic.alwaysAuthorizationDenied,
+            authorizationDenied: diagnostic.authorizationDenied,
+            authorizationDeniedGlobally: diagnostic.authorizationDeniedGlobally,
+            authorizationRestricted: diagnostic.authorizationRestricted,
+            authorizationRequestInProgress: diagnostic.authorizationRequestInProgress,
+            insufficientlyInUse: diagnostic.insufficientlyInUse,
+            servicesSessionRequired: diagnostic.serviceSessionRequired
+        )
+        let next = signals.status
+        guard next != authorization else { return }
+        authorization = next
+        traceAuthorization(signals)
+        Task { @MainActor [weak self] in
+            await self?.reconcileMonitor(probe: false)
+            self?.refreshState()
+        }
+    }
+
+    private func traceAuthorization(_ signals: BeaconAuthorizationSignals) {
+        guard let engine else { return }
+        let outcome: String
+        if signals.authorizationDeniedGlobally {
+            outcome = "authorizationDeniedGlobally"
+        } else if signals.authorizationRestricted {
+            outcome = "authorizationRestricted"
+        } else if signals.authorizationRequestInProgress {
+            outcome = "authorizationRequestInProgress"
+        } else if signals.authorizationDenied {
+            outcome = "authorizationDenied"
+        } else if signals.alwaysAuthorizationDenied {
+            outcome = "alwaysAuthorizationDenied"
+        } else {
+            outcome = "permission"
+        }
+        engine.trace(outcome, source: "foreground")
+    }
+
+    private func ensureMonitor() async -> CLMonitor {
+        if let monitor { return monitor }
+        let created = await CLMonitor(Self.monitorName)
+        monitor = created
+        return created
+    }
+
+    private func addConditionIfNeeded(_ binding: BeaconBinding) async {
+        guard let engine else { return }
+        guard let uuid = UUID(uuidString: binding.beacon.uuid),
+              let major = UInt16(exactly: binding.beacon.major),
+              let minor = UInt16(exactly: binding.beacon.minor) else {
+            engine.trace("conditionUnsupported", source: "foreground")
+            return
+        }
+        let monitor = await ensureMonitor()
+        let identifier = binding.beacon.identifier
+        let identifiers = await monitor.identifiers
+        if !identifiers.contains(identifier) {
+            let condition = CLMonitor.BeaconIdentityCondition(uuid: uuid, major: major, minor: minor)
+            await monitor.add(condition, identifier: identifier)
+            engine.trace("conditionAdded", source: "foreground")
+        } else {
+            engine.trace("conditionPresent", source: "foreground")
+        }
+        conditionPresent = true
+    }
+
+    private func removeCondition() async {
+        guard let monitor else {
+            conditionPresent = false
+            return
+        }
+        let identifiers = await monitor.identifiers
+        let tracked = identifiers.filter { $0.hasPrefix(Self.identifierPrefix) }
+        for identifier in tracked {
+            await monitor.remove(identifier)
+        }
+        if !tracked.isEmpty {
+            engine?.trace("conditionRemoved", source: "foreground")
+        }
+        conditionPresent = false
+    }
+
+    private func startEvents() {
+        guard eventsTask == nil else { return }
+        let token = UUID()
+        eventsToken = token
+        eventsTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let monitor = await self.ensureMonitor()
+            let events = await monitor.events
+            do {
+                for try await event in events {
+                    if Task.isCancelled { break }
+                    self.handle(event: event)
+                }
+                if !Task.isCancelled {
+                    self.engine?.trace("monitorFailed", source: "foreground")
+                }
+            } catch is CancellationError {
+                // Stopped by disable or reconcile.
+            } catch {
+                self.engine?.trace("monitorFailed", source: "foreground")
+            }
+            if self.eventsToken == token {
+                self.eventsTask = nil
+                self.eventsToken = nil
+            }
+        }
+    }
+
+    private func stopEvents() {
+        eventsToken = nil
+        eventsTask?.cancel()
+        eventsTask = nil
+    }
+
+    /// Foreground activation probe: adopts the current presence once, never dispatches.
+    private func probeInitial(binding: BeaconBinding) async {
+        guard let engine else { return }
+        let monitor = await ensureMonitor()
+        let identifier = binding.beacon.identifier
+        for attempt in 0..<3 {
+            if Task.isCancelled { return }
+            if let record = await monitor.record(for: identifier) {
+                let event = record.lastEvent
+                let value = presence(from: event.state)
+                let dateMs = Int64((event.date.timeIntervalSince1970 * 1000).rounded())
+                if value != .unknown {
+                    try? engine.noteInitial(value, eventDateMs: dateMs, receivedAtMs: nowMs())
+                    engine.trace("adopted", source: "initial")
+                }
+            }
+            if (try? engine.state().boundary.adopted) != nil { break }
+            if attempt < 2 {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+        refreshState()
+    }
+
+    // MARK: - Event handling
+
+    private func handle(event: CLMonitor.Event) {
+        guard let engine else { return }
+        guard let binding = (try? engine.state())?.binding,
+              event.identifier == binding.beacon.identifier else { return }
+        let value = presence(from: event.state)
+        let source = value == .inside ? "enter" : "exit"
+        recordEventFlags(event, source: source)
+        let eventDateMs = Int64((event.date.timeIntervalSince1970 * 1000).rounded())
+        do {
+            let claim = try engine.claim(
+                presence: value, eventDateMs: eventDateMs, receivedAtMs: nowMs()
+            )
+            switch claim {
+            case let .ignored(reason):
+                engine.trace(reason.rawValue, source: source)
+            case .adopted:
+                engine.trace("adopted", source: source)
+            case let .blocked(reason):
+                engine.trace(reason.rawValue, source: source)
+            case let .dispatch(boundary):
+                engine.trace("boundary", source: source)
+                enqueueWake(boundary)
+            }
+        } catch {
+            engine.trace("cancelled", source: source)
+        }
+        refreshState()
+    }
+
+    private func recordEventFlags(_ event: CLMonitor.Event, source: String) {
+        guard let engine else { return }
+        var flags: [String] = []
+        if event.conditionUnsupported { flags.append("conditionUnsupported") }
+        if event.persistenceUnavailable { flags.append("persistenceUnavailable") }
+        if event.serviceSessionRequired { flags.append("servicesSessionRequired") }
+        if event.insufficientlyInUse { flags.append("insufficientlyInUse") }
+        if event.authorizationDenied { flags.append("authorizationDenied") }
+        if event.authorizationDeniedGlobally { flags.append("authorizationDeniedGlobally") }
+        if event.authorizationRestricted { flags.append("authorizationRestricted") }
+        if event.authorizationRequestInProgress { flags.append("authorizationRequestInProgress") }
+        for flag in flags {
+            engine.trace(flag, source: source)
+        }
+    }
+
+    private func presence(from state: CLMonitor.Event.State) -> BeaconPresence {
+        if state == .satisfied { return .inside }
+        if state == .unsatisfied { return .outside }
+        return .unknown
+    }
+
+    // MARK: - Bounded dispatch
+
+    private func enqueueWake(_ boundary: BeaconClaimedBoundary) {
+        let previous = wakeTail
+        wakeTail = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self, !Task.isCancelled else { return }
+            await self.runWithLease(
+                name: "gwm.beacon.\(boundary.direction.rawValue)",
+                source: boundary.direction.rawValue
+            ) { deadlineMs in
+                await self.performWake(boundary, deadlineMs: deadlineMs)
+            }
+            self.refreshState()
+        }
+    }
+
+    private func performWake(_ boundary: BeaconClaimedBoundary, deadlineMs: Int64) async {
+        guard let engine else { return }
+        do {
+            let access = try await AppBootstrap.application(
+                protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable
+            )
+            guard let runtime = access.runtime else {
+                engine.trace("noSession", source: boundary.direction.rawValue)
+                return
+            }
+            let result = await engine.dispatch(
+                boundary, runtime: runtime, started: Date(), deadlineMs: deadlineMs
+            )
+            lastOutcome = result.rawValue
+        } catch let failure as BootstrapFailure {
+            if failure == .protectedData {
+                engine.trace("protectedData", source: boundary.direction.rawValue)
+            } else {
+                engine.trace("cancelled", source: boundary.direction.rawValue)
+            }
+        } catch {
+            engine.trace("cancelled", source: boundary.direction.rawValue)
+        }
+    }
+
+    private func runDeferredLockIfDue() async {
+        guard !deferredLockAttempted, let engine,
+              let state = try? engine.state(), state.deferredLock != nil else { return }
+        deferredLockAttempted = true
+        await runWithLease(name: "gwm.beacon.lock", source: "reconcile") { deadlineMs in
+            await self.performDeferredLock(deadlineMs: deadlineMs)
+        }
+        refreshState()
+    }
+
+    private func performDeferredLock(deadlineMs: Int64) async {
+        guard let engine else { return }
+        do {
+            let access = try await AppBootstrap.application(
+                protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable
+            )
+            guard let runtime = access.runtime else {
+                engine.trace("noSession", source: "reconcile")
+                return
+            }
+            if let result = await engine.runDeferredLockIfDue(
+                runtime: runtime, started: Date(), deadlineMs: deadlineMs
+            ) {
+                lastOutcome = result.rawValue
+            }
+        } catch let failure as BootstrapFailure {
+            if failure == .protectedData {
+                engine.trace("protectedData", source: "reconcile")
+            } else {
+                engine.trace("cancelled", source: "reconcile")
+            }
+        } catch {
+            engine.trace("cancelled", source: "reconcile")
+        }
+    }
+
+    /// One background task lease with a software deadline derived from the real OS allowance.
+    private func runWithLease(
+        name: String, source: String, body: @escaping @MainActor @Sendable (Int64) async -> Void
+    ) async {
+        guard let engine else { return }
+        let lease = BeaconWakeLease()
+        lease.source = source
+        let startedMs = nowMs()
+        lease.taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self, weak lease] in
+            Task { @MainActor in
+                guard let self, let lease else { return }
+                self.osExpired(lease)
+            }
+        }
+        guard lease.taskID != .invalid else {
+            engine.trace("budgetUnavailable", source: source)
+            return
+        }
+        guard let window = BeaconTaskBudget.windowMs(
+            backgroundTimeRemaining: UIApplication.shared.backgroundTimeRemaining
+        ), window >= BeaconTaskBudget.minimumMs else {
+            lease.end()
+            engine.trace("budgetUnavailable", source: source)
+            return
+        }
+        let deadlineMs = startedMs + window
+        let work = Task { @MainActor in
+            await body(deadlineMs)
+        }
+        lease.work = work
+        let timer = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(window))
+            guard !Task.isCancelled else { return }
+            lease.work?.cancel()
+            engine.trace("deadline", source: source)
+        }
+        _ = await work.value
+        timer.cancel()
+        lease.end()
+    }
+
+    private func osExpired(_ lease: BeaconWakeLease) {
+        guard !lease.ended else { return }
+        engine?.trace("osExpired", source: lease.source)
+        lease.end()
+    }
+
+    // MARK: - Published state
+
+    private func refreshState() {
+        guard let engine, let state = try? engine.state() else { return }
+        apply(state: state)
+    }
+
+    private func apply(state: BeaconAutomationState) {
+        enabled = state.enabled
+        binding = state.binding
+        deferredLock = state.deferredLock
+        if let adopted = state.boundary.adopted, adopted != .unknown,
+           let date = state.boundary.lastEventDateMs {
+            lastBoundary = BeaconBoundarySummary(presence: adopted, dateMs: date)
+        } else {
+            lastBoundary = nil
+        }
+        updateMonitoring(state: state)
+    }
+
+    private func updateMonitoring(state: BeaconAutomationState? = nil) {
+        guard ready, let current = state ?? (try? engine?.state()) else {
+            monitoring = .inactive
+            return
+        }
+        if !current.enabled || !(current.binding?.matches(identity) ?? false) {
+            monitoring = .disabled
+        } else if authorization != .always {
+            monitoring = .awaitingPermission
+        } else if conditionPresent, eventsTask != nil {
+            monitoring = .registered
+        } else {
+            monitoring = .failed
+        }
+    }
+
+    private func nowMs() -> Int64 {
+        Int64((Date().timeIntervalSince1970 * 1000).rounded())
+    }
+}
+
+@MainActor
+private final class BeaconWakeLease {
+    var taskID: UIBackgroundTaskIdentifier = .invalid
+    var work: Task<Void, Never>?
+    var source = "foreground"
+    var ended = false
+
+    func end() {
+        guard !ended else { return }
+        ended = true
+        work?.cancel()
+        if taskID != .invalid {
+            UIApplication.shared.endBackgroundTask(taskID)
+            taskID = .invalid
+        }
+    }
+}
