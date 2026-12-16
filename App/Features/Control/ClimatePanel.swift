@@ -137,7 +137,7 @@ struct ClimatePanel: View {
 
     private var toolItems: [Tool] {
         [
-            Tool(id: "auto", label: "自动空调", icon: "fan", sensor: .airConditioner,
+            Tool(id: "auto", label: "自动空调", icon: "a.circle", sensor: .airConditioner,
                  action: draft.power(measured: measured)),
             Tool(id: "cabinClean", label: "座舱清洁", icon: "sparkles", sensor: .cabinClean,
                  action: measured[.cabinClean].map { .cabinClean(on: !$0, duration: duration) }),

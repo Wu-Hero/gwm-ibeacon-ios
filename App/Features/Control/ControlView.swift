@@ -75,7 +75,7 @@ private struct ControlPage: View {
                     }
                     .font(.footnote)
                     .frame(maxWidth: 740)
-                    .padding(.horizontal, 12).padding(.top, 2).padding(.bottom, 14)
+                    .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 14)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollIndicators(.automatic)
@@ -91,13 +91,16 @@ private struct ControlPage: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { ControlFailureNotice(model: model) }
-        .navigationTitle("车控")
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
         .task(id: model.imageRevision) {
             background = await model.artwork(.controlBackground, for: identity)
         }
     }
 
+    /// The glass cards show whatever sits behind them. Mirror the vehicle page: the
+    /// full-bleed image or the default canvas carries the same coloured wash, so the
+    /// material keeps its depth instead of flattening into a milky panel. Only a dark
+    /// scheme keeps a light scrim to hold text contrast on a bright photo.
     private var backgroundLayer: some View {
         ZStack {
             Color(uiColor: .systemGroupedBackground)
@@ -106,10 +109,12 @@ private struct ControlPage: View {
                     Image(uiImage: image).resizable().scaledToFill()
                         .frame(width: bounds.size.width, height: bounds.size.height)
                         .clipped()
-                        .overlay(Color.black.opacity(scheme == .dark ? 0.35 : 0.12))
+                        .overlay(scheme == .dark ? Color.black.opacity(0.15) : Color.clear)
                 }
                 .allowsHitTesting(false).privacySensitive()
             }
+            LinearGradient(colors: [.blue.opacity(0.12), .clear, .teal.opacity(0.12)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
         }
         .ignoresSafeArea()
     }
