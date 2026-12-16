@@ -131,9 +131,11 @@ final class ComfortExecutionTests: ServiceTestCase {
         try observe(#""backFrost":1"#)
         clock.advance(2)
         let restored = try observe(#""backFrost":0"#)
+        // The open front defrost shows its target, so a rear command must keep otherOn true.
+        XCTAssertFalse(allowed(.defrost(.rear, on: true, otherOn: false, duration: .ten), restored))
+        XCTAssertTrue(allowed(.defrost(.rear, on: true, otherOn: true, duration: .ten), restored))
         // The open defrost reservation no longer disables the control; the gate refuses the overlap.
-        XCTAssertTrue(allowed(.defrost(.rear, on: true, otherOn: false, duration: .ten), restored))
-        let overlap = try gate.reserve(bound(.defrost(.rear, on: true, otherOn: false, duration: .ten)),
+        let overlap = try gate.reserve(bound(.defrost(.rear, on: true, otherOn: true, duration: .ten)),
                                        in: ledger, clock: { time.now })
         XCTAssertEqual(overlap, .busy)
         guard case .cancelled = try gate.handoff(queued, in: ledger, clock: { time.now }) else {
