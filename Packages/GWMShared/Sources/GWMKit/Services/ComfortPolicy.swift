@@ -39,23 +39,25 @@ extension ComfortCommand {
         }
     }
 
+    /// Switch direction and dependencies follow what the controls show, including an
+    /// accepted or in-flight target. A conflicting resource is refused by the send gate
+    /// with a busy outcome instead of disabling the button.
     func allowed(in value: WidgetProjection?, at date: Date) -> Bool {
-        let now = date.gwmMilliseconds
-        guard blockingResources.allSatisfy({ (value?.comfortControls?[$0]?.deadlineMs ?? 0) <= now }) else {
-            return false
-        }
         let measured = VehicleActionPolicy.measuredComfort(in: value, at: date)
-        let airOn = measured[.airConditioner] == true
+        let shown = value?.presentedComfort(measured: measured) ?? measured
+        let airOn = shown[.airConditioner] == true
         guard !requiresAir || airOn else { return false }
         switch self {
         case let .airConditioner(action, _, _):
-            return measured[.airConditioner] == (action != .start)
-        case let .cabinClean(on, _): return measured[.cabinClean] == !on
-        case let .purifier(on, _): return measured[.purifier] == !on
-        case let .steeringHeat(on, _): return measured[.steeringHeat] == !on
+            // A set point needs a measured running air conditioner; it never starts one.
+            if action == .adjust { return measured[.airConditioner] == true }
+            return shown[.airConditioner] == (action != .start)
+        case let .cabinClean(on, _): return shown[.cabinClean] == !on
+        case let .purifier(on, _): return shown[.purifier] == !on
+        case let .steeringHeat(on, _): return shown[.steeringHeat] == !on
         case let .defrost(side, on, other, _):
             // The wire format always writes both sides. Never guess the untouched one.
-            return measured[side.otherSensor] == other && measured[side.sensor] == !on
+            return shown[side.otherSensor] == other && shown[side.sensor] == !on
         case .seat, .windows: return true
         }
     }

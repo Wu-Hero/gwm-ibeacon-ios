@@ -22,37 +22,36 @@ public enum VehicleActionPolicy {
         return .stopEngine
     }
 
+    /// Direction follows the state a control currently shows, including an accepted or
+    /// in-flight target. An operation already in flight does not hide its own direction.
     public static func hasDirection(for command: VehicleCommand, in value: WidgetProjection?, at date: Date) -> Bool {
         guard let value, value.identity.matches(value.identity) else { return false }
         switch command {
         case .openTrunk, .closeTrunk:
             return ProjectionBuilder.valid(value.trunkSampleAtMs, at: date.gwmMilliseconds)
-                && value.trunkOpen == (command == .closeTrunk)
+                && value.displayTrunkOpen() == (command == .closeTrunk)
         case .enableSentinel, .disableSentinel:
             return ProjectionBuilder.valid(value.sentinelSampleAtMs, at: date.gwmMilliseconds)
-                && value.sentinelOn == (command == .disableSentinel)
+                && value.displaySentinelOn() == (command == .disableSentinel)
         default: return false
         }
     }
 
-    /// A missing observation cannot tell us which way to toggle a resource. Explicit
-    /// manual targets can still be submitted under the current session and ledger.
+    /// Whether a command can be sent at all: identity, source allowlist, direction and
+    /// state dependencies. A resource that already has an unsettled operation stays
+    /// allowed here; the send gate answers that conflicting tap with a busy outcome so
+    /// buttons never grey out while a command is awaited.
     public static func allowed(_ command: VehicleCommand, in value: WidgetProjection?, at date: Date,
                                source: CommandLedgerEntry.Source = .app) -> Bool {
-        let now = date.gwmMilliseconds
         if let value, !value.identity.matches(value.identity) { return false }
         if source == .widget && !widgetCommands.contains(command) { return false }
-        func available(_ control: WidgetProjection.Control?) -> Bool {
-            guard let control, control.deadlineMs > now else { return true }
-            return ![.pending, .sending, .accepted, .unknown].contains(control.phase)
-        }
         switch command {
         case .lock, .unlock:
-            return available(value?.doorControl)
+            return true
         case .openTrunk, .closeTrunk:
-            return available(value?.trunkControl) && hasDirection(for: command, in: value, at: date)
+            return hasDirection(for: command, in: value, at: date)
         case .enableSentinel, .disableSentinel:
-            return available(value?.sentinelControl) && hasDirection(for: command, in: value, at: date)
+            return hasDirection(for: command, in: value, at: date)
         case let .comfort(action):
             return action.allowed(in: value, at: date)
         case .startEngine, .stopEngine:

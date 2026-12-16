@@ -159,7 +159,7 @@ extension VehicleRuntime {
             else if value.sampleAtMs == nil { availability = .noData }
             else { availability = value.stale ? .stale : .ready }
             let actions = VehicleActionPolicy.widgetCommands.compactMap { command -> WidgetAction? in
-                guard canControl, VehicleActionPolicy.allowed(command, in: state.observed, at: now, source: .widget)
+                guard canControl, VehicleActionPolicy.allowed(command, in: value, at: now, source: .widget)
                 else { return nil }
                 let id = UUID()
                 return WidgetAction(command: command, binding: VehicleActionPolicy.card(command, id: id, in: state), id: id)

@@ -138,7 +138,7 @@ private struct ControlPage: View {
 
     private func scenes(_ projection: WidgetProjection?) -> some View {
         let engine = model.engineCommand
-        let sentinel = model.direction(ControlRequest.sentinel(screen.projection))
+        let sentinel = model.direction(ControlRequest.sentinel(projection))
         let shownSentinel = projection?.displaySentinelOn()
         let layout = size >= .xxLarge ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
         return layout {
@@ -173,7 +173,7 @@ private struct ControlPage: View {
             .gwmGlass(radius: 16)
         }
         .buttonStyle(ControlPressStyle())
-        .disabled(!(request.map { model.allowed($0) } ?? model.canRefreshDirection))
+        .disabled(!(request.map { model.enabled($0) } ?? model.canRefreshDirection))
         .accessibilityIdentifier(engine ? "engine.toggle" : "sentinel.toggle")
         .accessibilityLabel(title)
         .accessibilityValue(value)

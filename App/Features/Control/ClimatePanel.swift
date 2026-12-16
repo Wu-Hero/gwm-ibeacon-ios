@@ -10,6 +10,8 @@ struct ComfortControls {
     /// Measured readings with any accepted or in-flight target applied.
     let measured: VehicleComfort
 
+    /// Draft and toggle checks keep the single-flight send guard; an accepted command that
+    /// waits for its readback still counts as operable.
     func allowed(_ action: ComfortCommand) -> Bool {
         model.allowed(.init(command: .comfort(action), identity: identity))
     }

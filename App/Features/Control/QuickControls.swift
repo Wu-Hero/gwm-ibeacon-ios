@@ -36,7 +36,7 @@ struct QuickControls: View {
         let projection = model.presented(screen.projection)
         let locked = projection?.displayLocked()
         let trunkOpen = projection?.displayTrunkOpen()
-        let trunk = model.direction(ControlRequest.trunk(screen.projection))
+        let trunk = model.direction(ControlRequest.trunk(projection))
         let lockState = VehicleFlagStyle.lock(locked).accessibilityLabel
         let count = size.isAccessibilitySize ? 1 : (size >= .xxLarge ? 2 : 4)
         VStack(spacing: 8) {
@@ -74,6 +74,6 @@ struct QuickControls: View {
         .accessibilityLabel(command?.title ?? "刷新后备箱状态")
         .accessibilityValue(value)
         .accessibilityHint(command == nil ? "仅刷新，操作需再次点按" : "")
-        .disabled(!(request.map { model.allowed($0) } ?? model.canRefreshDirection))
+        .disabled(!(request.map { model.enabled($0) } ?? model.canRefreshDirection))
     }
 }

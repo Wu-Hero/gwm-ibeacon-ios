@@ -44,7 +44,10 @@ final class ManualControlTests: ServiceTestCase {
         XCTAssertEqual(first.status, .accepted)
         let current = try await runtime.observations.current()
         XCTAssertNil(current.projection?.sampleAtMs)
-        XCTAssertFalse(VehicleActionPolicy.allowed(.comfort(.windows(.closeLeftFront)), in: current.projection, at: time.now))
+        // The pair is still open: the button stays enabled and the send gate refuses the overlap.
+        XCTAssertTrue(VehicleActionPolicy.allowed(.comfort(.windows(.closeLeftFront)), in: current.projection, at: time.now))
+        let busy = try await runtime.perform(.comfort(.windows(.closeLeftFront)), for: owner)
+        XCTAssertEqual(busy.status, .busy)
         let sent = await mock.count()
         XCTAssertEqual(sent, 1)
     }

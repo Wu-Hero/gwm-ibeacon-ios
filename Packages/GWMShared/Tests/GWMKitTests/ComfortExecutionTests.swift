@@ -131,7 +131,11 @@ final class ComfortExecutionTests: ServiceTestCase {
         try observe(#""backFrost":1"#)
         clock.advance(2)
         let restored = try observe(#""backFrost":0"#)
-        XCTAssertFalse(allowed(.defrost(.rear, on: true, otherOn: false, duration: .ten), restored))
+        // The open defrost reservation no longer disables the control; the gate refuses the overlap.
+        XCTAssertTrue(allowed(.defrost(.rear, on: true, otherOn: false, duration: .ten), restored))
+        let overlap = try gate.reserve(bound(.defrost(.rear, on: true, otherOn: false, duration: .ten)),
+                                       in: ledger, clock: { time.now })
+        XCTAssertEqual(overlap, .busy)
         guard case .cancelled = try gate.handoff(queued, in: ledger, clock: { time.now }) else {
             return XCTFail("Defrost must preserve the other side observed at the tap")
         }
@@ -151,7 +155,10 @@ final class ComfortExecutionTests: ServiceTestCase {
         XCTAssertEqual([first.status, second.status, third.status], [.accepted, .busy, .accepted])
         let sameTime = try observe(#""mainDriverSeatHeatSts":3"#)
         XCTAssertEqual(sameTime.comfort?[.leftFront, .heat], .off)
-        XCTAssertFalse(allowed(vent, sameTime))
+        // The seat stays enabled while the heat command is open; the gate refuses a second send.
+        XCTAssertTrue(allowed(vent, sameTime))
+        let blocked = try await executor.execute(bound(vent))
+        XCTAssertEqual(blocked.status, .busy)
         clock.advance(1)
         let partial = try observe(#""mainDriverSeatHeatSts":2,"rbSeatVentSts":2"#)
         XCTAssertEqual(partial.comfortControls?[.leftFrontSeat]?.phase, .accepted)
@@ -177,8 +184,8 @@ final class ComfortExecutionTests: ServiceTestCase {
         clock.advance(1)
         let left = try observe(#""lfWinPosnSts":2"#)
         XCTAssertNil(left.windowsClosed)
-        XCTAssertFalse(allowed(.windows(.closeLeftFront), left))
-        XCTAssertFalse(allowed(.windows(.closeRightBack), left))
+        XCTAssertTrue(allowed(.windows(.closeLeftFront), left))
+        XCTAssertTrue(allowed(.windows(.closeRightBack), left))
         XCTAssertTrue(allowed(.seat(.rightFront, mode: .heat, level: .low, duration: .ten), left))
         clock.advance(1)
         let right = try observe(#""rbWinPosnSts":2"#)

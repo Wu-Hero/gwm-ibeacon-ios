@@ -9,12 +9,14 @@ struct ControlRequest: Equatable {
     let command: VehicleCommand
     let identity: ProjectionIdentity
 
+    /// Direction follows what the button currently shows, including an accepted or
+    /// in-flight target.
     static func trunk(_ projection: WidgetProjection?) -> VehicleCommand? {
-        projection?.trunkOpen.map { $0 ? .closeTrunk : .openTrunk }
+        projection?.displayTrunkOpen().map { $0 ? .closeTrunk : .openTrunk }
     }
 
     static func sentinel(_ projection: WidgetProjection?) -> VehicleCommand? {
-        projection?.sentinelOn.map { $0 ? .disableSentinel : .enableSentinel }
+        projection?.displaySentinelOn().map { $0 ? .disableSentinel : .enableSentinel }
     }
 
     func message(for outcome: CommandOutcome) -> String? {

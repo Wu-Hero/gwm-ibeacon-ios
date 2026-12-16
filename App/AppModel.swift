@@ -466,10 +466,18 @@ final class AppModel {
     }
 
     func direction(_ command: VehicleCommand?) -> VehicleCommand? {
-        guard let command, VehicleActionPolicy.hasDirection(for: command, in: screen?.projection, at: now()) else {
+        guard let command,
+              VehicleActionPolicy.hasDirection(for: command, in: presented(screen?.projection), at: now()) else {
             return nil
         }
         return command
+    }
+
+    /// Whether a button may be pressed at all: capability, identity, direction and state
+    /// dependencies. An operation already in flight no longer greys a button; the send
+    /// gate answers a conflicting tap with its short busy notice instead.
+    func enabled(_ request: ControlRequest) -> Bool {
+        eligible(request)
     }
 
     func allowed(_ request: ControlRequest) -> Bool {

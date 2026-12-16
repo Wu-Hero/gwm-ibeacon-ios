@@ -464,7 +464,7 @@ final class ScreenTests: XCTestCase {
         target.receiptAtMs = stamp
         target.deadlineMs = stamp + 60_000
         ledger.entries = [target]
-        try await render("target", expected: explicit + [.closeTrunk], dark: true)
+        try await render("target", expected: explicit + [.closeTrunk, .enableSentinel], dark: true)
         XCTAssertEqual(model.screen?.projection?.sentinelControl?.optimisticValue, false)
         XCTAssertEqual(stub.commands, 0)
         XCTAssertEqual(stub.manualReads, 0)
