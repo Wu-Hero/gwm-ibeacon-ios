@@ -189,6 +189,11 @@ public struct VehicleService: Sendable {
         )
         if let failure = result.failure { throw failure }
     }
+    /// Records the ledger's confirmation deadline for a beacon operation, when it exists.
+    func beaconConfirmDueAtMs(identity: ProjectionIdentity, entryID: String) -> Int64? {
+        guard let ledger = try? reconciler.ledger.load(), ledger.identity == identity else { return nil }
+        return ledger.entries.first { $0.id == entryID }?.confirmDueAtMs
+    }
 
     /// A real timeline may use an existing query authorization. Never renew or prepare control access here.
     func refreshTimelineIfNeeded(deadlineMs: Int64) async throws {

@@ -38,8 +38,17 @@ enum BeaconText {
         case "busy": "资源占用，未发送"
         case "cancelled": "未发送"
         case "lockPending": "闭锁待补发"
+        case "unlockPending": "解锁待补发"
+        case "lockDeferredRead": "核对在途操作"
         case "lockDeferredResolved": "补发闭锁完成"
-        case "lockDeferredDropped": "补发闭锁已放弃"
+        case "lockDeferredDropped": "补发动作已放弃"
+        case "pendingReplayed": "补发待执行动作"
+        case "pendingExpired": "待执行动作已过期"
+        case "pendingDropped": "待执行动作已放弃"
+        case "confirmRead": "已核对车况"
+        case "confirmReadFailed": "车况确认失败"
+        case "flap": "边界抖动已忽略"
+        case "streamAdopted": "已校准边界基线"
         case "deadline": "超时"
         default: raw
         }
@@ -127,8 +136,11 @@ struct BeaconSettingsView: View {
                     LabeledContent("最近边界", value: "暂无")
                 }
                 LabeledContent("最近结果", value: beacon.lastOutcome.map(BeaconText.outcome) ?? "暂无")
-                if let pending = beacon.deferredLock {
-                    LabeledContent("待执行闭锁", value: VehicleText.time(pending.createdAtMs))
+                if let pending = beacon.pendingAction {
+                    LabeledContent(
+                        pending.direction == .exit ? "待执行闭锁" : "待执行解锁",
+                        value: VehicleText.time(pending.createdAtMs)
+                    )
                 }
                 if let message = beacon.message {
                     AccountErrorLabel(message: message)

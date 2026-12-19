@@ -28,7 +28,7 @@ final class BeaconAutomationController {
     private(set) var monitoring: BeaconMonitoring = .inactive
     private(set) var lastBoundary: BeaconBoundarySummary?
     private(set) var lastOutcome: String?
-    private(set) var deferredLock: BeaconDeferredLock?
+    private(set) var pendingAction: BeaconPendingAction?
     private(set) var identity: ProjectionIdentity?
     private(set) var canControl = false
     private(set) var conditionPresent = false
@@ -40,7 +40,11 @@ final class BeaconAutomationController {
     @ObservationIgnored private var prepared = false
     @ObservationIgnored private var preparing = false
     @ObservationIgnored private var requestingPermission = false
-    @ObservationIgnored private var deferredLockAttempted = false
+    @ObservationIgnored private var pendingAttemptAtMs: Int64 = 0
+    @ObservationIgnored private var adoptFirstEvent = false
+    @ObservationIgnored private var pendingConditionAdopt = false
+    @ObservationIgnored private var lastForegroundAtMs: Int64 = 0
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
     @ObservationIgnored private var session: CLServiceSession?
     @ObservationIgnored private var sessionDiagnosticsTask: Task<Void, Never>?
     @ObservationIgnored private var sessionToken: UUID?
@@ -63,6 +67,17 @@ final class BeaconAutomationController {
     func bootstrap() {
         guard !didBootstrap else { return }
         didBootstrap = true
+        // A background launch by Core Location may run while protected data is unavailable.
+        // Retry preparation and pending-action replay as soon as the device unlocks.
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.engine == nil || !self.ready { await self.prepareIfNeeded() }
+                await self.sync()
+            }
+        }
         Task { @MainActor [weak self] in
             await self?.prepareIfNeeded()
             await self?.sync()
@@ -72,13 +87,21 @@ final class BeaconAutomationController {
     /// Account, vehicle or scene changes call this. Identity mismatches revoke authority.
     func reconcile(identity: ProjectionIdentity?, canControl: Bool) {
         self.canControl = canControl
+        noteForegroundIfActive()
         Task { @MainActor [weak self] in
             await self?.sync()
         }
     }
 
     func refreshAll() async {
+        noteForegroundIfActive()
         await sync()
+    }
+
+    private func noteForegroundIfActive() {
+        if UIApplication.shared.applicationState != .background {
+            lastForegroundAtMs = nowMs()
+        }
     }
 
     /// Saves the user-maintained beacon identity for the current account and vehicle.
@@ -103,8 +126,12 @@ final class BeaconAutomationController {
             return "无法保存绑定，请确认当前账号与车辆。"
         }
         identity = current
-        if let oldIdentifier, oldIdentifier != beacon.identifier, conditionPresent {
-            await removeCondition()
+        if let oldIdentifier, oldIdentifier != beacon.identifier {
+            // Rebinding swaps the monitored condition: stop the old event loop first so a
+            // stale stream cannot deliver events for the replaced condition.
+            stopEvents()
+            if conditionPresent { await removeCondition() }
+            pendingConditionAdopt = true
         }
         refreshState()
         await reconcileMonitor(probe: true)
@@ -185,7 +212,7 @@ final class BeaconAutomationController {
             ready = true
             message = nil
             identity = try engine.currentIdentity()
-            apply(state: try engine.state())
+            apply(state: try engine.stateRepairingCorruption())
         } catch let failure as BootstrapFailure {
             message = failure.errorDescription
             ready = false
@@ -213,7 +240,7 @@ final class BeaconAutomationController {
             return
         }
         await reconcileMonitor(probe: false)
-        await runDeferredLockIfDue()
+        await runPendingActionIfDue()
         refreshState()
     }
 
@@ -245,14 +272,14 @@ final class BeaconAutomationController {
         if plan.stopEvents {
             stopEvents()
         }
-        if plan.startEvents {
-            startEvents()
-        }
-        updateMonitoring(state: state)
         if probe, state.enabled, matches, authorization == .always, conditionPresent,
            let binding = state.binding, binding.matches(identity) {
             await probeInitial(binding: binding)
         }
+        if plan.startEvents {
+            startEvents()
+        }
+        updateMonitoring(state: state)
     }
 
     private func createSession() {
@@ -347,6 +374,7 @@ final class BeaconAutomationController {
             let condition = CLMonitor.BeaconIdentityCondition(uuid: uuid, major: major, minor: minor)
             await monitor.add(condition, identifier: identifier)
             engine.trace("conditionAdded", source: "foreground")
+            pendingConditionAdopt = true
         } else {
             engine.trace("conditionPresent", source: "foreground")
         }
@@ -372,6 +400,17 @@ final class BeaconAutomationController {
 
     private func startEvents() {
         guard eventsTask == nil, eventsRetryTask == nil else { return }
+        // A stream started by a user-visible launch, by adding a condition, or by a
+        // rebuilt stream re-reports its current state as a baseline, never as a crossing.
+        // Only a background location launch keeps normal boundary semantics on its first event.
+        let userVisible = UIApplication.shared.applicationState != .background
+            || nowMs() - lastForegroundAtMs <= 15_000
+        if pendingConditionAdopt || userVisible {
+            adoptFirstEvent = true
+        } else {
+            adoptFirstEvent = false
+        }
+        pendingConditionAdopt = false
         let token = UUID()
         eventsToken = token
         eventsTask = Task { @MainActor [weak self] in
@@ -420,6 +459,9 @@ final class BeaconAutomationController {
             try? await Task.sleep(for: .milliseconds(Int(delay)))
             guard let self, !Task.isCancelled else { return }
             self.eventsRetryTask = nil
+            // A rebuilt stream re-reports the current state; treat its first event as a
+            // baseline exactly like a newly added condition, never as a crossing.
+            self.pendingConditionAdopt = true
             await self.reconcileMonitor(probe: false)
             self.refreshState()
         }
@@ -431,6 +473,8 @@ final class BeaconAutomationController {
         eventsTask = nil
         cancelEventsRetry()
         monitor = nil
+        adoptFirstEvent = false
+        pendingConditionAdopt = false
     }
 
     /// A deliberate user toggle always starts the stream fresh, without waiting out a backoff.
@@ -474,15 +518,20 @@ final class BeaconAutomationController {
         let source = value == .inside ? "enter" : "exit"
         recordEventFlags(event, source: source)
         let eventDateMs = Int64((event.date.timeIntervalSince1970 * 1000).rounded())
+        var adoptOnly = false
+        if value != .unknown, adoptFirstEvent {
+            adoptOnly = true
+            adoptFirstEvent = false
+        }
         do {
             let claim = try engine.claim(
-                presence: value, eventDateMs: eventDateMs, receivedAtMs: nowMs()
+                presence: value, eventDateMs: eventDateMs, receivedAtMs: nowMs(), adoptOnly: adoptOnly
             )
             switch claim {
             case let .ignored(reason):
                 engine.trace(reason.rawValue, source: source)
             case .adopted:
-                engine.trace("adopted", source: source)
+                engine.trace(adoptOnly ? "streamAdopted" : "adopted", source: source)
             case let .blocked(reason):
                 engine.trace(reason.rawValue, source: source)
             case let .dispatch(boundary):
@@ -551,6 +600,10 @@ final class BeaconAutomationController {
         } catch let failure as BootstrapFailure {
             if failure == .protectedData {
                 engine.trace("protectedData", source: boundary.direction.rawValue)
+                engine.trace(
+                    engine.probeStorageRead() ? "accessProbeOK" : "accessProbeDenied",
+                    source: boundary.direction.rawValue
+                )
             } else {
                 engine.trace("cancelled", source: boundary.direction.rawValue)
             }
@@ -559,17 +612,17 @@ final class BeaconAutomationController {
         }
     }
 
-    private func runDeferredLockIfDue() async {
-        guard !deferredLockAttempted, let engine,
-              let state = try? engine.state(), state.deferredLock != nil else { return }
-        deferredLockAttempted = true
-        await runWithLease(name: "gwm.beacon.lock", source: "reconcile") { deadlineMs in
-            await self.performDeferredLock(deadlineMs: deadlineMs)
+    private func runPendingActionIfDue() async {
+        guard let engine, let state = try? engine.state(), state.pendingAction != nil else { return }
+        if nowMs() - pendingAttemptAtMs < 5_000 { return }
+        pendingAttemptAtMs = nowMs()
+        await runWithLease(name: "gwm.beacon.pending", source: "reconcile") { deadlineMs in
+            await self.performPendingAction(deadlineMs: deadlineMs)
         }
         refreshState()
     }
 
-    private func performDeferredLock(deadlineMs: Int64) async {
+    private func performPendingAction(deadlineMs: Int64) async {
         guard let engine else { return }
         do {
             let access = try await AppBootstrap.application(
@@ -579,8 +632,9 @@ final class BeaconAutomationController {
                 engine.trace("noSession", source: "reconcile")
                 return
             }
-            if let result = await engine.runDeferredLockIfDue(
-                runtime: runtime, started: Date(), deadlineMs: deadlineMs
+            let presence = await currentPresence()
+            if let result = await engine.runPendingActionIfDue(
+                runtime: runtime, started: Date(), deadlineMs: deadlineMs, currentPresence: presence
             ) {
                 lastOutcome = result.rawValue
             }
@@ -593,6 +647,13 @@ final class BeaconAutomationController {
         } catch {
             engine.trace("cancelled", source: "reconcile")
         }
+    }
+
+    private func currentPresence() async -> BeaconPresence? {
+        guard let binding = (try? engine?.state())?.binding else { return nil }
+        let monitor = await ensureMonitor()
+        guard let record = await monitor.record(for: binding.beacon.identifier) else { return nil }
+        return presence(from: record.lastEvent.state)
     }
 
     /// One background task lease with a software deadline derived from the real OS allowance.
@@ -625,14 +686,13 @@ final class BeaconAutomationController {
             await body(deadlineMs)
         }
         lease.work = work
-        let timer = Task { @MainActor in
+        lease.timer = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(window))
             guard !Task.isCancelled else { return }
             lease.work?.cancel()
             engine.trace("deadline", source: source)
         }
         _ = await work.value
-        timer.cancel()
         lease.end()
     }
 
@@ -653,7 +713,7 @@ final class BeaconAutomationController {
         enabled = state.enabled
         if !state.enabled { lastOutcome = nil }
         binding = state.binding
-        deferredLock = state.deferredLock
+        pendingAction = state.pendingAction
         if let adopted = state.boundary.adopted, adopted != .unknown,
            let date = state.boundary.lastEventDateMs {
             lastBoundary = BeaconBoundarySummary(presence: adopted, dateMs: date)
@@ -688,6 +748,7 @@ final class BeaconAutomationController {
 private final class BeaconWakeLease {
     var taskID: UIBackgroundTaskIdentifier = .invalid
     var work: Task<Void, Never>?
+    var timer: Task<Void, Never>?
     var source = "foreground"
     var ended = false
 
@@ -695,6 +756,7 @@ private final class BeaconWakeLease {
         guard !ended else { return }
         ended = true
         work?.cancel()
+        timer?.cancel()
         if taskID != .invalid {
             UIApplication.shared.endBackgroundTask(taskID)
             taskID = .invalid

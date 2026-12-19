@@ -205,4 +205,10 @@ extension VehicleRuntime {
         guard role == .app, canControl else { throw VehicleServiceFailure.vehicleRequired }
         try await service.confirmBeaconReadback(for: identity, deadlineMs: deadlineMs)
     }
+
+    /// Ledger confirmation deadline for a just-accepted beacon operation (nil when already settled/absent).
+    public func beaconConfirmDueAtMs(identity: ProjectionIdentity, entryID: String) -> Int64? {
+        guard role == .app else { return nil }
+        return service.beaconConfirmDueAtMs(identity: identity, entryID: entryID)
+    }
 }

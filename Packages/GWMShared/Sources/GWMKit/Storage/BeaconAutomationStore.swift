@@ -21,6 +21,8 @@ public struct BeaconAutomationState: Codable, Sendable, Equatable {
     public var boundary: BeaconBoundaryState
     public var unlockActionTimesMs: [Int64]
     public var deferredLock: BeaconDeferredLock?
+    /// Generalized replacement for `deferredLock` (both directions). Kept optional for v1 compatibility.
+    public var pendingAction: BeaconPendingAction?
 
     public init(
         schemaVersion: Int = BeaconAutomationState.currentSchemaVersion,
@@ -28,7 +30,8 @@ public struct BeaconAutomationState: Codable, Sendable, Equatable {
         binding: BeaconBinding? = nil,
         boundary: BeaconBoundaryState = BeaconBoundaryState(),
         unlockActionTimesMs: [Int64] = [],
-        deferredLock: BeaconDeferredLock? = nil
+        deferredLock: BeaconDeferredLock? = nil,
+        pendingAction: BeaconPendingAction? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.enabled = enabled
@@ -36,10 +39,11 @@ public struct BeaconAutomationState: Codable, Sendable, Equatable {
         self.boundary = boundary
         self.unlockActionTimesMs = unlockActionTimesMs
         self.deferredLock = deferredLock
+        self.pendingAction = pendingAction
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, enabled, binding, boundary, unlockActionTimesMs, deferredLock
+        case schemaVersion, enabled, binding, boundary, unlockActionTimesMs, deferredLock, pendingAction
     }
 
     public init(from decoder: Decoder) throws {
@@ -54,6 +58,32 @@ public struct BeaconAutomationState: Codable, Sendable, Equatable {
         boundary = try values.decodeIfPresent(BeaconBoundaryState.self, forKey: .boundary) ?? BeaconBoundaryState()
         unlockActionTimesMs = try values.decodeIfPresent([Int64].self, forKey: .unlockActionTimesMs) ?? []
         deferredLock = try values.decodeIfPresent(BeaconDeferredLock.self, forKey: .deferredLock)
+        pendingAction = try values.decodeIfPresent(BeaconPendingAction.self, forKey: .pendingAction)
+    }
+
+    /// Folds the legacy exit-only deferred lock into the generalized pending action on read.
+    /// The derived eventID is deterministic so CAS operations across loads still match
+    /// when the legacy file has not been rewritten yet.
+    public mutating func normalizeLegacyPending() {
+        if pendingAction == nil, let legacy = deferredLock {
+            let half = String(format: "%016llx", UInt64(bitPattern: legacy.createdAtMs))
+            let hex = half + half
+            let first = hex.prefix(8)
+            let rest1 = hex.dropFirst(8)
+            let second = rest1.prefix(4)
+            let rest2 = rest1.dropFirst(4)
+            let third = rest2.prefix(4)
+            let rest3 = rest2.dropFirst(4)
+            let fourth = rest3.prefix(4)
+            let fifth = rest3.dropFirst(4)
+            let id = UUID(uuidString: "\(first)-\(second)-\(third)-\(fourth)-\(fifth)") ?? UUID()
+            pendingAction = BeaconPendingAction(
+                eventID: id, direction: .exit, owner: legacy.owner,
+                eventDateMs: legacy.createdAtMs, createdAtMs: legacy.createdAtMs,
+                phase: .pending
+            )
+        }
+        deferredLock = nil
     }
 }
 
@@ -73,7 +103,8 @@ public struct BeaconAutomationStore: Sendable {
     func loadResult() throws -> LoadResult {
         try db.transaction { files in
             do {
-                let state = try files.load(BeaconAutomationState.self, from: Self.fileName) ?? BeaconAutomationState()
+                var state = try files.load(BeaconAutomationState.self, from: Self.fileName) ?? BeaconAutomationState()
+                state.normalizeLegacyPending()
                 return LoadResult(state: state, corrupted: false)
             } catch StorageError.corruptedFile {
                 // Fail closed to the disabled baseline. The command ledger is never touched here.
@@ -98,7 +129,8 @@ public struct BeaconAutomationStore: Sendable {
             let session = try files.session()
             let loaded: LoadResult
             do {
-                let state = try files.load(BeaconAutomationState.self, from: Self.fileName) ?? BeaconAutomationState()
+                var state = try files.load(BeaconAutomationState.self, from: Self.fileName) ?? BeaconAutomationState()
+                state.normalizeLegacyPending()
                 loaded = LoadResult(state: state, corrupted: false)
             } catch StorageError.corruptedFile {
                 loaded = LoadResult(state: BeaconAutomationState(), corrupted: true)

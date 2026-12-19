@@ -155,17 +155,24 @@ public struct BeaconBoundaryState: Codable, Sendable, Equatable {
     public var lastEventDateMs: Int64?
     public var lastEventPresence: BeaconPresence?
     public var conflict: Bool
+    /// Event time of the last *dispatched* boundary. Suppressed flaps and duplicates never move it.
+    public var lastBoundaryEventDateMs: Int64?
+    public var lastBoundaryPresence: BeaconPresence?
 
     public init(
         adopted: BeaconPresence? = nil,
         lastEventDateMs: Int64? = nil,
         lastEventPresence: BeaconPresence? = nil,
-        conflict: Bool = false
+        conflict: Bool = false,
+        lastBoundaryEventDateMs: Int64? = nil,
+        lastBoundaryPresence: BeaconPresence? = nil
     ) {
         self.adopted = adopted
         self.lastEventDateMs = lastEventDateMs
         self.lastEventPresence = lastEventPresence
         self.conflict = conflict
+        self.lastBoundaryEventDateMs = lastBoundaryEventDateMs
+        self.lastBoundaryPresence = lastBoundaryPresence
     }
 }
 
@@ -176,6 +183,84 @@ public enum BeaconIgnoreReason: String, Codable, Sendable, Equatable {
     case duplicate
     case conflict
     case clockRollback
+    /// An enter that follows an exit too closely to be a real return (RF edge flapping).
+    case flap
+}
+
+/// A boundary that was claimed but whose command has not provably been sent yet.
+/// Persisted so a locked device / unavailable background budget never loses the action.
+public struct BeaconPendingAction: Codable, Sendable, Equatable {
+    public enum Phase: String, Codable, Sendable {
+        case pending
+        case sending
+    }
+
+    public var eventID: UUID
+    public var direction: BeaconDirection
+    public var owner: ProjectionIdentity
+    public var eventDateMs: Int64
+    public var createdAtMs: Int64
+    public var phase: Phase
+
+    public init(
+        eventID: UUID, direction: BeaconDirection, owner: ProjectionIdentity,
+        eventDateMs: Int64, createdAtMs: Int64, phase: Phase = .pending
+    ) {
+        self.eventID = eventID
+        self.direction = direction
+        self.owner = owner
+        self.eventDateMs = eventDateMs
+        self.createdAtMs = createdAtMs
+        self.phase = phase
+    }
+}
+
+/// Pure decision table for replaying one pending action.
+public enum BeaconPendingPolicy {
+    public static let lockLifetimeMs: Int64 = 10 * 60 * 1000
+    public static let unlockLifetimeMs: Int64 = 2 * 60 * 1000
+    /// A `sending` record older than request timeout (8 s) + confirm delay (3 s) has an unknown outcome.
+    public static let ambiguousMarginMs: Int64 = 11_000
+    /// A pending record created "in the future" beyond this tolerance means the wall clock rolled back.
+    public static let clockRollbackToleranceMs: Int64 = 2_000
+
+    public static func lifetimeMs(for direction: BeaconDirection) -> Int64 {
+        direction == .exit ? lockLifetimeMs : unlockLifetimeMs
+    }
+
+    public enum Reason: String, Sendable, Equatable {
+        case expired
+        case ambiguous
+        case ownerMismatch
+        case presenceMismatch
+    }
+
+    public enum Decision: Sendable, Equatable {
+        case replay
+        case wait
+        case drop(Reason)
+    }
+
+    /// `expectedPresence == nil` means the current CLMonitor presence is unknown; never send blind.
+    public static func decide(
+        _ pending: BeaconPendingAction,
+        nowMs: Int64,
+        ownerMatches: Bool,
+        expectedPresence: BeaconPresence?
+    ) -> Decision {
+        guard ownerMatches else { return .drop(.ownerMismatch) }
+        let age = nowMs - pending.createdAtMs
+        guard age >= -clockRollbackToleranceMs, age <= lifetimeMs(for: pending.direction) else {
+            return .drop(.expired)
+        }
+        if pending.phase == .sending {
+            return age > ambiguousMarginMs ? .drop(.ambiguous) : .wait
+        }
+        let wanted: BeaconPresence = pending.direction == .enter ? .inside : .outside
+        guard let expectedPresence else { return .wait }
+        guard expectedPresence == wanted else { return .drop(.presenceMismatch) }
+        return .replay
+    }
 }
 
 public enum BeaconBoundaryOutcome: Sendable, Equatable {
@@ -187,12 +272,17 @@ public enum BeaconBoundaryOutcome: Sendable, Equatable {
 /// Pure boundary state machine shared by the foreground probe and the background wake path.
 public enum BeaconBoundaryPolicy {
     public static let clockSkewToleranceMs: Int64 = 2_000
+    /// An enter observed less than this after the last dispatched exit is treated as RF flapping.
+    /// Set to 0 to disable the gate.
+    public static let minOutsideDwellMs: Int64 = 15_000
 
     public static func observe(
         _ state: inout BeaconBoundaryState,
         presence: BeaconPresence,
         eventDateMs: Int64,
-        receivedAtMs: Int64
+        receivedAtMs: Int64,
+        adoptOnly: Bool = false,
+        minOutsideDwellMs: Int64 = BeaconBoundaryPolicy.minOutsideDwellMs
     ) -> BeaconBoundaryOutcome {
         if let last = state.lastEventDateMs, receivedAtMs + clockSkewToleranceMs < last {
             // The wall clock moved backwards. Rebase without acting so the feature is not muted forever.
@@ -212,19 +302,38 @@ public enum BeaconBoundaryPolicy {
                     state.conflict = true
                     return .ignored(.conflict)
                 }
+                if adoptOnly, state.adopted != presence {
+                    state.adopted = presence
+                    return .adopted(presence)
+                }
                 return .ignored(.duplicate)
             }
         }
         state.lastEventDateMs = eventDateMs
         state.lastEventPresence = presence
         state.conflict = false
-        guard let adopted = state.adopted else {
+        if adoptOnly {
+            // First event of a stream that was started by a user-visible launch or a new condition:
+            // calibrate the baseline only. A stale adopted value must never synthesize a boundary.
             state.adopted = presence
-            if presence == .outside { return .boundary(.exit) }
-            return .adopted(.inside)
+            return .adopted(presence)
+        }
+        guard let adopted = state.adopted else {
+            // First-ever observation only establishes the baseline for both directions.
+            state.adopted = presence
+            return .adopted(presence)
         }
         guard adopted != presence else { return .ignored(.duplicate) }
+        if presence == .inside, let lastBoundary = state.lastBoundaryEventDateMs,
+           state.lastBoundaryPresence == .outside,
+           eventDateMs - lastBoundary < minOutsideDwellMs {
+            // An enter right after a dispatched exit is RF flapping at the range edge, not a return.
+            state.adopted = presence
+            return .ignored(.flap)
+        }
         state.adopted = presence
+        state.lastBoundaryEventDateMs = eventDateMs
+        state.lastBoundaryPresence = presence
         return .boundary(presence == .inside ? .enter : .exit)
     }
 }

@@ -150,10 +150,13 @@ private extension DiagnosticEvent {
                 "persistenceUnavailable", "servicesSessionRequired", "insufficientlyInUse",
                 "authorizationDenied", "alwaysAuthorizationDenied", "authorizationRestricted",
                 "authorizationDeniedGlobally", "authorizationRequestInProgress", "adopted",
-                "boundary", "duplicate", "stale", "conflict", "invalidDate", "unknownState",
-                "clockRollback", "wake", "accepted", "rejected", "unknown", "busy", "cancelled",
-                "noSession", "identityChanged", "protectedData", "unlockBrake", "lockPending",
+                "streamAdopted", "boundary", "duplicate", "stale", "conflict", "invalidDate", "unknownState",
+                "clockRollback", "flap", "wake", "accepted", "rejected", "unknown", "busy", "cancelled",
+                "noSession", "identityChanged", "protectedData", "accessProbeOK", "accessProbeDenied",
+                "unlockBrake", "lockPending", "unlockPending",
                 "lockDeferredRead", "lockDeferredResolved", "lockDeferredDropped",
+                "pendingReplayed", "pendingExpired", "pendingDropped", "pendingBusy",
+                "confirmRead", "confirmReadFailed", "confirmSkipped",
                 "budgetUnavailable", "deadline", "osExpired", "permission", "disabled", "corrupted",
                 "monitorFailed"
             ]
