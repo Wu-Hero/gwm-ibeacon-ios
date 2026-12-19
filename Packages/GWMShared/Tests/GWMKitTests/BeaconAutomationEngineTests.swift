@@ -192,9 +192,9 @@ final class BeaconAutomationEngineTests: ServiceTestCase {
             return (200, #"{"code":"000000"}"#)
         }
         let rt = try await runtime(mock)
-        // Tight budget: after the accepted lock there is no room for the confirmation read,
-        // so the readback below stays the only status GET.
-        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t2 + 12_000)
+        // Tight budget: the confirmation due time (receipt + 3 s, +2 s margin) exceeds the
+        // deadline, so the readback below stays the only status GET.
+        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t2 + 4_500)
         XCTAssertEqual(outcome, .accepted)
         let gets = await mock.count("getLastStatus")
         let sends = await mock.count("sendCmd")
@@ -379,8 +379,9 @@ final class BeaconAutomationEngineTests: ServiceTestCase {
         XCTAssertEqual(pending?.eventDateMs, t1)
         let mock = MockTransport { _ in (200, #"{"code":"000000"}"#) }
         let rt = try await runtime(mock)
-        // Tight budget: the accepted unlock has no room for a confirmation read.
-        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t1 + 12_000)
+        // Tight budget: the accepted unlock has no room for a confirmation read
+        // (receipt + 3 s due, +2 s margin, exceeds the 4 s deadline).
+        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t1 + 4_000)
         XCTAssertEqual(outcome, .accepted)
         XCTAssertNil(try engine.state().pendingAction)
         let sends = await mock.count("sendCmd")
@@ -513,8 +514,9 @@ final class BeaconAutomationEngineTests: ServiceTestCase {
             return (200, #"{"code":"000000"}"#)
         }
         let rt = try await runtime(mock)
-        // Tight budget: after the accepted unlock there is no room for the confirmation read.
-        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t2 + 12_000)
+        // Tight budget: the confirmation due time (receipt + 3 s, +2 s margin) exceeds the
+        // deadline, so the readback below stays the only status GET.
+        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t2 + 4_500)
         XCTAssertEqual(outcome, .accepted)
         let gets = await mock.count("getLastStatus")
         let sends = await mock.count("sendCmd")
@@ -592,7 +594,7 @@ final class BeaconAutomationEngineTests: ServiceTestCase {
         ) else { return XCTFail("Expected a dispatchable boundary") }
         let mock = MockTransport { _ in (200, #"{"code":"000000"}"#) }
         let rt = try await runtime(mock)
-        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t1 + 5_000)
+        let outcome = await engine.dispatch(boundary, runtime: rt, started: time.now, deadlineMs: t1 + 4_000)
         XCTAssertEqual(outcome, .accepted)
         let gets = await mock.count("getLastStatus")
         XCTAssertEqual(gets, 0)
