@@ -38,6 +38,77 @@ final class WidgetRuntimeTests: ServiceTestCase {
         return action
     }
 
+    func testUnsentRetiredUnlockDoesNotOverrideMeasurementOrBlockAnAuthenticatedTap() async throws {
+        let queued = try Fixture.storedDoor(.unlock)
+        var state = try ledger.load()
+        state.entries = [queued]
+        try store.db.save(state, to: CommandLedgerStore.fileName)
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.url?.lastPathComponent, "sendCmd")
+            return (200, #"{"code":0}"#)
+        }
+        let widget = try await runtime(mock)
+        let card = try await widget.widgetSnapshot(allowDueReadback: true)
+        XCTAssertEqual(card.projection?.displayLocked(), true)
+        XCTAssertEqual(card.projection?.doorControl?.phase, .cancelled)
+        XCTAssertNil(card.projection?.nextConfirmationAtMs)
+        let app = try await runtime(mock, role: .app)
+        let screen = try await app.observations.current()
+        XCTAssertEqual(screen.projection?.displayLocked(), true)
+        let before = await mock.count()
+        XCTAssertEqual(before, 0)
+
+        let button = try XCTUnwrap(card.actions.first { $0.command == .unlock })
+        let result = try await widget.performWidget(button, authenticated: true)
+        XCTAssertEqual(result.status, .accepted)
+        let entries = try ledger.load().entries
+        XCTAssertEqual(entries.map(\.id), [queued.id, button.id.uuidString])
+        XCTAssertEqual(entries.first?.phase, .cancelled)
+        XCTAssertNil(entries.first?.sentAtMs)
+        XCTAssertEqual(entries.last?.source, .widget)
+        let sends = await mock.count("sendCmd")
+        XCTAssertEqual(sends, 1)
+    }
+
+    func testSentRetiredUnlockRemainsExclusiveUntilReadbackAndIsNeverReplayed() async throws {
+        var sent = try Fixture.storedDoor(.unlock)
+        sent.phase = .accepted
+        sent.sentAtMs = sent.createdAtMs
+        sent.receiptAtMs = sent.createdAtMs
+        sent.confirmDueAtMs = sent.createdAtMs + 3_000
+        var state = try ledger.load()
+        state.entries = [sent]
+        state.lastStartMs = sent.sentAtMs
+        try store.db.save(state, to: CommandLedgerStore.fileName)
+        let mock = MockTransport { request in
+            if request.url?.lastPathComponent == "getLastStatus" {
+                XCTAssertEqual(request.httpMethod, "GET")
+                return (200, #"{"code":0,"data":{"acquisitionTime":1760000002000,"mainDrveDoorLockSts":1}}"#)
+            }
+            XCTAssertEqual(request.url?.lastPathComponent, "sendCmd")
+            return (200, #"{"code":0}"#)
+        }
+        let app = try await runtime(mock, role: .app)
+        let widget = try await runtime(mock)
+        time.advance(3) // The send interval has elapsed, but the previous lock operation is still open.
+        let conflict = try await app.perform(.lock, for: owner)
+        XCTAssertEqual(conflict.status, .busy)
+        let card = try await widget.widgetSnapshot(allowDueReadback: true)
+        XCTAssertEqual(card.projection?.doorControl?.phase, .confirmed)
+        XCTAssertEqual(card.projection?.locked, false)
+        _ = try await app.service.restore()
+        let reads = await mock.count("getLastStatus")
+        let replays = await mock.count("sendCmd")
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(replays, 0)
+
+        let result = try await app.perform(.lock, for: owner)
+        XCTAssertEqual(result.status, .accepted)
+        XCTAssertEqual(try ledger.load().entries.last?.source, .app)
+        let sends = await mock.count("sendCmd")
+        XCTAssertEqual(sends, 1)
+    }
+
     func testAuthenticationMissingControlAndInvalidBindingsMakeNoRequests() async throws {
         let mock = MockTransport { _ in XCTFail("No network"); return (500, "") }
         let widget = try await runtime(mock)

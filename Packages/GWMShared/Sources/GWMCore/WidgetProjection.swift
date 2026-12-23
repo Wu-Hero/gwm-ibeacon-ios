@@ -227,12 +227,31 @@ public struct CommandLedgerEntry: Codable, Sendable, Equatable {
     }
 
     public enum Source: String, Codable, Sendable {
-        case app, widget, beacon
+        case app, widget
+    }
+
+    // Keep the original wire value through ledger and history rewrites, but never
+    // expose a retired sender as an operation source or conflate it with a missing key.
+    private enum StoredSource: String, Codable, Sendable {
+        case app, widget
+        case retired = "beacon"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identity, storedSource = "source", baselineAtMs, sentAtMs, receiptAtMs, deadlineMs, confirmDueAtMs
+        case id, resource, command, phase, target, createdAtMs, settledAtMs
+    }
+
+    private var storedSource: StoredSource?
+    package var hasRetiredSource: Bool { storedSource == .retired }
+
+    public var source: Source? {
+        get { storedSource.flatMap { Source(rawValue: $0.rawValue) } }
+        set { storedSource = newValue.flatMap { StoredSource(rawValue: $0.rawValue) } }
     }
 
     // Legacy records lack identity or deadline and are never eligible for recovery.
     public var identity: ProjectionIdentity?
-    public var source: Source?
     public var baselineAtMs: Int64?
     public var sentAtMs: Int64?
     public var receiptAtMs: Int64?

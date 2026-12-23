@@ -4,7 +4,6 @@ import SwiftUI
 
 struct RootView: View {
     let model: AppModel
-    var beacon: BeaconAutomationController? = nil
     var checkin: CheckinController? = nil
     var mapLayer: VehicleMapLayer = { model, viewport, retry in
         AnyView(VehicleMapSurface(model: model, viewport: viewport, retry: retry))
@@ -64,8 +63,7 @@ struct RootView: View {
             }
             Tab("设置", systemImage: "gearshape.fill", value: AppTab.settings) {
                 NavigationStack {
-                    SettingsView(model: model, screen: screen, identity: identity, beacon: beacon,
-                                 checkin: checkin)
+                    SettingsView(model: model, screen: screen, identity: identity, checkin: checkin)
                 }
             }
         }

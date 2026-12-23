@@ -6,7 +6,6 @@ struct SettingsView: View {
     let model: AppModel
     let screen: VehicleScreen
     let identity: ProjectionIdentity
-    var beacon: BeaconAutomationController? = nil
     var checkin: CheckinController? = nil
 
     var body: some View {
@@ -42,22 +41,6 @@ struct SettingsView: View {
                 } label: {
                     row("自定义图片", "车控页背景、组件车辆图片和地图标记", "photo.fill", .blue)
                 }.disabled(model.runtime == nil)
-            }
-            Section("自动解闭锁") {
-                if let beacon {
-                    NavigationLink {
-                        BeaconSettingsView(model: model, beacon: beacon, identity: identity, canControl: model.canControl)
-                    } label: {
-                        row(
-                            "自动解闭锁",
-                            beacon.enabled ? "iBeacon 已开启" : "靠近解锁 · 离开闭锁（iBeacon）",
-                            "location.north.circle.fill", .green
-                        )
-                    }
-                    .disabled(!model.canControl)
-                } else {
-                    row("自动解闭锁", "当前环境不可用", "location.north.circle.fill", .gray)
-                }
             }
             Section {
                 if let checkin {

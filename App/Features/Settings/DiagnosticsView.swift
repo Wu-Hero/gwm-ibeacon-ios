@@ -226,7 +226,6 @@ private extension DiagnosticEvent {
         case "loginSign": "登录签名校验"
         case "signKeys": "登录密钥指纹"
         case "loginFormat": "登录响应解析"
-        case "beacon": "信标自动解闭锁"
         case "admitted": "操作排队"
         case "dispatch": "操作发送"
         case "receipt": "操作回执"
@@ -277,41 +276,6 @@ private extension DiagnosticEvent {
             case "missingUserId": return "响应缺少 userId" + key
             case "missingSsoToken": return "响应缺少 ssoToken" + key
             default: return "—"
-            }
-        }
-        if kind == "beacon" {
-            switch outcome {
-            case "accepted": return "已受理"
-            case "rejected": return "未获受理"
-            case "unknown": return "结果未知"
-            case "busy": return "资源占用，未发送"
-            case "cancelled": return "未发送"
-            case "noSession": return "登录状态不可用"
-            case "identityChanged": return "账号或车辆已变化"
-            case "protectedData": return "设备数据受保护"
-            case "unlockBrake": return "自动解锁已限频"
-            case "lockPending": return "闭锁待补发"
-            case "unlockPending": return "解锁待补发"
-            case "lockDeferredRead": return "核对在途操作"
-            case "lockDeferredResolved": return "补发闭锁完成"
-            case "lockDeferredDropped": return "补发动作已放弃"
-            case "pendingReplayed": return "补发待执行动作"
-            case "pendingExpired": return "待执行动作已过期"
-            case "pendingDropped": return "待执行动作已放弃"
-            case "confirmRead": return "已核对车况"
-            case "confirmReadFailed": return "车况确认失败"
-            case "confirmSkipped": return "跳过车况确认"
-            case "flap": return "边界抖动已忽略"
-            case "streamAdopted": return "已校准边界基线"
-            case "accessProbeOK": return "锁屏下存储可读"
-            case "accessProbeDenied": return "锁屏下存储不可读"
-            case "deadline": return "已到后台截止时间"
-            case "osExpired": return "系统收回后台时间"
-            case "budgetUnavailable": return "后台预算不可用"
-            case "corrupted": return "配置损坏已重置"
-            case "monitorFailed": return "监控事件流中断"
-            case "duplicate": return "重复事件已忽略"
-            default: return outcome
             }
         }
         if outcome == "ok" { return "成功" }

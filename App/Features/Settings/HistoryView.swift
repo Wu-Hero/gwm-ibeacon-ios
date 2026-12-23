@@ -47,7 +47,6 @@ private struct HistoryList: View {
                     Text("全部").tag(nil as CommandLedgerEntry.Source?)
                     Text("主 App").tag(CommandLedgerEntry.Source.app)
                     Text("小组件").tag(CommandLedgerEntry.Source.widget)
-                    Text("自动信标").tag(CommandLedgerEntry.Source.beacon)
                 }
                 Picker("操作结果", selection: $filter.phase) {
                     Text("全部").tag(nil as WidgetProjection.Phase?)
@@ -149,7 +148,6 @@ enum OperationOriginLabel {
         switch source {
         case .app: return "主 App"
         case .widget: return "小组件"
-        case .beacon: return "自动信标"
         case nil: return "来源未知"
         }
     }

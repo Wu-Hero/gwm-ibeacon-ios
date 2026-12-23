@@ -14,6 +14,49 @@ final class BootstrapTests: ServiceTestCase {
         }, clock: { Fixture.now })
     }
 
+    func testStartupIgnoresRetiredSettingsAndPendingActionsInEitherLaunchOrder() async throws {
+        let session = Fixture.session()
+        let owner = try XCTUnwrap(session.vehicleIdentity)
+        let identity = String(decoding: try JSONEncoder().encode(owner), as: UTF8.self)
+        let stamp = Fixture.now.gwmMilliseconds - 1_000
+        let config = try RuntimeConfiguration([
+            "GWMGroupID": "fixture", "GWMBusinessKey": "test", "GWMBusinessSecret": "test",
+            "GWMControlCredential": "synthetic"
+        ])
+        for direction in ["enter", "exit"] {
+            let db = AtomicJSONStore(layout: StorageLayout(root: layout.directory(direction)))
+            try db.save(session, to: SessionStore.fileName)
+            try db.save(session.deviceId, to: StorageSelection.installation)
+            let file = db.layout.url("beacon-automation.json")
+            let old = Data("""
+            {"schemaVersion":1,"enabled":true,
+             "binding":{"beacon":{"uuid":"\(UUID().uuidString)","major":1,"minor":2},
+                        "owner":\(identity),"generation":"old","enabledAtMs":\(stamp - 1_000)},
+             "pendingAction":{"eventID":"\(UUID().uuidString)","direction":"\(direction)","owner":\(identity),
+                              "eventDateMs":\(stamp),"createdAtMs":\(stamp),"phase":"pending"}}
+            """.utf8)
+            try old.write(to: file)
+            let mock = MockTransport { _ in XCTFail("Unexpected startup request"); throw CancellationError() }
+            let roles: [AppBootstrap.Role] = direction == "enter" ? [.app, .widget] : [.widget, .app]
+            for role in roles {
+                let runtime = try await AppBootstrap.prepare(role, config: config, db: db, transport: mock,
+                                                             clock: { Fixture.now })
+                XCTAssertTrue(runtime.canControl)
+                if role == .app {
+                    let restored = try await runtime.service.restore()
+                    XCTAssertEqual(restored, .ready(owner))
+                } else {
+                    let snapshot = try await runtime.readForWidgetProvider(timeline: false)
+                    XCTAssertEqual(snapshot.projection?.identity, owner)
+                }
+                XCTAssertEqual(try Data(contentsOf: file), old)
+                XCTAssertTrue(try CommandLedgerStore(layout: db.layout).load().entries.isEmpty)
+            }
+            let calls = await mock.count()
+            XCTAssertEqual(calls, 0)
+        }
+    }
+
     func testWidgetCannotInstallAndAppReusesIdentifier() async throws {
         do {
             _ = try await boot(.widget)

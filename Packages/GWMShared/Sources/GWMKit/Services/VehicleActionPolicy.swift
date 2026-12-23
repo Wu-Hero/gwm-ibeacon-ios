@@ -7,9 +7,6 @@ public enum VehicleActionPolicy {
         .unlock, .lock, .find, .openTrunk, .closeTrunk, .enableSentinel, .disableSentinel
     ]
 
-    /// Automatic iBeacon events may only ever send the door latch commands.
-    static let beaconCommands: [VehicleCommand] = [.unlock, .lock]
-
     public static func engineCommand(in value: WidgetProjection?, at date: Date) -> VehicleCommand {
         let now = date.gwmMilliseconds
         if let target = value?.engineTarget, target.valid(at: now),
@@ -48,7 +45,6 @@ public enum VehicleActionPolicy {
                                source: CommandLedgerEntry.Source = .app) -> Bool {
         if let value, !value.identity.matches(value.identity) { return false }
         if source == .widget && !widgetCommands.contains(command) { return false }
-        if source == .beacon && !beaconCommands.contains(command) { return false }
         switch command {
         case .lock, .unlock:
             return true
@@ -102,7 +98,6 @@ public enum VehicleActionPolicy {
 
     static func matches(_ operation: VehicleOperation, in state: CommandLedger, at now: Date) -> Bool {
         if operation.source == .widget, !widgetCommands.contains(operation.command) { return false }
-        if operation.source == .beacon, !beaconCommands.contains(operation.command) { return false }
         if case .comfort = operation.command {
             // Only the App's explicit perform path binds a new manual action to observed state.
             guard operation.source == .app, operation.observationBinding != nil else { return false }
@@ -172,43 +167,5 @@ extension VehicleRuntime {
         let operation = try service.operation(action.command, for: owner, source: .widget, started: start,
                                               id: action.id, binding: binding)
         return try await service.execute(operation, onAdmitted: WidgetReload.request)
-    }
-
-    /// The only automatic iBeacon dispatch path. Reads session and ledger without any
-    /// network work before the shared command executor takes over.
-    public func performBeacon(
-        _ direction: BeaconDirection, binding: BeaconBinding, started: Date
-    ) async throws -> CommandOutcome {
-        guard role == .app, canControl, !Task.isCancelled else { return .init(status: .cancelled) }
-        let command: VehicleCommand = direction == .enter ? .unlock : .lock
-        guard VehicleActionPolicy.beaconCommands.contains(command) else { return .init(status: .cancelled) }
-        let owner: ProjectionIdentity = try observations.store.db.transaction { files in
-            guard let session = try files.session(), session.isActive,
-                  let identity = session.vehicleIdentity, binding.matches(identity) else {
-                throw SessionIdentityFailure.stale
-            }
-            let ledger = try files.ledger(for: identity, includeUndated: true)
-            let value = ProjectionBuilder.build(ledger, nowMs: started.gwmMilliseconds)
-            guard VehicleActionPolicy.allowed(command, in: value, at: started, source: .beacon) else {
-                throw SessionIdentityFailure.stale
-            }
-            return identity
-        }
-        let operation = try service.operation(
-            command, for: owner, source: .beacon, started: started, id: UUID(), binding: nil
-        )
-        return try await service.execute(operation, onAdmitted: WidgetReload.request)
-    }
-
-    /// One bounded readback used to settle an in-flight lock resource before a deferred exit lock.
-    func readStatusForDeferredLock(identity: ProjectionIdentity, deadlineMs: Int64) async throws {
-        guard role == .app, canControl else { throw VehicleServiceFailure.vehicleRequired }
-        try await service.confirmBeaconReadback(for: identity, deadlineMs: deadlineMs)
-    }
-
-    /// Ledger confirmation deadline for a just-accepted beacon operation (nil when already settled/absent).
-    public func beaconConfirmDueAtMs(identity: ProjectionIdentity, entryID: String) -> Int64? {
-        guard role == .app else { return nil }
-        return service.beaconConfirmDueAtMs(identity: identity, entryID: entryID)
     }
 }

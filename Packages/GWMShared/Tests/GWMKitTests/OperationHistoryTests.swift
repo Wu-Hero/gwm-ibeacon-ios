@@ -3,6 +3,20 @@ import GWMCore
 import XCTest
 @testable import GWMKit
 
+extension Fixture {
+    /// Decode the original wire format rather than manufacturing a live sender.
+    static func storedDoor(_ command: VehicleCommand, source: String = "beacon") throws -> CommandLedgerEntry {
+        let stamp = now.gwmMilliseconds
+        let data = Data("""
+        {"id":"\(UUID().uuidString)","source":"\(source)","resource":"locked","command":"\(command.rawValue)",
+         "phase":"pending","target":{"locked":\(command == .lock)},"createdAtMs":\(stamp),"deadlineMs":\(stamp + 60_000)}
+        """.utf8)
+        var entry = try JSONDecoder().decode(CommandLedgerEntry.self, from: data)
+        entry.identity = session().vehicleIdentity
+        return entry
+    }
+}
+
 final class OperationHistoryTests: ServiceTestCase {
     private let now = Fixture.now.gwmMilliseconds
 
@@ -28,6 +42,77 @@ final class OperationHistoryTests: ServiceTestCase {
         entry.source = .app
         entry.deadlineMs = entry.createdAtMs + 60_000
         return entry
+    }
+
+    func testOnlyUnsentRetiredDoorReservationsAreReleasedEarly() throws {
+        XCTAssertNil(CommandLedgerEntry.Source(rawValue: "beacon"))
+        XCTAssertThrowsError(try Fixture.storedDoor(.lock, source: "invalid"))
+        var missing = try Fixture.storedDoor(.unlock)
+        missing.source = nil
+        var sent = try Fixture.storedDoor(.lock)
+        sent.sentAtMs = now
+        var received = try Fixture.storedDoor(.unlock)
+        received.receiptAtMs = now
+        var unrelated = try Fixture.storedDoor(.lock)
+        unrelated.resource = .trunkOpen
+        let unchanged = [try Fixture.storedDoor(.lock, source: "app"), try Fixture.storedDoor(.unlock, source: "widget"),
+                         missing, sent, received, unrelated]
+        var state = CommandLedger(identity: missing.identity, lastStartMs: now)
+        state.entries = [try Fixture.storedDoor(.lock), try Fixture.storedDoor(.unlock)] + unchanged
+        try store.db.save(state, to: CommandLedgerStore.fileName)
+        var loaded = try ledger.load()
+        XCTAssertEqual(loaded, state)
+        CommandReconciler.advance(&loaded, nowMs: now + 500)
+        XCTAssertEqual(loaded.lastStartMs, now)
+        for entry in loaded.entries.prefix(2) {
+            XCTAssertEqual(entry.phase, .cancelled)
+            XCTAssertEqual(entry.settledAtMs, now + 500)
+            XCTAssertNil(entry.confirmDueAtMs)
+            XCTAssertNil(entry.source)
+        }
+        XCTAssertEqual(Array(loaded.entries.dropFirst(2)), unchanged)
+    }
+
+    func testMixedLedgerAndIndependentHistoryKeepResultsWithoutAttributingRetiredActionsToUsers() async throws {
+        let owner = try XCTUnwrap(store.load()?.vehicleIdentity)
+        let manual = entry("manual", owner: owner)
+        var widget = entry("widget", owner: owner)
+        widget.source = .widget
+        var past = try Fixture.storedDoor(.lock)
+        past.createdAtMs = now - 10_000
+        past.deadlineMs = past.createdAtMs + 60_000
+        past.sentAtMs = now - 9_000
+        past.receiptAtMs = now - 8_000
+        past.settledAtMs = now - 5_000
+        past.phase = .confirmed
+        let queued = try Fixture.storedDoor(.unlock)
+        var state = CommandLedger(identity: owner)
+        state.entries = [manual, widget, past, queued]
+        try store.db.save(state, to: CommandLedgerStore.fileName)
+        let app = try await runtime()
+        let screen = try await app.observations.current()
+        XCTAssertEqual(screen.recent.map(\.source), [.widget, .app])
+        XCTAssertEqual(screen.projection?.doorControl?.phase, .cancelled)
+        XCTAssertNil(screen.projection?.displayLocked())
+
+        // The history archive must remain readable even after the live ledger is gone.
+        try store.db.remove(CommandLedgerStore.fileName)
+        let page = try await app.history(for: owner)
+        XCTAssertEqual(page.records.count, 4)
+        let completed = try XCTUnwrap(page.records.first { $0.id == past.id })
+        XCTAssertNil(completed.source)
+        XCTAssertEqual(completed.command, .lock)
+        XCTAssertEqual(completed.phase, .confirmed)
+        XCTAssertEqual(completed.sentAtMs, past.sentAtMs)
+        XCTAssertEqual(completed.receiptAtMs, past.receiptAtMs)
+        XCTAssertEqual(completed.settledAtMs, past.settledAtMs)
+        let cancelled = try XCTUnwrap(page.records.first { $0.id == queued.id })
+        XCTAssertNil(cancelled.source)
+        XCTAssertEqual(cancelled.phase, .cancelled)
+        let appOnly = try await app.history(for: owner, source: .app)
+        let widgetOnly = try await app.history(for: owner, source: .widget)
+        XCTAssertEqual(appOnly.records.map(\.id), [manual.id])
+        XCTAssertEqual(widgetOnly.records.map(\.id), [widget.id])
     }
 
     func testLedgerChangesReplaceOneIDAndOlderCommitCannotRegressResult() async throws {

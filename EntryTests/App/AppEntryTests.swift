@@ -5,6 +5,20 @@ import XCTest
 @testable import GwmIbeacon
 
 final class AppEntryTests: XCTestCase {
+    func testHistoryOriginLabels() {
+        XCTAssertEqual(OperationOriginLabel.text(.app), "主 App")
+        XCTAssertEqual(OperationOriginLabel.text(.widget), "小组件")
+        XCTAssertEqual(OperationOriginLabel.text(nil), "来源未知")
+    }
+
+    func testAppDoesNotDeclarePhoneLocationAccess() {
+        let info = Bundle.main.infoDictionary
+        XCTAssertNotNil(info?["GWMGroupID"])
+        XCTAssertNil(info?["NSLocationWhenInUseUsageDescription"])
+        XCTAssertNil(info?["NSLocationAlwaysAndWhenInUseUsageDescription"])
+        XCTAssertFalse((info?["UIBackgroundModes"] as? [String] ?? []).contains("location"))
+    }
+
     func testLoginValidationAndCooldown() {
         let phone = "1" + String(repeating: "0", count: 10)
         XCTAssertNil(LoginField.invalid(phone: phone, code: "000001"))

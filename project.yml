@@ -42,10 +42,6 @@ targets:
         GWMAccountSecret36: "$(GWM_ACCOUNT_SECRET36)"
         GWMAccountPassword: "$(GWM_ACCOUNT_PASSWORD)"
         GWMDeviceToken: "$(GWM_DEVICE_TOKEN)"
-        NSLocationWhenInUseUsageDescription: 用于信标靠近与离开判定，判断随车信标是否在附近。
-        NSLocationAlwaysAndWhenInUseUsageDescription: 锁屏或未打开 App 时也需要接收随车信标的进入与离开事件，用于自动解锁与闭锁；需要“始终允许”定位才会在后台拉起。
-        UIBackgroundModes:
-          - location
         CFBundleURLTypes:
           - CFBundleURLName: com.gwm.ibeacon.navigation
             CFBundleURLSchemes: [gwmibeacon]

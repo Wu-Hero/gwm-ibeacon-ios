@@ -22,10 +22,14 @@ struct CommandReconciler: Sendable {
         for index in ledger.entries.indices {
             var entry = ledger.entries[index]
             guard entry.isOpen, let deadline = entry.deadlineMs else { continue }
-            if nowMs >= deadline {
+            // Only an unsent reservation from the retired sender can be released early.
+            let abandoned = entry.hasRetiredSource && entry.resource == .locked
+                && (entry.command == VehicleCommand.lock.rawValue || entry.command == VehicleCommand.unlock.rawValue)
+                && entry.phase == .pending && entry.sentAtMs == nil && entry.receiptAtMs == nil
+            if nowMs >= deadline || abandoned {
                 if entry.sentAtMs == nil { entry.phase = .cancelled }
                 else { entry.phase = entry.target == nil ? .unknown : .unconfirmed }
-                entry.settledAtMs = deadline
+                entry.settledAtMs = min(nowMs, deadline)
                 entry.confirmDueAtMs = nil
             } else if entry.phase == .sending, let sent = entry.sentAtMs, sent <= nowMs - requestTimeoutMs {
                 // Transport may have completed before process death or receipt write failure.

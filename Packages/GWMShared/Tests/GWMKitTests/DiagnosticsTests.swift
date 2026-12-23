@@ -391,13 +391,4 @@ final class DiagnosticsTests: ServiceTestCase {
         XCTAssertEqual(events.map { $0.version }, [1, nil])
         XCTAssertEqual(events.map { $0.outcome }, ["nonEnvelope", "decryptFailed"])
     }
-
-    func testBeaconEventsKeepTheirRealLabels() throws {
-        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
-        try log.append(DiagnosticEvent(ts: now, kind: "beacon", source: "foreground", outcome: "monitorFailed"))
-        try log.append(DiagnosticEvent(ts: now, kind: "beacon", source: "enter", outcome: "duplicate"))
-        try log.append(DiagnosticEvent(ts: now, kind: "beacon", source: "foreground", outcome: "private-payload"))
-        let events = try diagnosticEvents(try log.export()).filter { $0.kind == "beacon" }
-        XCTAssertEqual(events.map(\.outcome), ["monitorFailed", "duplicate", "unknown"])
-    }
 }

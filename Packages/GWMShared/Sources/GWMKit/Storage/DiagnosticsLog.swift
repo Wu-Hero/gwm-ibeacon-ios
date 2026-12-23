@@ -142,30 +142,6 @@ private extension DiagnosticEvent {
                 outcome: allowed.contains(outcome) ? outcome : "unknown"
             )
         }
-        if kind == "beacon" {
-            let sources = ["enter", "exit", "initial", "foreground", "reconcile"]
-            let outcomes: Set<String> = [
-                "processStart", "sessionCreated", "sessionInvalidated", "sessionFailed",
-                "conditionAdded", "conditionPresent", "conditionRemoved", "conditionUnsupported",
-                "persistenceUnavailable", "servicesSessionRequired", "insufficientlyInUse",
-                "authorizationDenied", "alwaysAuthorizationDenied", "authorizationRestricted",
-                "authorizationDeniedGlobally", "authorizationRequestInProgress", "adopted",
-                "streamAdopted", "boundary", "duplicate", "stale", "conflict", "invalidDate", "unknownState",
-                "clockRollback", "flap", "wake", "accepted", "rejected", "unknown", "busy", "cancelled",
-                "noSession", "identityChanged", "protectedData", "accessProbeOK", "accessProbeDenied",
-                "unlockBrake", "lockPending", "unlockPending",
-                "lockDeferredRead", "lockDeferredResolved", "lockDeferredDropped",
-                "pendingReplayed", "pendingExpired", "pendingDropped", "pendingBusy",
-                "confirmRead", "confirmReadFailed", "confirmSkipped",
-                "budgetUnavailable", "deadline", "osExpired", "permission", "disabled", "corrupted",
-                "monitorFailed"
-            ]
-            return DiagnosticEvent(
-                ts: ts, kind: "beacon",
-                source: source.flatMap { sources.contains($0) ? $0 : nil },
-                outcome: outcomes.contains(outcome) ? outcome : "unknown"
-            )
-        }
         if kind == "checkin" {
             let allowed = ["signed", "already", "failed", "skipped"]
             return DiagnosticEvent(ts: ts, kind: "checkin", outcome: allowed.contains(outcome) ? outcome : "unknown")
