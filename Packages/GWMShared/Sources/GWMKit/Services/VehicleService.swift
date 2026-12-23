@@ -180,14 +180,15 @@ public struct VehicleService: Sendable {
     }
 
     /// A real timeline may use an existing query authorization. Never renew or prepare control access here.
-    func refreshTimelineIfNeeded(deadlineMs: Int64) async throws {
-        guard let session = try store.load(), let identity = session.vehicleIdentity else { return }
+    func refreshTimelineIfNeeded(deadlineMs: Int64) async throws -> ProjectionIdentity? {
+        guard let session = try store.load(), let identity = session.vehicleIdentity else { return nil }
         try validateAccount(session)
         do {
             _ = try await reconciler.readStatus(identity: identity, trigger: .widgetTimeline, deadlineMs: deadlineMs)
+            return identity
         } catch SessionIdentityFailure.stale {
             // The provider will read the new owner under lock, never return the pre-request card.
-            return
+            return nil
         }
     }
 

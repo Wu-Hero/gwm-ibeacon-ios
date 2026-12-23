@@ -362,8 +362,14 @@ final class EntryStub {
             startPolling: { _, receive in self.handlers.append(receive) },
             stopPolling: { self.stops += 1 },
             manualRefresh: { self.manualReads += 1 },
-            geocode: { try await self.geocode($0) },
-            saveAddress: { self.savePlace($0, $1) },
+            resolveAddress: { place, cached in
+                let address: String?
+                if let cached { address = cached } else { address = try await self.geocode(place) }
+                guard let text = address?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+                try Task.checkCancellation()
+                self.savePlace(text, place)
+                return text
+            },
             parkingInfo: { try await self.parkingQuery($0) },
             parkingImage: { _ in self.photoDownloads += 1; throw URLError(.cannotDecodeContentData) },
             loginIssue: configured ? nil : issue, isStandalone: standalone, canQuery: configured

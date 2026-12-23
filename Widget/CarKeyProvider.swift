@@ -61,7 +61,7 @@ struct CarKeyTimeline: Sendable {
         var future = dates.map { CarKeyEntry(snapshot: snapshot, at: $0) }
         // Home-screen widgets render static snapshots, so a long address scrolls in
         // timeline steps: 0.5 second frames over one 10 second pass, bounded to a minute.
-        if let address = snapshot.projection?.address, address.count > 10 {
+        if let address = snapshot.projection?.widgetAddress, address.count > 10 {
             let routine = now.addingTimeInterval(WidgetSnapshot.routineReloadInterval)
             let confirmation = snapshot.projection?.nextConfirmationAtMs.map(vehicleDate)
             let reloadAfter = confirmation.map { $0 > now ? min($0, routine) : routine } ?? routine
@@ -152,6 +152,7 @@ struct CarKeyEntry: TimelineEntry, Sendable, Equatable {
             fuelRangeKm: 136
         )
         var preview = sample
+        preview.addressLocale = WidgetProjection.addressMarker
         preview.trunkSampleAtMs = time
         preview.sentinelSampleAtMs = time
         return Self(date: date, content: .vehicle(CarKeyVehicle(
@@ -178,17 +179,13 @@ struct CarKeyVehicle: Sendable, Equatable {
 
     init(status: String?, projection: WidgetProjection, controls: [Control],
          artwork: Data? = nil) {
-        func nonblank(_ value: String?) -> String? {
-            guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-            return text
-        }
         self.artwork = artwork
         rangeKm = projection.rangeKm
         evRangeKm = projection.evRangeKm
         fuelRangeKm = projection.fuelRangeKm
         tireNormal = projection.tireNormal
         windowsClosed = projection.windowsClosed
-        address = nonblank(projection.address)
+        address = projection.widgetAddress
         fetchLabel = projection.fetchLabel
         self.controls = controls
         self.status = status

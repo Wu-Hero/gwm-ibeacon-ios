@@ -286,6 +286,177 @@ final class WidgetRuntimeTests: ServiceTestCase {
         XCTAssertEqual(calls, 1)
     }
 
+    private func cachePosition() throws {
+        let stamp = time.now.gwmMilliseconds
+        try ledger.update(identity: owner, nowMs: stamp) { state, _ in
+            ProjectionBuilder.merge(.init(capturedAtMs: stamp, latitude: 30, longitude: 120),
+                                    into: &state, identity: owner, nowMs: stamp)
+            state.lastStatusAttemptAtMs = stamp
+        }
+    }
+
+    func testTimelineGeocodesNewFixThenReusesItWithoutAnotherGET() async throws {
+        let mock = MockTransport { request in
+            XCTAssertEqual(request.url?.lastPathComponent, "getLastStatus")
+            return (200, #"{"code":0,"data":{"acquisitionTime":1760000000000,"latitude":30,"longitude":120,"gpsSwitchOn":true,"backDoorSts":0}}"#)
+        }
+        let widget = try await runtime(mock)
+        let fresh = try await widget.readForWidgetProvider(timeline: true) { place in
+            XCTAssertEqual(place.latitude, 30)
+            XCTAssertEqual(place.longitude, 120)
+            XCTAssertEqual(place.locale, "zh-CN")
+            return "  地下停车场  "
+        }
+        XCTAssertEqual(fresh.projection?.widgetAddress, "地下停车场")
+        let app = try await widget.observations.current()
+        XCTAssertEqual(app.projection?.address, "地下停车场")
+        let again = try await widget.readForWidgetProvider(timeline: true) { _ in
+            XCTFail("Resolved point should not need another map request"); return nil
+        }
+        XCTAssertEqual(again.projection?.widgetAddress, "地下停车场")
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testCachedAddressFailureBacksOffWithoutChangingStatusOrVersion() async throws {
+        try cachePosition()
+        let before = try ledger.load()
+        let mock = MockTransport { _ in XCTFail("GET during cooldown"); return (500, "") }
+        let widget = try await runtime(mock)
+        let unexpected: AddressLookup = { _ in XCTFail("Unexpected geocode"); return nil }
+        let local = try await widget.readForWidgetProvider(timeline: false, geocode: unexpected)
+        XCTAssertEqual(local.projection?.widgetAddress, "地址待更新")
+        _ = try await widget.readForWidgetProvider(timeline: true, started: time.now.addingTimeInterval(-8), geocode: unexpected)
+        let failed = try await widget.readForWidgetProvider(timeline: true) { _ in throw URLError(.notConnectedToInternet) }
+        XCTAssertNil(failed.projection?.address)
+        XCTAssertNotEqual(failed.projection?.refreshFailed, true)
+        time.advance(59)
+        let other = try await runtime(mock)
+        _ = try await other.readForWidgetProvider(timeline: true, geocode: unexpected)
+        XCTAssertEqual(try ledger.load(), before)
+        time.advance(1)
+        let retry = try await other.readForWidgetProvider(timeline: true) { _ in "补查成功" }
+        XCTAssertEqual(retry.projection?.widgetAddress, "补查成功")
+        XCTAssertEqual(retry.projection?.lastFetchAtMs, before.observed?.lastFetchAtMs)
+        let calls = await mock.count()
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testAddressRetryUsesActualLookupPointNotOldAreaEdge() async throws {
+        try cachePosition()
+        let widget = try await runtime(MockTransport { _ in XCTFail("Unexpected GET"); return (500, "") })
+        _ = try await widget.readForWidgetProvider(timeline: true) { _ in nil }
+        let db = ledger, id = owner, clock = time
+        @Sendable func drift(_ lat: Double) throws {
+            let stamp = clock.now.gwmMilliseconds
+            try db.update(identity: id, nowMs: stamp) { state, _ in
+                ProjectionBuilder.merge(.init(capturedAtMs: stamp, latitude: lat, longitude: 120),
+                                        into: &state, identity: id, nowMs: stamp)
+            }
+        }
+        clock.advance(60)
+        try drift(30.00026)
+        let card = try await widget.readForWidgetProvider(timeline: true) { place in
+            XCTAssertEqual(place.latitude, 30.00026)
+            clock.advance(1)
+            try drift(30.00028)
+            return "新解析点"
+        }
+        XCTAssertEqual(card.projection?.widgetAddress, "新解析点")
+        XCTAssertEqual(try db.load().addressAnchor?.point.latitude, 30.00026)
+        XCTAssertEqual(try db.load().snapshot?.latitude, 30.00028)
+    }
+
+    func testAddressLookupSharesOneClaimWithAppAndOtherWidgets() async throws {
+        try cachePosition()
+        let mock = MockTransport { _ in XCTFail("Unexpected GET"); return (500, "") }
+        let widget = try await runtime(mock), second = try await runtime(mock)
+        let app = VehicleObservationService(layout: layout, clock: { Fixture.now })
+        let screen = try await app.current()
+        let entered = TestLatch(), release = TestLatch()
+        async let first = widget.readForWidgetProvider(timeline: true) { _ in
+            await entered.signal()
+            await release.wait()
+            return "先到的请求"
+        }
+        await entered.wait()
+        let duplicate: AddressLookup = { _ in XCTFail("Duplicate map request"); return nil }
+        let joined = try await app.resolveAddress(identity: owner, expected: VehiclePlace(screen), geocode: duplicate)
+        XCTAssertNil(joined)
+        let concurrent = try await second.readForWidgetProvider(timeline: true, geocode: duplicate)
+        XCTAssertEqual(concurrent.projection?.widgetAddress, "地址待更新")
+        await release.signal()
+        let result = try await first
+        XCTAssertEqual(result.projection?.widgetAddress, "先到的请求")
+    }
+
+    func testTimelineAddressTimeoutCancelsWorkAndKeepsCachedStatus() async throws {
+        try cachePosition()
+        let widget = try await runtime(MockTransport { _ in XCTFail("Unexpected GET"); return (500, "") })
+        let cancelled = TestLatch()
+        let started = ContinuousClock.now
+        let result = try await widget.readForWidgetProvider(timeline: true, started: time.now.addingTimeInterval(-7.6)) { _ in
+            do { try await Task.sleep(for: .seconds(4)) } catch { await cancelled.signal() }
+            return "迟到的结果"
+        }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2))
+        await cancelled.wait()
+        XCTAssertNotEqual(result.projection?.refreshFailed, true)
+        XCTAssertEqual(result.projection?.locked, true)
+        XCTAssertNil(try ledger.load().observed?.address)
+    }
+
+    func testCancelledAppAddressCanBeTakenOverByTimeline() async throws {
+        try cachePosition()
+        let entered = TestLatch(), id = owner
+        let widget = try await runtime(MockTransport { _ in XCTFail("Unexpected GET"); return (500, "") })
+        let app = VehicleObservationService(layout: layout, clock: { Fixture.now })
+        let task = Task {
+            try await app.resolveAddress(identity: id) { _ in
+                await entered.signal()
+                try await Task.sleep(for: .seconds(4))
+                return "不应写入"
+            }
+        }
+        await entered.wait()
+        task.cancel()
+        let card = try await widget.readForWidgetProvider(timeline: true) { _ in "小组件已恢复" }
+        XCTAssertEqual(card.projection?.address, "小组件已恢复")
+        _ = await task.result
+        XCTAssertEqual(try ledger.load().observed?.address, "小组件已恢复")
+    }
+
+    func testLateGeocodeAfterGPSCycleSwitchAndLogoutIsDiscarded() async throws {
+        try cachePosition()
+        let widget = try await runtime(MockTransport { _ in XCTFail("Unexpected GET"); return (500, "") })
+        let db = ledger, id = owner, clock = time
+        let reset = try await widget.readForWidgetProvider(timeline: true) { _ in
+            clock.advance(1)
+            let now = clock.now.gwmMilliseconds
+            try db.update(identity: id, nowMs: now) { state, _ in
+                ProjectionBuilder.merge(.init(capturedAtMs: now - 1, gpsEnabled: false), into: &state, identity: id, nowMs: now)
+                ProjectionBuilder.merge(.init(capturedAtMs: now, latitude: 30, longitude: 120), into: &state, identity: id, nowMs: now)
+            }
+            return "关闭前的地址"
+        }
+        XCTAssertNil(reset.projection?.address)
+        let lifecycle = SessionIdentityService(store: store)
+        let switched = try await widget.readForWidgetProvider(timeline: true) { _ in
+            try await lifecycle.switchActiveVIN(to: Fixture.otherVIN, expectedEpoch: "first")
+            return "上一辆车"
+        }
+        XCTAssertEqual(switched.projection?.identity.vin, Fixture.otherVIN)
+        XCTAssertNil(switched.projection?.address)
+        try store.seed(Fixture.session())
+        try cachePosition()
+        let loggedOut = try await widget.readForWidgetProvider(timeline: true) { _ in
+            try await lifecycle.signOut()
+            return "上一账号"
+        }
+        XCTAssertEqual(loggedOut.state, .signedOut)
+        XCTAssertNil(loggedOut.projection)
+    }
+
     func testTimelineAttemptIntervalIncludesFailuresAndRecoversWithoutChangingVehicleTime() async throws {
         let clock = time
         let mock = MockTransport { request in

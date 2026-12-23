@@ -186,7 +186,7 @@ struct WidgetSettingsView: View {
             VehicleWidgetCard(
                 rangeKm: value.rangeKm, evRangeKm: value.evRangeKm,
                 fuelRangeKm: value.fuelRangeKm,
-                tireNormal: value.tireNormal, windowsClosed: value.windowsClosed, address: value.address,
+                tireNormal: value.tireNormal, windowsClosed: value.windowsClosed, address: value.widgetAddress,
                 fetchLabel: value.fetchLabel,
                 status: snapshot.statusText,
                 artwork: snapshot.artwork

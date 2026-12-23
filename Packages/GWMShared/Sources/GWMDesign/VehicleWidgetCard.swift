@@ -126,14 +126,18 @@ public struct VehicleWidgetCard<Controls: View>: View {
 
     private var location: some View {
         HStack(spacing: 4) {
-            Image(systemName: "location.fill").accessibilityHidden(true)
-            MarqueeLine(address ?? "—", font: UIFont.systemFont(ofSize: 11, weight: .medium),
-                        progress: addressScroll, height: 15)
+            if let address {
+                Image(systemName: "location.fill").accessibilityHidden(true)
+                MarqueeLine(address, font: UIFont.systemFont(ofSize: 11, weight: .medium),
+                            progress: addressScroll, height: 15)
+            } else {
+                Spacer(minLength: 0)
+            }
             Text(fetchLabel).monospacedDigit().layoutPriority(1).foregroundStyle(.secondary)
         }
         .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("位置 \(address ?? "未知")，\(fetchLabel)")
+        .accessibilityLabel(Text(address.map { "位置 " + $0 + "，" + fetchLabel } ?? fetchLabel))
     }
 }
 

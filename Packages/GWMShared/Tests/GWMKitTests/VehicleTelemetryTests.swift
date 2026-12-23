@@ -89,6 +89,8 @@ final class VehicleTelemetryTests: XCTestCase {
         ProjectionBuilder.merge(off, into: &state, identity: owner, nowMs: stamp + 1)
         XCTAssertNil(state.observed?.address)
         XCTAssertNil(state.observed?.addressLocale)
+        XCTAssertNil(state.addressAnchor)
+        XCTAssertNil(ProjectionBuilder.build(state, nowMs: stamp + 1)?.widgetAddress)
         XCTAssertNil(state.snapshot?.latitude)
         XCTAssertNil(state.snapshot?.longitude)
     }

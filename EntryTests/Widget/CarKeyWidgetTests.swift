@@ -168,9 +168,29 @@ final class CarKeyWidgetTests: XCTestCase {
         XCTAssertEqual(late.current, expired)
     }
 
+    func testAddressPendingIsPresentationOnlyAndDoesNotHideFetchTime() throws {
+        var value = sample
+        value.hasPosition = true
+        let missing = WidgetSnapshot(state: .stale, projection: value)
+        let pending = try vehicle(CarKeyEntry(snapshot: missing, at: now))
+        XCTAssertEqual(pending.address, "地址待更新")
+        XCTAssertEqual(pending.fetchLabel, value.fetchLabel)
+        XCTAssertNil(missing.projection?.address)
+        value.address = "旧位置"
+        value.addressLocale = WidgetProjection.addressLanguage
+        XCTAssertEqual(value.widgetAddress, "地址待更新")
+        value.addressLocale = WidgetProjection.addressMarker
+        XCTAssertEqual(value.widgetAddress, "旧位置")
+        value.hasPosition = false
+        let hidden = try vehicle(CarKeyEntry(snapshot: .init(state: .ready, projection: value), at: now))
+        XCTAssertNil(hidden.address)
+        XCTAssertEqual(hidden.fetchLabel, pending.fetchLabel)
+    }
+
     func testLongAddressAddsOrderedScrollFramesToTheTimeline() throws {
         var value = sample
         value.address = "重庆市两江新区金开大道与人和大道交叉口地下停车场"
+        value.addressLocale = WidgetProjection.addressMarker
         let snapshot = WidgetSnapshot(state: .ready, projection: value)
         let plan = CarKeyTimeline(snapshot: snapshot, at: now)
         XCTAssertEqual(plan.reloadAfter, now.addingTimeInterval(WidgetSnapshot.routineReloadInterval))

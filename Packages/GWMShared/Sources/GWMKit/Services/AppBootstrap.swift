@@ -286,11 +286,24 @@ extension VehicleRuntime {
     /// Only a successful, non-preview provider read can acknowledge this installation.
     /// Failure to persist this optional receipt must never hide a valid snapshot.
     public func readForWidgetProvider(timeline: Bool, started: Date? = nil) async throws -> WidgetSnapshot {
+        #if os(iOS)
+        return try await readForWidgetProvider(timeline: timeline, started: started) { try await $0.reverseGeocode() }
+        #else
+        return try await readForWidgetProvider(timeline: timeline, started: started, geocode: nil)
+        #endif
+    }
+
+    func readForWidgetProvider(timeline: Bool, started: Date? = nil, geocode: AddressLookup?) async throws -> WidgetSnapshot {
         guard role == .widget else { throw BootstrapFailure.configuration }
         if timeline {
             let deadline = (started ?? clock()).gwmMilliseconds + CommandReconciler.requestTimeoutMs
-            do { try await service.refreshTimelineIfNeeded(deadlineMs: deadline) }
+            let owner: ProjectionIdentity?
+            do { owner = try await service.refreshTimelineIfNeeded(deadlineMs: deadline) }
             catch { throw BootstrapFailure.mapped(error) }
+            // Never borrow time from the status read. Leave room for the final local snapshot.
+            if let owner, let geocode, !Task.isCancelled, clock().gwmMilliseconds < deadline - 100 {
+                _ = try? await observations.resolveAddress(identity: owner, deadlineMs: deadline - 100, geocode: geocode)
+            }
         }
         // A timeline or account transition may have changed the store during the request.
         let snapshot = try await widgetSnapshot(allowDueReadback: false)

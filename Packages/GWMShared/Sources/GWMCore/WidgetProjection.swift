@@ -130,6 +130,20 @@ public struct WidgetProjection: Codable, Sendable, Equatable {
     /// at the current sample, which is how a coordinate-datum fix reaches an existing install.
     public static let addressMarker = "zh-CN@gcj02"
     public var addressLocale: String?
+    /// Derived when building the card. Raw vehicle coordinates never enter a widget entry.
+    public var hasPosition: Bool?
+
+    public var resolvedAddress: String? {
+        guard addressLocale == Self.addressMarker,
+              let text = address?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
+
+    public var widgetAddress: String? {
+        guard hasPosition != false else { return nil }
+        return resolvedAddress ?? (hasPosition == true ? "地址待更新" : nil)
+    }
+
     public var locked: Bool?
     public var trunkOpen: Bool?
     public var sentinelOn: Bool?

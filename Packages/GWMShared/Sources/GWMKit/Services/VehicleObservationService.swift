@@ -66,7 +66,7 @@ private final class VehicleChanges: Sendable {
 
 public struct VehicleObservationService: Sendable {
     let store: CommandLedgerStore
-    private let clock: @Sendable () -> Date
+    let clock: @Sendable () -> Date
     private let diagnosticCounter = DiagnosticsLog.Counter()
     private let imported = OSAllocatedUnfairLock(initialState: Optional<ProjectionIdentity>.none)
 
@@ -128,18 +128,6 @@ public struct VehicleObservationService: Sendable {
         try store.update(identity: identity, nowMs: clock().gwmMilliseconds) { state, _ in
             try Task.checkCancellation()
             if state.lastRead == nil { state.refreshFailed = true }
-        }
-    }
-
-    public func saveAddress(_ text: String, for identity: ProjectionIdentity, latitude: Double, longitude: Double) async throws {
-        let address = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !address.isEmpty else { return }
-        try store.update(identity: identity, nowMs: clock().gwmMilliseconds) { state, _ in
-            try Task.checkCancellation()
-            guard state.snapshot?.latitude == latitude, state.snapshot?.longitude == longitude,
-                  state.observed?.identity == identity else { throw SessionIdentityFailure.stale }
-            state.observed?.address = address
-            state.observed?.addressLocale = WidgetProjection.addressMarker
         }
     }
 }

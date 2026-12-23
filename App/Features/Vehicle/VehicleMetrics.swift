@@ -34,9 +34,7 @@ enum VehicleText {
     /// keeps its own short placeholder.
     static func address(_ screen: VehicleScreen, identity: ProjectionIdentity) -> String {
         guard VehiclePlace(screen)?.identity.matches(identity) == true else { return "暂无车辆位置" }
-        guard let address = screen.projection?.address?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !address.isEmpty else { return "暂无详细地址" }
-        return address
+        return screen.projection?.resolvedAddress ?? "地址待更新"
     }
 }
 

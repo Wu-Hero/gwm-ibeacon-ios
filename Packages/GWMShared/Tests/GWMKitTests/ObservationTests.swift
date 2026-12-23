@@ -98,6 +98,76 @@ final class ObservationTests: ServiceTestCase {
         XCTAssertEqual(state.snapshot?.tires?.rightFrontKPa, 243)
     }
 
+    func testAddressUsesLookupPointAcrossDriftAndStorageRoundTrips() async throws {
+        let id = try XCTUnwrap(store.load()?.vehicleIdentity)
+        func fix(_ latitude: Double, _ offset: Int64) throws {
+            try ledger.update(identity: id, nowMs: base) { state, _ in
+                let sample = VehicleSnapshot(capturedAtMs: base + offset, latitude: latitude, longitude: 120)
+                ProjectionBuilder.merge(sample, into: &state, identity: id, nowMs: base)
+            }
+        }
+        try fix(30, -3)
+        try fix(30.0001, -2)
+        // An 11 m change while the lookup was in flight must not throw the result away.
+        try await observer.saveAddress("  停车场  ", for: id, latitude: 30, longitude: 120)
+        let anchor = try XCTUnwrap(ledger.load().addressAnchor)
+        XCTAssertEqual(anchor.point.latitude, 30)
+        try fix(30.00026, -1) // ~29 m from the lookup, not from the preceding sample.
+        let near = try ledger.load()
+        XCTAssertEqual(near.snapshot?.latitude, 30.00026)
+        XCTAssertEqual(near.observed?.address, "停车场")
+        XCTAssertEqual(near.addressAnchor, anchor)
+        try fix(30.00028, 0) // ~31 m, even though the last hop was only 2 m.
+        let moved = try ledger.load()
+        XCTAssertNil(moved.observed?.address)
+        XCTAssertNil(moved.observed?.addressLocale)
+        XCTAssertNotEqual(moved.addressAnchor?.id, anchor.id)
+        XCTAssertEqual(ProjectionBuilder.build(moved, nowMs: base)?.widgetAddress, "地址待更新")
+    }
+
+    func testLegacyAddressOnlyInheritsPreviousFixWithCurrentDatum() throws {
+        let id = try XCTUnwrap(store.load()?.vehicleIdentity)
+        for marker in [WidgetProjection.addressMarker, WidgetProjection.addressLanguage, nil] {
+            var old = CommandLedger(identity: id)
+            old.snapshot = VehicleSnapshot(capturedAtMs: base - 2, latitude: 30, longitude: 120)
+            old.observed = WidgetProjection(version: 1, sampleAtMs: base - 2, generatedAtMs: base,
+                                            identity: id, address: "旧停车场")
+            old.observed?.addressLocale = marker
+            var state = try JSONDecoder().decode(CommandLedger.self, from: JSONEncoder().encode(old))
+            XCTAssertNil(state.addressAnchor)
+            let trusted = marker == WidgetProjection.addressMarker
+            XCTAssertEqual(ProjectionBuilder.build(state, nowMs: base)?.widgetAddress, trusted ? "旧停车场" : "地址待更新")
+            ProjectionBuilder.merge(.init(capturedAtMs: base - 1, latitude: 30.00026, longitude: 120),
+                                    into: &state, identity: id, nowMs: base)
+            XCTAssertEqual(state.addressAnchor?.point.latitude, trusted ? 30 : 30.00026)
+            XCTAssertEqual(state.observed?.address, trusted ? "旧停车场" : nil)
+            ProjectionBuilder.merge(.init(capturedAtMs: base, latitude: 30.00028, longitude: 120),
+                                    into: &state, identity: id, nowMs: base)
+            XCTAssertNil(state.observed?.address)
+        }
+    }
+
+    func testInvalidPartialAndOlderFixesDoNotInvalidateAddress() async throws {
+        let id = try XCTUnwrap(store.load()?.vehicleIdentity)
+        try ledger.update(identity: id, nowMs: base) { state, _ in
+            ProjectionBuilder.merge(.init(capturedAtMs: base - 4, latitude: 30, longitude: 120),
+                                    into: &state, identity: id, nowMs: base)
+        }
+        try await observer.saveAddress("当前位置", for: id, latitude: 30, longitude: 120)
+        var state = try ledger.load()
+        let original = state.addressAnchor
+        for sample in [VehicleSnapshot(capturedAtMs: base - 5, gpsEnabled: false),
+                       VehicleSnapshot(capturedAtMs: base - 3, latitude: 32),
+                       VehicleSnapshot(capturedAtMs: base - 2, latitude: 0, longitude: 0),
+                       VehicleSnapshot(capturedAtMs: base - 1, latitude: 92, longitude: 120),
+                       VehicleSnapshot(capturedAtMs: base, locked: true)] {
+            ProjectionBuilder.merge(sample, into: &state, identity: id, nowMs: base)
+            XCTAssertEqual(state.addressAnchor, original)
+            XCTAssertEqual(state.observed?.address, "当前位置")
+            XCTAssertEqual(state.snapshot?.latitude, 30)
+        }
+    }
+
     func testGeocoderRejectsMovedCarAndChangedEpoch() async throws {
         let id = try XCTUnwrap(store.load()?.vehicleIdentity)
         for i in 0...1 {

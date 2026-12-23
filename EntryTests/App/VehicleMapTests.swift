@@ -65,7 +65,8 @@ final class VehicleMapTests: XCTestCase {
         let now: Int64 = 1_760_000_000_000
         var snapshot = VehicleSnapshot(capturedAtMs: now, latitude: 25, longitude: 40)
         snapshot.sampleTimesMs = ["position": now - 299_999]
-        let card = WidgetProjection(version: 1, generatedAtMs: now, identity: owner, address: " 示例公园 ")
+        var card = WidgetProjection(version: 1, generatedAtMs: now, identity: owner, address: " 示例公园 ")
+        card.addressLocale = WidgetProjection.addressMarker
         let screen = VehicleScreen(session: .ready(owner), snapshot: snapshot, projection: card)
         XCTAssertEqual(VehicleText.address(screen, identity: owner), "示例公园")
         XCTAssertEqual(VehicleText.fetchLabel(screen), "—")
@@ -93,6 +94,24 @@ final class VehicleMapTests: XCTestCase {
         let result = await ParkingImageDecoder.shared.decode(data)
         let photo = try XCTUnwrap(result)
         XCTAssertLessThanOrEqual(photo.width, 1_440)
+    }
+
+    func testAddressChangeReloadsWidgetAndMatchesLocalPreviewWithoutChangingFetchMinute() {
+        let sample = VehicleSnapshot(capturedAtMs: 500, latitude: 30, longitude: 120)
+        var value = WidgetProjection(version: 1, sampleAtMs: 500, generatedAtMs: 600, identity: owner)
+        value.hasPosition = false
+        let absent = WidgetContent(.init(session: .ready(owner), projection: value))
+        value.hasPosition = true
+        let pending = VehicleScreen(session: .ready(owner), snapshot: sample, projection: value)
+        XCTAssertNotEqual(absent, WidgetContent(pending))
+        XCTAssertEqual(VehicleText.address(pending, identity: owner), "地址待更新")
+        let preview = WidgetSnapshot.preview(pending, for: owner, artwork: nil, at: .now)
+        XCTAssertEqual(preview.projection?.widgetAddress, "地址待更新")
+        value.address = "停车场"
+        value.addressLocale = WidgetProjection.addressMarker
+        let ready = VehicleScreen(session: .ready(owner), snapshot: sample, projection: value)
+        XCTAssertNotEqual(WidgetContent(pending), WidgetContent(ready))
+        XCTAssertEqual(VehicleText.address(ready, identity: owner), value.widgetAddress)
     }
 
     @MainActor

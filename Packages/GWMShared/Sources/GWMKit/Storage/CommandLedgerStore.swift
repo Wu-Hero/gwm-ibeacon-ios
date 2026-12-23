@@ -10,6 +10,8 @@ public struct CommandLedger: Codable, Sendable, Equatable {
     public var entries: [CommandLedgerEntry] = []
     var observed: WidgetProjection?
     var snapshot: VehicleSnapshot?
+    /// Fixed WGS-84 reference for the saved address, or the pending lookup area.
+    var addressAnchor: AddressAnchor?
     var summary: VehicleSummary?
     var refreshFailed: Bool?
     var lastRead: StatusReadLease?
@@ -27,7 +29,7 @@ public struct CommandLedger: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, identity, version, lastStartMs, entries, observed
         case lastStatusAttemptAtMs, lastStatusOutcome, lastStatusResultID
-        case snapshot, summary, refreshFailed, lastRead, lastWidgetActions
+        case snapshot, addressAnchor, summary, refreshFailed, lastRead, lastWidgetActions
     }
 
     public init(from decoder: Decoder) throws {
@@ -42,6 +44,7 @@ public struct CommandLedger: Codable, Sendable, Equatable {
         entries = try values.decode([CommandLedgerEntry].self, forKey: .entries)
         observed = try values.decodeIfPresent(WidgetProjection.self, forKey: .observed)
         snapshot = try values.decodeIfPresent(VehicleSnapshot.self, forKey: .snapshot)
+        addressAnchor = try values.decodeIfPresent(AddressAnchor.self, forKey: .addressAnchor)
         summary = try values.decodeIfPresent(VehicleSummary.self, forKey: .summary)
         refreshFailed = try values.decodeIfPresent(Bool.self, forKey: .refreshFailed)
         lastStatusAttemptAtMs = try values.decodeIfPresent(Int64.self, forKey: .lastStatusAttemptAtMs)
@@ -51,7 +54,7 @@ public struct CommandLedger: Codable, Sendable, Equatable {
         lastWidgetActions = try values.decodeIfPresent([String: String].self, forKey: .lastWidgetActions)
         // After logout the only retained value may be the global send time.
         guard version >= 0, version < Int.max, (lastStartMs ?? 0) >= 0,
-              identity != nil || (entries.isEmpty && observed == nil && snapshot == nil && summary == nil
+              identity != nil || (entries.isEmpty && observed == nil && snapshot == nil && addressAnchor == nil && summary == nil
                   && lastRead == nil && lastWidgetActions == nil && lastStatusAttemptAtMs == nil
                   && lastStatusOutcome == nil && lastStatusResultID == nil),
               summary == nil || summary?.vin == identity?.vin,

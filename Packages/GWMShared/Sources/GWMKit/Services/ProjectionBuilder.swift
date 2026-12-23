@@ -100,16 +100,22 @@ enum ProjectionBuilder {
             times["position"] = captured
             value.address = nil
             value.addressLocale = nil
-        } else if let lat = sample.latitude, let lon = sample.longitude,
-                  (-90...90).contains(lat), (-180...180).contains(lon), lat != 0 || lon != 0,
-                  captured > (times["position"] ?? 0) {
-            if lat != full.latitude || lon != full.longitude {
+            ledger.addressAnchor = nil
+        } else if let point = VehiclePoint(sample), captured > (times["position"] ?? 0) {
+            // Before anchors existed, any movement invalidated a saved address. Only a
+            // current-datum result can therefore inherit the PREVIOUS fix on upgrade.
+            if ledger.addressAnchor == nil, value.resolvedAddress != nil, let old = VehiclePoint(full) {
+                ledger.addressAnchor = AddressAnchor(old)
+            }
+            let moved = ledger.addressAnchor?.point.covers(point) != true
+            if moved { ledger.addressAnchor = AddressAnchor(point) }
+            if moved || value.resolvedAddress == nil {
                 value.address = nil
                 value.addressLocale = nil
             }
             full.gpsEnabled = sample.gpsEnabled
-            full.latitude = lat
-            full.longitude = lon
+            full.latitude = point.latitude
+            full.longitude = point.longitude
             times["position"] = captured
         }
         if let locked = sample.locked, captured > (value.lockSampleAtMs ?? 0) {
@@ -158,6 +164,7 @@ enum ProjectionBuilder {
         value.version = ledger.version
         value.generatedAtMs = nowMs
         value.refreshFailed = ledger.refreshFailed
+        value.hasPosition = VehiclePoint(ledger.snapshot) != nil
         let times = ledger.snapshot?.sampleTimesMs ?? [:]
         value.windowsSampleAtMs = times["windows"]
         if let latest = value.sampleAtMs {

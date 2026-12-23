@@ -23,8 +23,7 @@ struct AppServices {
     var startPolling: @MainActor (ProjectionIdentity, @escaping PollHandler) async -> Void
     var stopPolling: @MainActor () async -> Void
     var manualRefresh: @MainActor () async -> Void
-    var geocode: @MainActor (VehiclePlace) async throws -> String?
-    var saveAddress: @MainActor (String, VehiclePlace) async throws -> Void
+    var resolveAddress: @MainActor (VehiclePlace, String?) async throws -> String?
     var parkingInfo: @MainActor (ProjectionIdentity) async throws -> ParkingInfo
     var parkingImage: @MainActor (ParkingPhoto) async throws -> Data = { try await $0.imageData() }
     var runtime: VehicleRuntime?
@@ -65,12 +64,7 @@ struct AppServices {
             },
             stopPolling: { await runtime?.polling.stop() },
             manualRefresh: { await runtime?.polling.manualRefresh() },
-            geocode: { try await $0.reverseGeocode() },
-            saveAddress: { text, place in
-                try await access.observations.saveAddress(
-                    text, for: place.identity, latitude: place.latitude, longitude: place.longitude
-                )
-            },
+            resolveAddress: { try await access.observations.resolveAddress(for: $0, cached: $1) },
             parkingInfo: { try await online().service.parkingInfo(for: $0) },
             runtime: runtime, loginIssue: access.loginIssue, isStandalone: access.isStandalone,
             canQuery: runtime != nil
@@ -105,7 +99,7 @@ struct WidgetContent: Equatable {
         locked = value?.locked
         trunkOpen = value?.trunkOpen
         sentinelOn = value?.sentinelOn
-        address = value?.address
+        address = value?.widgetAddress
         controls = [value?.doorControl, value?.trunkControl, value?.sentinelControl]
         let date = Date(timeIntervalSince1970: Double(value?.generatedAtMs ?? 0) / 1_000)
         canToggleTrunk = ControlRequest.trunk(value).map {
