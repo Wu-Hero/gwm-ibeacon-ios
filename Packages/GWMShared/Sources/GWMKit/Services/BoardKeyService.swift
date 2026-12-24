@@ -201,7 +201,10 @@ public struct BoardKeyService: Sendable {
                 let n = min(BoardFirmwareImage.chunkSize, payload.count - offset)
                 let frame = BoardFirmwareOta.frame(offset: offset, payload: Data(payload[offset..<(offset + n)]))
                 let reply = try await link.writeFrame(frame)
-                let received = BoardJSON.int(try extractData(reply))
+                let ack = try extractData(reply)
+                /* Board ack is {"data":{"received":N}} — parse the nested field,
+                 * falling back to a bare-int data for robustness. */
+                let received = BoardJSON.int(BoardJSON.dict(ack)?["received"]) ?? BoardJSON.int(ack)
                 guard received == offset + n else {
                     throw BoardKeyError(code: .transport, message: "凭据分片确认不连续（\(name)）。")
                 }

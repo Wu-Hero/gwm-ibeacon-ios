@@ -262,7 +262,7 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(BoardFirmwareOta.crc32(Data("123456789".utf8)), 0xcbf4_3926)
 
         let frame = BoardFirmwareOta.frame(offset: 360, payload: Data([0xAA, 0xBB]))
-        XCTAssertEqual(Array(frame.prefix(10)), [0x68, 0x01, 0x00, 0x00, 0x02, 0x00, 0x34, 0x2C, 0xD7, 0xE6])
+        XCTAssertEqual(Array(frame.prefix(10)), [0x68, 0x01, 0x00, 0x00, 0x02, 0x00, 0x98, 0x2C, 0x82, 0x49]) /* crc32([AA,BB]) = 0x49822C98 (zlib-verified) */
         XCTAssertEqual(Array(frame.suffix(2)), [0xAA, 0xBB])
 
         var wrongMagic = imageData
@@ -389,6 +389,7 @@ final class BoardKeyTests: XCTestCase {
         await link.setResponse("devices.list", #"{"ok":true,"data":[{"id":"ab12","label":"手机","connected":false,"blocked":true,"enabled":true,"allowUnlock":true,"allowLock":true}]}"#)
         await link.setResponse("cloud.renewNow", #"{"ok":true,"data":{"accessTokenExpiresAtMs":123,"securityTokenExpiresAtMs":456}}"#)
         await link.setResponse("log.list", #"{"ok":true,"data":{"items":[],"nextSeq":3}}"#)
+        await link.setResponse("devices.update", #"{"ok":true,"data":{"id":"ab12","label":"手机","connected":false,"blocked":true,"enabled":true,"allowUnlock":false,"allowLock":true}}"#)
         let service = BoardKeyService(link: link, now: { 1_000 })
         try await service.bindAdminKey(String(repeating: "a", count: 64))
         let adminKeys = await link.adminKeyList()
@@ -407,7 +408,7 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(sentHid, BoardConfig.recommended.hidMode)
         XCTAssertEqual(sentHold, 3)
         let sentPairSec = await link.intParam("pair.open", "sec")
-        XCTAssertEqual(sentPairSec, 120)
+        XCTAssertEqual(sentPairSec, 300) /* pairOpen(seconds: 999) clamps to the contract max 300 */
         let devices = try await service.devices()
         XCTAssertEqual(devices.first?.stateText, "刚被拒绝，短时拉黑中")
         _ = try await service.updateDevice(BoardDevicePatch(id: "ab12", allowUnlock: false))
