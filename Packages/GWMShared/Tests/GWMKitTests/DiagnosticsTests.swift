@@ -391,4 +391,53 @@ final class DiagnosticsTests: ServiceTestCase {
         XCTAssertEqual(events.map { $0.version }, [1, nil])
         XCTAssertEqual(events.map { $0.outcome }, ["nonEnvelope", "decryptFailed"])
     }
+
+    func testCheckinAndRenewalSanitizeClosedFields() throws {
+        let log = DiagnosticsLog(layout: layout, now: { Fixture.now })
+        try log.append(DiagnosticEvent(ts: now, kind: "checkin", source: "query",
+                                       http: 401, code: "401", outcome: "failed"))
+        try log.append(DiagnosticEvent(ts: now, kind: "checkin", source: "submit",
+                                       http: 200, code: "500123", outcome: "failed"))
+        try log.append(DiagnosticEvent(ts: now, kind: "checkin", source: "app",
+                                       http: 9999, code: "private-code", outcome: "failed"))
+        try log.append(DiagnosticEvent(ts: now, kind: "checkin", outcome: "failed"))
+        try log.append(DiagnosticEvent(ts: now, kind: "checkinRenewal", source: "access",
+                                       code: "private", outcome: "changed"))
+        try log.append(DiagnosticEvent(ts: now, kind: "checkinRenewal", source: "private-source",
+                                       outcome: "unexpected"))
+
+        let disk = try Data(contentsOf: log.fileURL(for: Fixture.now))
+        let report = try log.report()
+        let exported = try log.export()
+        for text in [String(decoding: disk, as: UTF8.self), String(decoding: exported, as: UTF8.self)] {
+            for forbidden in ["500123", "private-code", "private-source", "private"] {
+                XCTAssertFalse(text.contains(forbidden), text)
+            }
+        }
+
+        for events in [try diagnosticEvents(disk), report.recent, try diagnosticEvents(exported)] {
+            let checks = events.filter { $0.kind == "checkin" }
+            XCTAssertEqual(checks.count, 4)
+            let queryChecks = checks.filter { $0.source == "query" }
+            XCTAssertEqual(queryChecks.count, 1)
+            XCTAssertEqual(queryChecks.first?.http, 401)
+            XCTAssertEqual(queryChecks.first?.code, "401")
+            let submitChecks = checks.filter { $0.source == "submit" }
+            XCTAssertEqual(submitChecks.count, 1)
+            XCTAssertEqual(submitChecks.first?.http, 200)
+            XCTAssertNil(submitChecks.first?.code)
+            let legacy = checks.filter { $0.source == nil }
+            XCTAssertEqual(legacy.count, 2)
+            XCTAssertTrue(legacy.allSatisfy { $0.http == nil && $0.code == nil && $0.outcome == "failed" })
+            for event in events where event.kind == "checkin" || event.kind == "checkinRenewal" {
+                XCTAssertNil(event.status)
+                XCTAssertNil(event.operationID)
+            }
+            let renewals = events.filter { $0.kind == "checkinRenewal" }
+            XCTAssertEqual(Set(renewals.map(\.outcome)), Set(["changed", "missing"]))
+            XCTAssertEqual(Set(renewals.map(\.source)), Set(["access", nil]))
+            XCTAssertTrue(renewals.allSatisfy { $0.http == nil && $0.code == nil })
+        }
+        XCTAssertEqual(report.attempts, 0)
+    }
 }

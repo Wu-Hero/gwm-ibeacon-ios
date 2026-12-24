@@ -144,4 +144,18 @@ final class CheckinSettingsTests: XCTestCase {
         XCTAssertFalse(controller.enabled)
         XCTAssertEqual(controller.message, "已关闭")
     }
+
+    @MainActor
+    func testAuthFailureMessageAppearsThroughSignNow() async throws {
+        let fixture = try await makeService(enabled: false, replies: [(401, #"{"code":401}"#)])
+        let controller = CheckinController(service: fixture.service, now: { [instant] in instant },
+                                           calendar: calendar)
+        await controller.signNow()
+        XCTAssertEqual(controller.message, "签到授权已失效，请重新登录后再试")
+        XCTAssertFalse(controller.enabled)
+        let paths = await fixture.transport.seenPaths()
+        XCTAssertEqual(paths, ["/community-u/v1/app/uc/sign/info"])
+        let view = CheckinSettingsView(checkin: controller)
+        XCTAssertNotNil(view.body)
+    }
 }

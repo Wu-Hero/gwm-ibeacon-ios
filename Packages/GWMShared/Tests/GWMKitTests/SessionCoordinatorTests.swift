@@ -239,4 +239,74 @@ final class SessionCoordinatorTests: XCTestCase {
             XCTAssertEqual(failure, .missingCredential("ssoToken"))
         }
     }
+
+    func testAccessRefreshObservesGTokenWithoutWritingIt() async throws {
+        let cases: [(String, String)] = [
+            (#"{"code":"000000","data":{"accessToken":"AT-2","gToken":"GT-NEW"}}"#, "changed"),
+            (#"{"code":"000000","data":{"accessToken":"AT-2","gToken":"GT-OLD"}}"#, "same"),
+            (#"{"code":"000000","data":{"accessToken":"AT-2"}}"#, "missing"),
+            (#"{"code":"000000","data":{"accessToken":"AT-2","gToken":"  "}}"#, "missing")
+        ]
+        let fixedNow = now
+        for (body, expected) in cases {
+            let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let store = SessionStore(layout: StorageLayout(root: dir))
+            var session = makeSession()
+            session.gToken = "GT-OLD"
+            try store.seed(session)
+            let transport = ScriptedTransport { _ in (200, body) }
+            let outcome = try await makeCoordinator(transport, store: store).refreshAccessTokenIfNeeded()
+            XCTAssertEqual(outcome, .refreshed(revision: 1))
+            let loaded = try XCTUnwrap(try store.load())
+            XCTAssertEqual(loaded.gToken, "GT-OLD")
+            XCTAssertEqual(loaded.accessToken, "AT-2")
+            XCTAssertEqual(loaded.sessionRevision, 1)
+
+            let log = DiagnosticsLog(layout: store.db.layout, now: { fixedNow })
+            let events = try diagnosticEvents(log.export()).filter { $0.kind == "checkinRenewal" }
+            XCTAssertEqual(events.count, 1)
+            XCTAssertEqual(events.first?.outcome, expected)
+            XCTAssertEqual(events.first?.source, "access")
+        }
+    }
+
+    func testNonAccessAndFailedAccessSkipGTokenObservationAndIgnoreLogFailure() async throws {
+        let fixedNow = now
+        func events(_ store: SessionStore) throws -> [DiagnosticEvent] {
+            try diagnosticEvents(DiagnosticsLog(layout: store.db.layout, now: { fixedNow }).export())
+                .filter { $0.kind == "checkinRenewal" }
+        }
+
+        let securityDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let securityStore = SessionStore(layout: StorageLayout(root: securityDir))
+        try securityStore.seed(makeSession())
+        let security = ScriptedTransport { _ in (200, #"{"code":"000000","data":"SEC-NEW"}"#) }
+        _ = try await makeCoordinator(security, store: securityStore).refreshSecurityTokenIfNeeded(securityPwd: "CIPHER")
+        XCTAssertTrue(try events(securityStore).isEmpty)
+
+        let failDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let failStore = SessionStore(layout: StorageLayout(root: failDir))
+        var initial = makeSession()
+        initial.gToken = "GT-OLD"
+        try failStore.seed(initial)
+        let rejected = ScriptedTransport { _ in (200, #"{"code":"401","message":"bad"}"#) }
+        do {
+            _ = try await makeCoordinator(rejected, store: failStore).refreshAccessTokenIfNeeded()
+            XCTFail("Expected access renewal rejection")
+        } catch let failure as SessionRefreshFailure {
+            guard case .rejected = failure else { throw failure }
+        }
+        XCTAssertTrue(try events(failStore).isEmpty)
+        XCTAssertEqual(try failStore.load()?.gToken, "GT-OLD")
+
+        let blockedDir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let blockedLayout = StorageLayout(root: blockedDir)
+        let blockedStore = SessionStore(layout: blockedLayout)
+        try blockedStore.seed(makeSession())
+        try FileManager.default.createDirectory(at: blockedDir, withIntermediateDirectories: true)
+        try Data("not-a-directory".utf8).write(to: blockedLayout.url("diagnostics"))
+        let ok = ScriptedTransport { _ in (200, #"{"code":"000000","data":{"accessToken":"AT-2","gToken":"GT-NEW"}}"#) }
+        let refreshed = try await makeCoordinator(ok, store: blockedStore).refreshAccessTokenIfNeeded()
+        XCTAssertEqual(refreshed, .refreshed(revision: 1))
+    }
 }

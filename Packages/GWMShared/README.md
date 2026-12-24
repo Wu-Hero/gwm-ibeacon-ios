@@ -1,6 +1,7 @@
 # GWMShared 接入与验证
 
 主 App 通过 `AppBootstrap.application(protectedDataAvailable:)` 取得本地观测、登录诊断和可用的联网运行时。Widget 使用 `AppBootstrap.live(.widget)`。没有业务参数时主 App 仍可读取本机状态和退出，禁止创建带虚假凭证的网络客户端。测试使用临时目录、模拟传输、可控时钟和合成数据。
+- 签到查询状态异常不会当作未签继续提交；明确鉴权失效（HTTP 401 或业务码 `401`/`UNAUTHORIZED`）后对同一 `accessToken` 暂停重试，直到凭据变化。正常 `accessToken` 续期只记录脱敏的 `checkinRenewal` 观察（`missing`/`same`/`changed`），不写回 `gToken`。
 
 ## 七项运行参数与首次安装
 

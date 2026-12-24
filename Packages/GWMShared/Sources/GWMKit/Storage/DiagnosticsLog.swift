@@ -144,7 +144,20 @@ private extension DiagnosticEvent {
         }
         if kind == "checkin" {
             let allowed = ["signed", "already", "failed", "skipped"]
-            return DiagnosticEvent(ts: ts, kind: "checkin", outcome: allowed.contains(outcome) ? outcome : "unknown")
+            return DiagnosticEvent(
+                ts: ts, kind: "checkin",
+                source: source.flatMap { ["query", "submit"].contains($0) ? $0 : nil },
+                http: http.flatMap { (100...599).contains($0) ? $0 : nil },
+                code: code.flatMap { ["0", "000000", "401", "429", "UNAUTHORIZED"].contains($0) ? $0 : nil },
+                outcome: allowed.contains(outcome) ? outcome : "unknown"
+            )
+        }
+        if kind == "checkinRenewal" {
+            let allowed = ["missing", "same", "changed"]
+            return DiagnosticEvent(
+                ts: ts, kind: "checkinRenewal", source: source == "access" ? "access" : nil,
+                outcome: allowed.contains(outcome) ? outcome : "missing"
+            )
         }
         let label = CommandEvent(rawValue: kind)?.rawValue ?? (["read", "status_poll"].contains(kind) ? kind : "other")
         let origin = source.flatMap { CommandLedgerEntry.Source(rawValue: $0)?.rawValue }

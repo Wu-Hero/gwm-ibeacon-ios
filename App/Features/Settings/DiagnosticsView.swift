@@ -238,6 +238,8 @@ private extension DiagnosticEvent {
         case "status_poll" where source == "manual": "App 手动刷新"
         case "status_poll" where source == "initial": "App 首次查询"
         case "status_poll", "read": "App 车况查询"
+        case "checkin": source == "query" ? "签到（查询）" : (source == "submit" ? "签到（提交）" : "签到")
+        case "checkinRenewal": "签到续期观察"
         default: "其他事件"
         }
     }
@@ -276,6 +278,25 @@ private extension DiagnosticEvent {
             case "missingUserId": return "响应缺少 userId" + key
             case "missingSsoToken": return "响应缺少 ssoToken" + key
             default: return "—"
+            }
+        }
+        if kind == "checkin" {
+            let base: String
+            switch outcome {
+            case "signed": base = "签到成功"
+            case "already": base = "今日已签到"
+            case "failed": base = "签到失败"
+            default: base = "已跳过"
+            }
+            let extra = [http.map { "HTTP \($0)" }, code].compactMap { $0 }.joined(separator: " · ")
+            return extra.isEmpty ? base : base + " · " + extra
+        }
+        if kind == "checkinRenewal" {
+            switch outcome {
+            case "missing": return "未返回"
+            case "same": return "未变化"
+            case "changed": return "有变化"
+            default: return "签到记录"
             }
         }
         if outcome == "ok" { return "成功" }

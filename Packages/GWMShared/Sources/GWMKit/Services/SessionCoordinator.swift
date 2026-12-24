@@ -18,10 +18,16 @@ public enum SessionRefreshFailure: Error, Sendable, Equatable {
 
 /// The first exchange and later renewals use the same endpoint and rotation rules.
 struct AccessGrant: Sendable {
+    enum GTokenObservation: Sendable {
+        case missing
+        case nonEmpty(String)
+    }
+
     let token: String
     let expires: Int64
     let ssoToken: String
     let ptToken: String?
+    let gTokenObservation: GTokenObservation
 
     static func exchange(
         gateway: GatewayClient, deviceId: String, phone: String, ssoId: String,
@@ -37,12 +43,20 @@ struct AccessGrant: Sendable {
         }
         let rotatedSSO = data?["ssoToken"]?.stringValue ?? ""
         let rotatedPT = data?["ptToken"]?.stringValue ?? ""
+        let gTokenObservation: GTokenObservation
+        if let raw = data?["gToken"], let text = raw.stringValue,
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            gTokenObservation = .nonEmpty(text)
+        } else {
+            gTokenObservation = .missing
+        }
         let expiry = JWT.expiration(token) ?? now.addingTimeInterval(7 * 24 * 3600)
         guard expiry > now else { throw GatewayFailure.invalidEnvelope }
         return AccessGrant(
             token: token, expires: Int64(expiry.timeIntervalSince1970.rounded()),
             ssoToken: rotatedSSO.isEmpty ? ssoToken : rotatedSSO,
-            ptToken: rotatedPT.isEmpty ? ptToken : rotatedPT
+            ptToken: rotatedPT.isEmpty ? ptToken : rotatedPT,
+            gTokenObservation: gTokenObservation
         )
     }
 }
@@ -197,7 +211,25 @@ public actor SessionCoordinator {
         }
         _ = try remaining(deadlineMs)
         guard let revision = try commit(change, kind: kind, lease: lease, base: session) else { return .stale }
+        if kind == .access, case let .access(grant) = change {
+            recordGTokenObservation(grant.gTokenObservation)
+        }
         return .refreshed(revision: revision)
+    }
+
+    /// Observation only: reads the current gToken to label the log, never writes it.
+    private func recordGTokenObservation(_ observation: AccessGrant.GTokenObservation) {
+        let current = try? store.load()
+        let outcome: String
+        switch observation {
+        case .missing:
+            outcome = "missing"
+        case let .nonEmpty(text):
+            outcome = text == current?.gToken ? "same" : "changed"
+        }
+        let log = DiagnosticsLog(layout: store.db.layout, now: clock)
+        try? log.append(DiagnosticEvent(ts: clock().gwmMilliseconds, kind: "checkinRenewal",
+                                        source: "access", outcome: outcome))
     }
 
     /// Merge only our token's fields. The other token may have advanced the revision

@@ -12,6 +12,25 @@ private struct OfflineScreenTransport: HTTPTransporting {
     }
 }
 
+private actor CheckinScreenTransport: HTTPTransporting {
+    private var calls = 0
+
+    func count() -> Int { calls }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        calls += 1
+        let body: String
+        switch request.url?.lastPathComponent {
+        case "info": body = #"{"code":0,"data":{"todayIsSuccessSign":0}}"#
+        case "sureNew": body = #"{"code":0,"data":{"signId":"screen-sign"}}"#
+        default: throw CancellationError()
+        }
+        let url = request.url ?? URL(string: "https://example.invalid")!
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(body.utf8), response)
+    }
+}
+
 /// Only the transport is replaced. The app still restores, logs in, selects a vehicle and polls normally.
 private actor FirstLaunchTransport: HTTPTransporting {
     private(set) var requests: [String] = []
@@ -51,6 +70,23 @@ private actor FirstLaunchTransport: HTTPTransporting {
 }
 
 final class ScreenTests: XCTestCase {
+    @MainActor
+    private func makeScreenCheckin() async throws -> (CheckinController, CheckinScreenTransport) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("screen-checkin-\(UUID().uuidString)", isDirectory: true)
+        let layout = StorageLayout(root: root, isStandalone: true)
+        try layout.ensureDirectory(root)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let session = SessionFile(status: .active, ssoId: "screen-checkin", accessToken: "at",
+                                  gToken: "gt", deviceId: "dev",
+                                  updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+        try AtomicJSONStore(layout: layout).save(session, to: SessionStore.fileName)
+        let transport = CheckinScreenTransport()
+        let controller = CheckinController(service: CheckinService(layout: layout, transport: transport))
+        await controller.signNow()
+        return (controller, transport)
+    }
+
     @MainActor
     func testUnconfiguredLoginUsesApplicationBootstrap() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -125,7 +161,12 @@ final class ScreenTests: XCTestCase {
         XCTAssertEqual(beforeParking.filter { $0 == "parkingInfoV2" }.count, 1)
         try await capture(ParkingPhotosView(model: model, identity: owner), "parking")
         model.selectTab(.settings)
-        try await capture(RootView(model: model), "settings-connected")
+        let (checkin, checkinTransport) = try await makeScreenCheckin()
+        try await capture(RootView(model: model, checkin: checkin), "settings-connected")
+        let beforeCheckinRender = await checkinTransport.count()
+        try await capture(NavigationStack { CheckinSettingsView(checkin: checkin) }, "checkin-settings")
+        let afterCheckinRender = await checkinTransport.count()
+        XCTAssertEqual(beforeCheckinRender, afterCheckinRender)
         try await capture(NavigationStack { ArtworkSettingsView(model: model, identity: owner) }, "artwork")
         try await capture(NavigationStack { HistoryView(model: model, identity: owner) }, "history")
         try await capture(NavigationStack { DiagnosticsView(model: model, identity: owner) }, "diagnostics")
@@ -370,7 +411,8 @@ final class ScreenTests: XCTestCase {
             ControlView(model: model, screen: screen, identity: owner, expanded: true)
         }, "surround", height: 1480, dark: true)
         model.selectTab(.settings)
-        try await capture(RootView(model: model), "settings", dark: true)
+        let (checkin, _) = try await makeScreenCheckin()
+        try await capture(RootView(model: model, checkin: checkin), "settings", dark: true)
         try await capture(NavigationStack {
             WidgetSettingsView(model: model, screen: screen, identity: owner)
         }, "widget-settings")

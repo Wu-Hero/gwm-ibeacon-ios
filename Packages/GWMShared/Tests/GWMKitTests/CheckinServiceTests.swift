@@ -4,6 +4,12 @@ import GWMCore
 import XCTest
 @testable import GWMKit
 
+private struct CheckinCancelledTransport: HTTPTransporting {
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        throw HTTPTransportError.cancelled
+    }
+}
+
 private actor CheckinStubTransport: HTTPTransporting {
     struct Reply: Sendable {
         let status: Int
@@ -202,13 +208,84 @@ final class CheckinServiceTests: XCTestCase {
         }
     }
 
-    func testUnreadableInfoFallsBackToSubmit() async throws {
-        let fixture = try await makeFixture(
-            [.init("<html>not json</html>"), .init(signed)], at: date(21, 30), enabled: true)
-        let result = await fixture.service.tick()
-        XCTAssertEqual(result.outcome, .signed)
-        let seen = await fixture.seen()
-        XCTAssertEqual(seen.map(\.url), [host + infoPath, host + signPath])
+    func testUnreadableInfoDoesNotSubmit() async throws {
+        for reply in [CheckinStubTransport.Reply("<html>private-body</html>"), .init(#"{"code":500}"#)] {
+            let fixture = try await makeFixture([reply], at: date(21, 30), enabled: true)
+            let result = await fixture.service.tick()
+            guard case .failed = result.outcome else {
+                return XCTFail("Query failure must not submit or report success")
+            }
+            let seen = await fixture.seen()
+            XCTAssertEqual(seen.map(\.url), [host + infoPath])
+            let directory = fixture.layout.directory("diagnostics")
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            let text = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined()
+            XCTAssertTrue(text.contains("\"source\":\"query\""), text)
+            XCTAssertFalse(text.contains("private-body"), text)
+        }
+        let server = try await makeFixture([.init("upstream error", status: 500)], at: date(21, 30), enabled: true)
+        let failed = await server.service.tick()
+        XCTAssertEqual(failed.outcome, .failed("签到查询失败 HTTP 500"))
+        let failedPaths = await server.seen()
+        XCTAssertEqual(failedPaths.map(\.url), [host + infoPath])
+    }
+
+    func testAuthFailurePausesUntilAccessTokenChanges() async throws {
+        let cases: [(reply: CheckinStubTransport.Reply, inQuery: Bool)] = [
+            (.init(#"{"code":401,"message":"auth"}"#), true),
+            (.init("denied", status: 401), true),
+            (.init(#"{"code":"UNAUTHORIZED"}"#), true),
+            (.init(#"{"code":401}"#), false)
+        ]
+        for item in cases {
+            let prefix: [CheckinStubTransport.Reply] = item.inQuery ? [] : [.init(notSigned)]
+            let fixture = try await makeFixture(
+                prefix + [item.reply, .init(notSigned), .init(signed)], at: date(21, 30), enabled: true
+            )
+            let first = await fixture.service.tick()
+            XCTAssertEqual(first.outcome, .failed("签到授权已失效，请重新登录后再试"))
+
+            for _ in 0..<4 {
+                let manual = await fixture.service.tick(force: true)
+                XCTAssertEqual(manual.outcome, .failed("签到授权已失效，请重新登录后再试"))
+                let auto = await fixture.service.tick()
+                XCTAssertEqual(auto.outcome, .failed("签到授权已失效，请重新登录后再试"))
+            }
+            let pausedCount = (await fixture.seen()).count
+            XCTAssertEqual(pausedCount, item.inQuery ? 1 : 2)
+
+            let rotated = SessionFile(status: .active, ssoId: "u-1", accessToken: "access-2",
+                                      gToken: "g-1", deviceId: "device-1", updatedAtMs: 1_760_000_000_000)
+            try AtomicJSONStore(layout: fixture.layout).save(rotated, to: SessionStore.fileName)
+            let resumed = await fixture.service.tick(force: true)
+            XCTAssertEqual(resumed.outcome, .signed)
+            let resumedCount = (await fixture.seen()).count
+            XCTAssertEqual(resumedCount, pausedCount + 2)
+        }
+    }
+
+    func testOrdinaryRejectionAndCancelledQueryDoNotPauseOrLogFailure() async throws {
+        let ordinary = try await makeFixture(
+            [.init(notSigned), .init(#"{"code":500123,"message":"风控拦截"}"#), .init(notSigned), .init(signed)],
+            at: date(21, 30), enabled: true
+        )
+        let first = await ordinary.service.tick()
+        XCTAssertEqual(first.outcome, .failed("签到失败 500123 风控拦截"))
+        let second = await ordinary.service.tick(force: true)
+        XCTAssertEqual(second.outcome, .signed)
+        let ordinaryCount = (await ordinary.seen()).count
+        XCTAssertEqual(ordinaryCount, 4)
+
+        let fixture = try await makeFixture(at: date(21, 30), enabled: true)
+        let clock = fixture.clock
+        let service = CheckinService(layout: fixture.layout, transport: CheckinCancelledTransport(),
+                                     clock: { clock.now }, calendar: fixture.calendar)
+        let cancelled = await service.tick(force: true)
+        XCTAssertEqual(cancelled.outcome, .waiting)
+        let log = DiagnosticsLog(layout: fixture.layout, now: { clock.now })
+        let exported = try log.export()
+        let events = try diagnosticEvents(exported)
+        XCTAssertTrue(events.allSatisfy { $0.kind != "checkin" })
     }
 
     func testSubmitAcceptsDocumentedSuccessCodesAndReportsFailures() async throws {
