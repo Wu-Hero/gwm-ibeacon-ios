@@ -233,6 +233,14 @@ public struct BoardKeyService: Sendable {
         _ = try await request("event.subscribe", ["enabled": enabled])
     }
 
+    /// Board modem AT diagnostics (modem.status → {result}). The board serializes
+    /// this with renew/send (B9), so it can take up to ~30 s.
+    public func modemStatus() async throws -> String {
+        let data = try await request("modem.status")
+        if let d = BoardJSON.dict(data) { return BoardJSON.string(d["result"]) ?? "" }
+        return BoardJSON.string(data) ?? ""
+    }
+
     // MARK: Per-phone RSSI calibration
 
     public func calRead() async throws -> BoardCalSample {

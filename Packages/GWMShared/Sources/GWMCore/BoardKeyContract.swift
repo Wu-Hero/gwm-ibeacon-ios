@@ -520,6 +520,80 @@ public struct BoardEvent: Equatable, Sendable {
     public let sim: Bool?
 }
 
+/// Batch 4: one point of the live RSSI curve (from rssiTrace event pushes).
+public struct BoardRssiSample: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let atMs: Int64        // phone clock when the push arrived
+    public let med: Int           // sliding-window median RSSI (dBm)
+    public let state: String?     // IDLE|OUTSIDE|INSIDE
+    public let enter: Int?
+    public let exit: Int?
+    public let simulated: Bool    // prox.sim injection
+
+    public init(id: UUID = UUID(), atMs: Int64, med: Int, state: String? = nil,
+                enter: Int? = nil, exit: Int? = nil, simulated: Bool = false) {
+        self.id = id
+        self.atMs = atMs
+        self.med = med
+        self.state = state
+        self.enter = enter
+        self.exit = exit
+        self.simulated = simulated
+    }
+
+    /// Maps an rssiTrace event push; nil for other events or when no median is present.
+    public init?(event: BoardEvent, atMs: Int64) {
+        guard event.kind == .rssiTrace, let med = event.med else { return nil }
+        self.init(atMs: atMs, med: med, state: event.state,
+                  enter: event.enter, exit: event.exit, simulated: event.sim == true)
+    }
+}
+
+public extension BoardStatus {
+    /// Batch 4: board boot wall-time estimate. uptimeMs is the board's monotonic
+    /// runtime; anchoring it to the phone clock is an estimate (board time may drift).
+    func bootSummary(nowMs: Int64) -> String? {
+        guard uptimeMs > 0 else { return nil }
+        let bootDate = Date(timeIntervalSince1970: Double(max(0, nowMs - uptimeMs)) / 1000)
+        let totalMinutes = Int(uptimeMs / 60_000)
+        let runText = totalMinutes >= 60 ? "\(totalMinutes / 60) 小时 \(totalMinutes % 60) 分" : "\(totalMinutes) 分钟"
+        return "已运行 \(runText) · 约于 \(bootDate.formatted(date: .abbreviated, time: .shortened)) 启动"
+    }
+}
+
+/// Batch 4: UI filter buckets for the board log page.
+public enum BoardLogCategory: String, CaseIterable, Sendable {
+    case all, cloud, management, proximity, other
+
+    public var title: String {
+        switch self {
+        case .all: return "全部"
+        case .cloud: return "云端/车控"
+        case .management: return "管理"
+        case .proximity: return "接近"
+        case .other: return "其他"
+        }
+    }
+}
+
+public extension BoardLogItem {
+    var displayCategory: BoardLogCategory {
+        switch kind {
+        case "cloud": return .cloud
+        case "mgmt", "ota", "cfg": return .management
+        case "prox": return .proximity
+        default: return .other
+        }
+    }
+}
+
+public extension Array where Element == BoardLogItem {
+    /// Latest entry matching the predicate; log pages are stored oldest-first (seq ascending).
+    func latestLog(where predicate: (BoardLogItem) -> Bool) -> BoardLogItem? {
+        reversed().first(where: predicate)
+    }
+}
+
 // MARK: - Admin key auth
 
 public enum BoardKeyAuth {

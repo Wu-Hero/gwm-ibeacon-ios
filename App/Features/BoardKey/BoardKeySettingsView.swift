@@ -3,6 +3,7 @@ import GWMKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import Charts
 
 struct BoardKeySettingsView: View {
     @State private var controller: BoardKeyController
@@ -12,6 +13,10 @@ struct BoardKeySettingsView: View {
     @State private var showFirmwarePicker = false
     @State private var firmwareFileError: String?
     @State private var forgetCandidate: BoardBoundDevice?
+    @State private var renameCandidate: BoardBoundDevice?
+    @State private var renameText = ""
+    @State private var logCategory: BoardLogCategory = .all
+    @State private var logReverseOrder = true
 
     init() {
         let layout = try? AppBootstrap.applicationLayout(
@@ -24,11 +29,14 @@ struct BoardKeySettingsView: View {
         List {
             connectionSection
             devicesSection
+            fieldVerifySection
             policySection
             calibrationSection
+            rssiPanelSection
             cloudSection
             firmwareSection
             logsSection
+            selfCheckSection
             maintenanceSection
         }
         .navigationTitle("蓝牙钥匙（车载板）")
@@ -63,6 +71,20 @@ struct BoardKeySettingsView: View {
             Button("取消", role: .cancel) {}
         } message: { _ in
             Text("解除后这台手机不再触发板子的解锁/闭锁。")
+        }
+        .alert(
+            "重命名手机",
+            isPresented: Binding(
+                get: { renameCandidate != nil },
+                set: { if !$0 { renameCandidate = nil } }
+            ),
+            presenting: renameCandidate
+        ) { device in
+            TextField("名称（最长 31 字符）", text: $renameText)
+            Button("保存") { Task { await controller.renameDevice(device, to: renameText) } }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("名称写入板端白名单（devices.update），只影响本页显示，最长 31 个字符。")
         }
         .fileImporter(isPresented: $showFirmwarePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             handleFirmwarePick(result)
@@ -135,6 +157,12 @@ struct BoardKeySettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(device.label).font(.body.weight(.medium))
+                        Text("· \(String(device.id.suffix(6)))")
+                            .font(.caption.monospaced()).foregroundStyle(.secondary)
+                        if device.id == controller.status?.slotDeviceId {
+                            Text("占槽中")
+                                .font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                        }
                         Spacer()
                         Text(device.stateText).font(.caption).foregroundStyle(.secondary)
                     }
@@ -142,21 +170,30 @@ struct BoardKeySettingsView: View {
                         get: { device.enabled },
                         set: { value in Task { await controller.update(device, enabled: value) } }
                     ))
+                    .disabled(controller.isUiBusy)
                     Toggle("允许解锁", isOn: Binding(
                         get: { device.allowUnlock },
                         set: { value in Task { await controller.update(device, allowUnlock: value) } }
                     ))
+                    .disabled(controller.isUiBusy)
                     Toggle("允许闭锁", isOn: Binding(
                         get: { device.allowLock },
                         set: { value in Task { await controller.update(device, allowLock: value) } }
                     ))
+                    .disabled(controller.isUiBusy)
                     Text(device.calibrationSummary)
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button("踢出当前连接") { Task { await controller.kick(device) } }
-                            .disabled(!device.connected || controller.busy)
+                            .disabled(!device.connected || controller.isUiBusy)
+                        Button("重命名") {
+                            renameText = device.label
+                            renameCandidate = device
+                        }
+                        .disabled(controller.isUiBusy)
                         Spacer()
                         Button("解绑", role: .destructive) { forgetCandidate = device }
+                            .disabled(controller.isUiBusy)
                     }
                     .font(.footnote)
                 }
@@ -214,12 +251,32 @@ struct BoardKeySettingsView: View {
         return controller.devices.first
     }
 
+    /// Batch 4: the cal target must be THIS phone (single-iPhone self-calibration);
+    /// measuring another phone's threshold with this phone's RSSI is a product error.
+    private var calibrationTargetMismatch: Bool {
+        guard let slot = controller.status?.slotDeviceId, let target = selectedCalibrationDevice else { return false }
+        return target.id != slot
+    }
+
     private var calibrationSection: some View {
         Section("RSSI 标定（按手机分别保存）") {
-            Text("1. 按一下板上 BOOT 键进入标定模式（约 180 秒，HID 会断开，广播改为仅管理/标定服务）。\n2. 回到本页点“连接”（App 以唯一 BLE 连接接入，不需要第二台手机）。\n3. 选择要标定的手机，按 1 米 → 3 米 → 5 米 → 口袋/遮挡逐档采样；保存后该手机使用自己的阈值，其他手机继续用全局阈值。")
+            Text("1. 到车旁按一下板上 BOOT 键：车钥匙会暂时断开（正常现象），板子开始 180 秒倒计时（再按一次 BOOT 会提前退出）。\n2. 拿着这台手机回本页点“连接”（App 是唯一 BLE 连接，不需要第二台手机）。\n3. 确认标定对象是本机，按 1 米 → 3 米 → 5 米 → 口袋/遮挡逐档采样（每档保持不动约 4 秒）。\n4. 核对建议阈值后保存，再点“结束标定模式并恢复 HID”。")
                 .font(.footnote).foregroundStyle(.secondary)
+            if controller.connected, !controller.devices.isEmpty {
+                if let expires = controller.calDeadlineMs {
+                    LabeledContent("标定剩余（估算）", value: controller.calCountdownText)
+                        .font(.callout.weight(.semibold))
+                }
+                if calibrationTargetMismatch {
+                    Text("注意：标定测的是当前连接手机的蓝牙信号。请把标定对象改为本机（占槽手机），否则会把这台手机测到的阈值写到别的手机名下。")
+                        .font(.footnote).foregroundStyle(.red)
+                }
+            }
             if controller.devices.isEmpty {
-                Text("连接板子后显示可标定的已绑定手机。").font(.footnote).foregroundStyle(.secondary)
+                Text(controller.connected
+                     ? "还没有绑定手机：先在上方“打开配对窗口”完成本机配对，再按 BOOT 进入标定模式。"
+                     : "标定前需要先连接板子（连接后此处显示可标定的手机）。")
+                    .font(.footnote).foregroundStyle(.secondary)
             } else {
                 Picker("标定对象", selection: Binding(
                     get: { controller.calibrationDeviceId ?? controller.devices.first?.id ?? "" },
@@ -281,6 +338,117 @@ struct BoardKeySettingsView: View {
                 }
                 .font(.footnote)
             }
+        }
+    }
+
+    // MARK: Batch 4 (现场验证 / RSSI 曲线 / 一键自检)
+
+    private var fieldVerifySection: some View {
+        Section("现场验证三步") {
+            fieldVerifyRow(
+                1, "走近车辆：手机自动回连并占用连接槽",
+                satisfied: controller.status?.slotDeviceId != nil,
+                hint: "“车载板”区显示占槽手机即通过；手机不装 App 也能回连（系统蓝牙配对即可）。"
+            )
+            fieldVerifyRow(
+                2, "走远（10 米外）：板子判定离开并自动闭锁",
+                satisfied: controller.logs.latestLog { $0.kind == "cloud" && $0.result == "lockSent" } != nil,
+                hint: "需已写入云端凭据；日志出现 cloud · lockSent（http=200 code=000000）即通过。"
+            )
+            fieldVerifyRow(
+                3, "走近回来：板子判定进入并自动解锁",
+                satisfied: controller.logs.latestLog { $0.kind == "cloud" && $0.result == "unlockSent" } != nil,
+                hint: "日志出现 cloud · unlockSent 即通过；若出现 unlockFailed/回退请看日志详情。"
+            )
+            if let last = controller.logs.latestLog(where: { $0.kind == "cloud" && $0.result.hasSuffix("Sent") }) {
+                LabeledContent("最近车控", value: "\(last.result) · \(timeText(last.atMs))")
+            }
+            Text("三步按顺序各走一遍即完成现场验证；闭锁失败板子会自动退避重试，断连兜底也会持续补发。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func fieldVerifyRow(_ index: Int, _ title: String, satisfied: Bool, hint: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: satisfied ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(satisfied ? .green : .secondary)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("第 \(index) 步：\(title)").font(.subheadline)
+                Text(hint).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var rssiPanelSection: some View {
+        Section("RSSI 曲线（事件推送，约 1 秒一个点）") {
+            if controller.rssiSamples.isEmpty {
+                Text("连接板子并订阅事件后，接近判定的滑动中位 RSSI 会画在这里；配合标定页观察 1/3/5 米档位差与口袋遮挡衰减。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                rssiChart
+                let latest = controller.rssiSamples.last!
+                LabeledContent("当前", value: "\(latest.med) dBm · \(latest.state ?? "--")\(latest.simulated ? " · 注入" : "")")
+                if let enter = latest.enter, let exit = latest.exit {
+                    LabeledContent("生效阈值", value: "进入 \(enter) / 离开 \(exit) dBm")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rssiChart: some View {
+        let samples = Array(controller.rssiSamples.suffix(120))
+        let newest = samples.last
+        let values = samples.map(\.med)
+            + [newest?.enter].compactMap { $0 }
+            + [newest?.exit].compactMap { $0 }
+        let low = Double(values.min() ?? -100) - 5
+        let high = Double(values.max() ?? -40) + 5
+        Chart {
+            ForEach(samples) { sample in
+                LineMark(
+                    x: .value("时间", Date(timeIntervalSince1970: Double(sample.atMs) / 1000)),
+                    y: .value("RSSI", sample.med)
+                )
+                .foregroundStyle(.blue)
+                .interpolationMethod(.catmullRom)
+            }
+            if let enter = newest?.enter {
+                RuleMark(y: .value("进入阈值", enter))
+                    .foregroundStyle(.green)
+            }
+            if let exit = newest?.exit {
+                RuleMark(y: .value("离开阈值", exit))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .chartYScale(domain: low...max(low + 10, high))
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 4))
+        }
+        .frame(height: 180)
+    }
+
+    private var selfCheckSection: some View {
+        Section("一键自检") {
+            Button(controller.selfCheckRunning ? "自检中…" : "开始自检") {
+                Task { await controller.runSelfCheck() }
+            }
+            .disabled(!controller.connected || controller.selfCheckRunning)
+            ForEach(controller.selfCheckItems) { item in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: item.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(item.passed ? .green : .red)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title).font(.subheadline)
+                        Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Text("自检全部为只读查询：不发车控、不写配置、不消耗 4G 业务流量；modem.status 由板子串行执行 AT（约 10–30 秒）。")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -347,19 +515,36 @@ struct BoardKeySettingsView: View {
 
     private var logsSection: some View {
         Section("板端日志（环形，最多 200 条，脱敏）") {
+            if let boot = controller.status?.bootSummary(nowMs: controller.nowMs) {
+                LabeledContent("板子本次开机", value: boot)
+            }
+            Picker("筛选", selection: $logCategory) {
+                ForEach(BoardLogCategory.allCases, id: \.self) { category in
+                    Text(category.title).tag(category)
+                }
+            }
+            Toggle("最新在前", isOn: $logReverseOrder)
             Button("重新拉取日志") { Task { await controller.loadLogs() } }
                 .disabled(!controller.connected || controller.busy)
-            if controller.logs.isEmpty {
-                Text("暂无日志").font(.footnote).foregroundStyle(.secondary)
+            if filteredLogs.isEmpty {
+                Text(controller.logs.isEmpty ? "暂无日志" : "当前筛选无日志")
+                    .font(.footnote).foregroundStyle(.secondary)
             } else {
                 ShareLink(item: controller.exportedLogs) {
-                    Label("导出脱敏日志", systemImage: "square.and.arrow.up")
+                    Label("导出脱敏日志（按时间正序）", systemImage: "square.and.arrow.up")
                 }
-                ForEach(controller.logs) { item in
+                ForEach(filteredLogs) { item in
                     Text(item.exportLine).font(.caption.monospaced()).lineLimit(3)
                 }
             }
         }
+    }
+
+    /// Batch 4: log page filter + ordering (board returns oldest-first).
+    private var filteredLogs: [BoardLogItem] {
+        var items = controller.logs.filter { logCategory == .all || $0.displayCategory == logCategory }
+        if logReverseOrder { items.reverse() }
+        return items
     }
 
     private var maintenanceSection: some View {

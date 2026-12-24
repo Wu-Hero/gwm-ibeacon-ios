@@ -130,7 +130,7 @@ final class BoardKeyTests: XCTestCase {
 
     func testProvisionUsesShardedFieldProtocol() async throws {
         let mock = MockBoardLink()
-        mock.setResponse("cloud.commit", #"{"id":9,"ok":true,"cmd":"cloud.commit","data":{"provisioned":true}}"#)
+        await mock.setResponse("cloud.commit", #"{"id":9,"ok":true,"cmd":"cloud.commit","data":{"provisioned":true}}"#)
         let service = BoardKeyService(link: mock)
         guard case .success(let provision) = BoardCloudProvision.make(session: activeSession(), controlCredential: "ENC'PWD") else {
             return XCTFail("expected success")
@@ -150,7 +150,7 @@ final class BoardKeyTests: XCTestCase {
 
     func testProvisionShardAckMismatchThrows() async throws {
         let mock = MockBoardLink()
-        mock.setFrameReply(#"{"id":0,"ok":true,"data":{"received":0}}"#) // never advances
+        await mock.setFrameReply(#"{"id":0,"ok":true,"data":{"received":0}}"#) // never advances
         let service = BoardKeyService(link: mock)
         guard case .success(let provision) = BoardCloudProvision.make(session: activeSession(), controlCredential: "ENC") else {
             return XCTFail("expected success")
@@ -188,7 +188,7 @@ final class BoardKeyTests: XCTestCase {
 
     func testResponsesWithoutOkFieldAreRejected() async throws {
         let mock = MockBoardLink()
-        mock.setResponse("status.get", #"{"id":1,"cmd":"status.get"}"#) // missing ok
+        await mock.setResponse("status.get", #"{"id":1,"cmd":"status.get"}"#) // missing ok
         let service = BoardKeyService(link: mock)
         do {
             _ = try await service.status()
@@ -200,7 +200,7 @@ final class BoardKeyTests: XCTestCase {
 
     func testBareErrorCodeUsesChineseDefaultMessage() async throws {
         let mock = MockBoardLink()
-        mock.setResponse("status.get", #"{"id":1,"ok":false,"error":"authRequired","message":"authRequired"}"#)
+        await mock.setResponse("status.get", #"{"id":1,"ok":false,"error":"authRequired","message":"authRequired"}"#)
         let service = BoardKeyService(link: mock)
         do {
             _ = try await service.status()
@@ -480,5 +480,60 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(after, before + 1)
         let abort = await link.commandList().last
         XCTAssertEqual(abort, "ota.abort")
+    }
+
+    // MARK: Batch 4 (RSSI curve / log helpers / boot summary / modem status)
+
+    func testRssiSampleFromEvent() {
+        let trace = BoardJSON.event(parseJSON(
+            #"{"event":"rssiTrace","state":"INSIDE","med":-63,"enter":-60,"exit":-72,"sim":true}"#
+        ))
+        let sample = trace.flatMap { BoardRssiSample(event: $0, atMs: 1_700_000_000_000) }
+        XCTAssertEqual(sample?.med, -63)
+        XCTAssertEqual(sample?.state, "INSIDE")
+        XCTAssertEqual(sample?.enter, -60)
+        XCTAssertEqual(sample?.exit, -72)
+        XCTAssertEqual(sample?.simulated, true)
+        let prox = BoardJSON.event(parseJSON(#"{"event":"proximity","type":"unlock","result":"accepted"}"#))
+        XCTAssertNil(prox.flatMap { BoardRssiSample(event: $0, atMs: 0) })
+        let noMedian = BoardJSON.event(parseJSON(#"{"event":"rssiTrace","state":"IDLE"}"#))
+        XCTAssertNil(noMedian.flatMap { BoardRssiSample(event: $0, atMs: 0) })
+    }
+
+    func testLogCategoryAndLatestHelpers() {
+        let items = [
+            BoardLogItem(seq: 1, atMs: 100, kind: "cloud", result: "unlockSent"),
+            BoardLogItem(seq: 2, atMs: 200, kind: "mgmt", result: "kick"),
+            BoardLogItem(seq: 3, atMs: 300, kind: "prox", result: "enter"),
+            BoardLogItem(seq: 4, atMs: 400, kind: "weird", result: "x"),
+        ]
+        XCTAssertEqual(items[0].displayCategory, .cloud)
+        XCTAssertEqual(items[1].displayCategory, .management)
+        XCTAssertEqual(items[2].displayCategory, .proximity)
+        XCTAssertEqual(items[3].displayCategory, .other)
+        XCTAssertEqual(items.latestLog(where: { $0.kind == "cloud" })?.seq, 1)
+        XCTAssertEqual(items.latestLog(where: { $0.kind == "weird" })?.seq, 4)
+        XCTAssertNil(items.latestLog(where: { $0.kind == "missing" }))
+    }
+
+    func testBootSummaryEstimatesFromUptime() {
+        var status = BoardStatus(
+            firmwareVersion: "4.0.20", uptimeMs: 0, hidMode: 1, slotDeviceId: nil,
+            blockedCount: 0, cloudProvisioned: true, accessTokenDays: 6, securityTokenDays: 29,
+            flow: nil, lastEvent: nil, lastCommand: nil
+        )
+        XCTAssertNil(status.bootSummary(nowMs: 1_700_000_000_000))
+        status.uptimeMs = 3_600_000 * 2 + 60_000
+        let summary = status.bootSummary(nowMs: 1_700_000_000_000)
+        XCTAssertTrue(summary?.contains("2 小时") == true)
+    }
+
+    func testModemStatusReadsResultField() async throws {
+        let link = MockBoardLink()
+        await link.setResponse("modem.status", #"{"ok":true,"data":{"result":"AT+CGMM => ML307C\n+CPIN: READY"}}"#)
+        let service = BoardKeyService(link: link)
+        let out = try await service.modemStatus()
+        XCTAssertTrue(out.contains("ML307C"))
+        XCTAssertTrue(out.contains("+CPIN: READY"))
     }
 }

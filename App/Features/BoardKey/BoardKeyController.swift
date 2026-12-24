@@ -39,6 +39,11 @@ final class BoardKeyController {
     var firmwareImage: BoardFirmwareImage?
     var firmwareVersionInput = ""
 
+    // Batch 4: live RSSI curve + one-tap self-check state
+    var rssiSamples: [BoardRssiSample] = [] // oldest first, capped ~180 points
+    var selfCheckItems: [BoardSelfCheckItem] = []
+    var selfCheckRunning = false
+
     // Per-phone RSSI calibration (single-iPhone self-calibration via board calibration mode)
     static let calibrationStepTitles = ["1 米 手持/桌面", "3 米 手持", "5 米 手持", "1 米 口袋/遮挡"]
     var calibrationDeviceId: String?
@@ -84,6 +89,13 @@ final class BoardKeyController {
     }
 
     var connected: Bool { service != nil && phase == .ready }
+    var isUiBusy: Bool { busy || calBusy || calSampling } /* batch 3 A7: one flag for all cross-feature buttons */
+    var calDeadlineMs: Int64?   /* local estimate of the board's 180 s cal window */
+    var calCountdownText: String {
+        guard let deadline = calDeadlineMs else { return "--" }
+        let remain = max(0, deadline - clock())
+        return String(format: "%d:%02d", remain / 60000, (remain / 1000) % 60)
+    }
     var exportedLogs: String { logs.map(\.exportLine).joined(separator: "\n") }
     var canProvisionCloud: Bool {
         guard let layout else { return false }
@@ -115,6 +127,8 @@ final class BoardKeyController {
         resetCalibration()
         calNotice = nil
         errorMessage = nil
+        rssiSamples = []
+        selfCheckItems = []
         notice = "与板子的连接已断开（单槽已释放，手机可正常回连）。"
     }
 
@@ -133,6 +147,9 @@ final class BoardKeyController {
             }
             lastEventText = "流量：累计 \(event.total ?? 0) 字节，熔断 \(event.tripped == true ? "是" : "否")"
         case .rssiTrace:
+            if let sample = BoardRssiSample(event: event, atMs: clock()) {
+                appendRssiSample(sample)
+            }
             lastEventText = "RSSI：\(event.state ?? "-") med \(event.med ?? 0) dBm（生效 \(event.enter ?? 0)/\(event.exit ?? 0)，\(event.sim == true ? "注入" : "真实")）"
         }
     }
@@ -213,12 +230,109 @@ final class BoardKeyController {
         phase = .idle
         status = nil
         devices = []
+        rssiSamples = []
+        selfCheckItems = []
         pairExpiresAtMs = nil
     }
 
     func clearMessages() {
         errorMessage = nil
         notice = nil
+    }
+
+    var nowMs: Int64 { clock() } /* batch 4: boot-time estimate anchor */
+
+    // MARK: Batch 4 (rename / RSSI curve / self-check)
+
+    /// Board `devices.update` accepts a label (≤31 chars); renaming only affects
+    /// how the phone is displayed in this app and in devices.list.
+    func renameDevice(_ device: BoardBoundDevice, to newLabel: String) async {
+        let trimmed = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "名称不能为空。"
+            return
+        }
+        await update(device, label: String(trimmed.prefix(31)))
+    }
+
+    private func appendRssiSample(_ sample: BoardRssiSample) {
+        rssiSamples.append(sample)
+        if rssiSamples.count > 180 {
+            rssiSamples.removeFirst(rssiSamples.count - 180)
+        }
+    }
+
+    struct BoardSelfCheckItem: Identifiable, Equatable {
+        let id: Int
+        let title: String
+        let passed: Bool
+        let detail: String
+    }
+
+    /// Batch 4: read-only self check. Never sends vehicle commands and never
+    /// writes config; modem.status is serialized on the board (B9) and may take ~30 s.
+    func runSelfCheck() async {
+        guard !selfCheckRunning else { return }
+        guard connected, let service else {
+            selfCheckItems = [BoardSelfCheckItem(id: 0, title: "蓝牙管理与鉴权", passed: false, detail: "请先连接板子并完成鉴权")]
+            return
+        }
+        selfCheckRunning = true
+        defer { selfCheckRunning = false }
+        var items: [BoardSelfCheckItem] = []
+        func append(_ id: Int, _ title: String, _ passed: Bool, _ detail: String) {
+            items.append(BoardSelfCheckItem(id: id, title: title, passed: passed, detail: detail))
+            selfCheckItems = items
+        }
+        append(0, "蓝牙管理与鉴权", true, "已连接并完成管理鉴权")
+        do {
+            let s = try await service.status()
+            status = s
+            append(1, "状态查询 status.get", true, "固件 \(s.firmwareVersion) · 已运行 \(Int(s.uptimeMs / 1000)) 秒")
+        } catch {
+            append(1, "状态查询 status.get", false, message(error))
+        }
+        do {
+            let c = try await service.config()
+            config = c
+            draftConfig = c
+            append(2, "策略读取 config.get", c.validationError() == nil, "进入 \(c.enterRssi) / 离开 \(c.exitRssi) dBm")
+        } catch {
+            append(2, "策略读取 config.get", false, message(error))
+        }
+        do {
+            let list = try await service.devices()
+            devices = list
+            append(3, "绑定列表 devices.list", !list.isEmpty, "\(list.count) 台绑定手机")
+        } catch {
+            append(3, "绑定列表 devices.list", false, message(error))
+        }
+        do {
+            try await service.subscribeEvents(true)
+            append(4, "事件订阅 event.subscribe", true, "接近/设备/流量/RSSI 推送已开启")
+        } catch {
+            append(4, "事件订阅 event.subscribe", false, message(error))
+        }
+        do {
+            let out = try await service.modemStatus()
+            let hasModel = out.contains("ML307")
+            let simReady = out.contains("+CPIN: READY")
+            let registered = out.range(of: "+CEREG: \\s*\\d+,\\s*1", options: .regularExpression) != nil
+            let passed = hasModel && simReady && registered
+            var facts: [String] = []
+            facts.append(hasModel ? "模组在位" : "未识别模组")
+            facts.append(simReady ? "SIM 就绪" : "SIM 未就绪")
+            facts.append(registered ? "已驻网" : "未驻网")
+            append(5, "4G 模组 modem.status", passed, facts.joined(separator: " · "))
+        } catch {
+            append(5, "4G 模组 modem.status", false, message(error))
+        }
+        do {
+            _ = try await service.logs(sinceSeq: 0, limit: 1)
+            append(6, "日志通道 log.list", true, "环形日志可读")
+        } catch {
+            append(6, "日志通道 log.list", false, message(error))
+        }
     }
 
     // MARK: Loading
@@ -360,17 +474,30 @@ final class BoardKeyController {
     }
 
     func resetCalibration() {
+        /* A7: never clear the in-flight locks — that would let two sample
+         * loops run concurrently. Only sample data is reset here. */
         calStepIndex = 0
         calStepMedians = [nil, nil, nil, nil]
         calLiveRssi = nil
         calSuggestedEnter = nil
         calSuggestedExit = nil
         calNotice = nil
-        calSampling = false
-        calBusy = false
+    }
+
+    /// A6: keep the calibration target in sync with the device list (forget,
+    /// disconnect, refresh all can invalidate the selected id).
+    private func reconcileCalibrationSelection() {
+        if let id = calibrationDeviceId, devices.contains(where: { $0.id == id }) { return }
+        calibrationDeviceId = devices.first?.id
+        calStepIndex = 0
+        calStepMedians = [nil, nil, nil, nil]
+        calLiveRssi = nil
+        calSuggestedEnter = nil
+        calSuggestedExit = nil
     }
 
     func beginCalibration(for device: BoardBoundDevice) async {
+        guard !calBusy, !calSampling else { return } /* A7 */
         selectCalibrationDevice(device.id)
         guard let service, connected else {
             calNotice = "请先按板上 BOOT 键进入标定模式（约 180 秒），回到本页点“连接”后再开始。"
@@ -382,12 +509,14 @@ final class BoardKeyController {
                 calNotice = "板子未处于标定模式：请按板上 BOOT 键，再断开并重新连接本页。"
             } else if let rssi = sample.rssi {
                 calLiveRssi = rssi
-                calNotice = "标定模式已就绪，当前 RSSI \(rssi) dBm。按提示逐档采样。"
+                calDeadlineMs = clock() + 180_000 /* batch 4: local countdown */
+                calNotice = "标定模式已就绪，当前 RSSI \(rssi) dBm。剩余约 \(calCountdownText)，请按提示逐档采样。"
             } else {
                 calNotice = "标定模式已就绪，点击“采样当前档”开始。"
             }
         } catch {
             fail(error)
+            calNotice = "检查标定模式失败：\(message(error))"
         }
     }
 
@@ -397,6 +526,7 @@ final class BoardKeyController {
         defer { calSampling = false }
         calNotice = "正在采样「\(currentCalibrationStepTitle)」…请保持手机位置不动"
         var values: [Int] = []
+        var missed = 0
         for index in 0..<16 {
             do {
                 let sample = try await service.calRead()
@@ -409,13 +539,19 @@ final class BoardKeyController {
                     values.append(rssi)
                 }
             } catch {
-                fail(error)
-                return
+                /* A7/批四: single-read hiccups are tolerated (up to 4) instead of
+                 * discarding the whole step; the user stays in "sampling" state. */
+                missed += 1
+                if missed > 4 {
+                    fail(error)
+                    calNotice = "采样中断（蓝牙抖动）：已采 \(values.count) 个样本未保存，请再点一次重采。"
+                    return
+                }
             }
             if index < 15 { try? await Task.sleep(nanoseconds: 250_000_000) }
         }
-        guard !values.isEmpty else {
-            calNotice = "未采集到有效 RSSI，请靠近板子后重试。"
+        guard values.count >= 8 else {
+            calNotice = "有效样本不足（\(values.count)/16，丢失 \(missed)）：请靠近板子后再点一次重采。"
             return
         }
         let sorted = values.sorted()
@@ -429,7 +565,7 @@ final class BoardKeyController {
             calStepMedians[calStepIndex] = median
         }
         recomputeCalibrationSuggestion()
-        calNotice = "「\(currentCalibrationStepTitle)」中位 RSSI \(median) dBm（\(values.count) 个样本）"
+        calNotice = "「\(currentCalibrationStepTitle)」中位 RSSI \(median) dBm（\(values.count) 个样本）。位置不满意可重采本档；满意请点“下一步”或“保存阈值”。"
     }
 
     func nextCalibrationStep() {
@@ -455,19 +591,24 @@ final class BoardKeyController {
     }
 
     func saveCalibration() async {
-        guard !calBusy, let service, let id = calibrationDeviceId,
+        guard !calBusy, !calSampling, let service, let id = calibrationDeviceId,
               let enter = calSuggestedEnter, let exit = calSuggestedExit else { return }
         calBusy = true
         defer { calBusy = false }
         do {
-            let updated = try await service.calSet(id: id, enterRssi: enter, exitRssi: exit)
-            if let updated, let index = devices.firstIndex(where: { $0.id == updated.id }) {
-                devices[index] = updated
+            /* A5: cal.set's reply only carries calibration fields — merge them
+             * into the existing entry instead of overwriting label/switches. */
+            _ = try await service.calSet(id: id, enterRssi: enter, exitRssi: exit)
+            if let index = devices.firstIndex(where: { $0.id == id }) {
+                devices[index].calibrated = true
+                devices[index].enterRssi = enter
+                devices[index].exitRssi = exit
             }
-            calNotice = "已保存标定：进入 \(enter) dBm / 离开 \(exit) dBm"
+            calNotice = "已保存标定：进入 \(enter) dBm / 离开 \(exit) dBm。板子仍在标定模式，请点“结束标定模式并恢复 HID”后才会恢复自动解锁。"
             notice = "该手机已按自身蓝牙 RSSI 保存独立阈值，后续连接将优先使用标定值。"
         } catch {
             fail(error)
+            calNotice = "保存失败：\(message(error))"
         }
     }
 
