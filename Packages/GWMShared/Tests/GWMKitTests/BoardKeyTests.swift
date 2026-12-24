@@ -145,7 +145,8 @@ final class BoardKeyTests: XCTestCase {
         let total = await mock.intParam("cloud.fieldBegin", "total")
         XCTAssertEqual(total, Int(provision.fields["securityExpMs"]!.utf8.count))
         // Expiry travels as a decimal string on the field path; the board parses it with strtoll.
-        XCTAssertEqual(await mock.stringParam("cloud.fieldBegin", "name"), "securityExpMs")
+        let stagedName = await mock.stringParam("cloud.fieldBegin", "name")
+        XCTAssertEqual(stagedName, "securityExpMs")
     }
 
     func testProvisionShardAckMismatchThrows() async throws {
