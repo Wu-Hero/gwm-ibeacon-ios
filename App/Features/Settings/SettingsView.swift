@@ -43,6 +43,12 @@ struct SettingsView: View {
                 }.disabled(model.runtime == nil)
             }
             Section {
+                NavigationLink {
+                    BoardKeySettingsView()
+                } label: {
+                    row("蓝牙钥匙（车载板）", "绑定手机、阈值策略、云端凭据与固件更新", "key.fill", .orange)
+                }
+                .accessibilityIdentifier("boardkey.entry")
                 if let checkin {
                     NavigationLink {
                         CheckinSettingsView(checkin: checkin)
