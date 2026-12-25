@@ -673,7 +673,8 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
         let emoji8 = String(repeating: "😀", count: 8) // 32 bytes
         XCTAssertNil(BoardDeviceLabel.validationError(for: emoji7))
         XCTAssertNotNil(BoardDeviceLabel.validationError(for: emoji8))
-        XCTAssertNil(BoardDeviceLabel.validationError(for: "   "))
+        XCTAssertNotNil(BoardDeviceLabel.validationError(for: "   "))
+        XCTAssertTrue(BoardDeviceLabel.validationError(for: "   ")?.contains("不能为空") == true)
 
         // repairedLabel never splits a Character and always yields <= 31 bytes when trimmed non-empty.
         let repaired = BoardDeviceLabel.repairedLabel(elevenChinese + "😀😀", fallbackID: "fallback123")

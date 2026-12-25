@@ -330,11 +330,9 @@ final class BoardKeyTests: XCTestCase {
         for shortLen in [0, 1, 13, 31, 32, 35, 100, 175, 207] {
             var short = makeSyntheticFirmwareBin(size: 208)
             short = short.subdata(in: 0 ..< shortLen)
-            if shortLen > 0 {
-                short[0] = 0xE9
-                short[12] = 5
-                if shortLen > 13 { short[13] = 0 }
-            }
+            if shortLen > 0 { short[0] = 0xE9 }
+            if shortLen > 12 { short[12] = 5 }
+            if shortLen > 13 { short[13] = 0 }
             guard case .failure(let error) = BoardFirmwareOta.validate(data: short) else {
                 return XCTFail("长度 \(shortLen) 的不完整描述符不应通过")
             }
@@ -476,7 +474,7 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(status.flow?.sinceAckBytes, 500)
         XCTAssertEqual(status.lastEvent, "unlock · accepted")
         XCTAssertEqual(status.lastCommand, "lock · busy")
-        XCTAssertEqual(status.tokenSummary, "access 6 天 · security 29 天")
+        XCTAssertEqual(status.tokenSummary, "登录授权剩余 6 天 · 车控授权剩余 29 天")
 
         // Legacy board without caps stays read-only.
         let legacyStatus = BoardJSON.status(parseJSON(#"{"fwVersion":"3.0","uptimeMs":5,"hidMode":0}"#))
@@ -871,8 +869,10 @@ final class BoardKeyTests: XCTestCase {
         status.uptimeMs = 3_600_000 * 2 + 61_500
         tracker.record(status: status, receivedAtMs: receivedAt + 1_500)
         XCTAssertEqual(tracker.anchor?.phoneReceivedAtMs, receivedAt)
-        let laterSummary = tracker.bootSummary(nowMs: receivedAt + 3_661_000)
-        XCTAssertTrue(laterSummary?.contains("3 小时") == true)
+        let laterSummary = tracker.bootSummary(nowMs: receivedAt + 1_800_000)
+        XCTAssertTrue(laterSummary?.contains("2 小时 31 分") == true, "固定锚点 30 分钟内按时推测算: \(laterSummary ?? "nil")")
+        XCTAssertNil(tracker.bootSummary(nowMs: receivedAt + 1_800_001), "锚点超过 30 分钟后不再外推启动时长")
+        XCTAssertNil(tracker.bootSummary(nowMs: receivedAt + 3_661_000))
         // Anchors from different boots reset; after reboot uptime jumps back far below anchor.
         status.bootId = "boot-2"
         status.uptimeMs = 5_000
