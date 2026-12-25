@@ -332,9 +332,10 @@ final class BoardKeyTransactionTests: XCTestCase {
         link.setProvisionedState(vin: vin, account: account, provisioned: true, cloudRev: 6)
         let service = BoardKeyService(link: link)
         let batch = UUID().uuidString
+        let selected = target()
         let clearOutcome = try await service.clearCloudVerified(
             batchId: batch, expectedBoardId: boardId, expectedBaseRev: 6,
-            hooks: makeHooks(currentTarget: { target() })
+            hooks: makeHooks(currentTarget: { selected })
         )
         XCTAssertEqual(clearOutcome, .cleared(cloudRev: 7))
         let clearCount = link.commandCount("cloud.clear")
@@ -352,7 +353,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         let batch2 = UUID().uuidString
         let outcome2 = try await service2.clearCloudVerified(
             batchId: batch2, expectedBoardId: boardId, expectedBaseRev: 10,
-            hooks: makeHooks(currentTarget: { target() })
+            hooks: makeHooks(currentTarget: { selected })
         )
         XCTAssertEqual(outcome2, .cleared(cloudRev: 11))
         let clearCount2 = link2.commandCount("cloud.clear")
@@ -484,7 +485,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         let linkStart = SimulatedBoardLink()
         do {
             _ = try await BoardKeyService(link: linkStart).provisionVerified(
-                provision: try provision(), target: target(), hooks: makeHooks(sessionGuard: { false })
+                provision: try provision(), target: target, hooks: makeHooks(sessionGuard: { false })
             )
             XCTFail("会话未通过初始核对不得开始")
         } catch let error as BoardKeyError {

@@ -3,6 +3,16 @@ import GWMCore
 import XCTest
 @testable import GWMKit
 
+func syntheticSession(vin: String? = "VIN12345678901234") -> SessionFile {
+    SessionFile(
+        identityEpoch: "epoch-1", sessionRevision: 1, status: .active, ssoId: "sso-user-1",
+        phone: "13800000000", accessToken: "access-token", accessTokenExpiresAt: 1_800_000_000,
+        securityToken: "security-token", securityTokenExpiresAt: 1_850_000_000,
+        ssoToken: "sso-token", deviceToken: "device-token", deviceId: "device-id",
+        vin: vin, updatedAtMs: 1_700_000_000_000
+    )
+}
+
 final class ProgressRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [BoardOtaProgress] = []
@@ -16,10 +26,6 @@ final class BoardKeyTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return root
-    }
-
-    private func activeSession(vin: String? = "VIN12345678901234") -> SessionFile {
-        syntheticSession(vin: vin)
     }
 
     // MARK: Contract / crypto
@@ -80,7 +86,7 @@ final class BoardKeyTests: XCTestCase {
         let link = SimulatedBoardLink()
         link.setStatus("cloudRev", 7)
         let service = BoardKeyService(link: link)
-        guard case .success(let provision) = BoardCloudProvision.make(session: activeSession(), controlCredential: "ENC'PWD") else {
+        guard case .success(let provision) = BoardCloudProvision.make(session: syntheticSession(), controlCredential: "ENC'PWD") else {
             return XCTFail("expected success")
         }
         let target = BoardCloudTargetIdentity(vin: "VIN12345678901234", accountId: "sso-user-1", identityEpoch: "epoch-1")
@@ -148,7 +154,7 @@ final class BoardKeyTests: XCTestCase {
         let link = SimulatedBoardLink()
         link.setFrameAckMode(.wrongReceived)
         let service = BoardKeyService(link: link)
-        guard case .success(let provision) = BoardCloudProvision.make(session: activeSession(), controlCredential: "ENC") else {
+        guard case .success(let provision) = BoardCloudProvision.make(session: syntheticSession(), controlCredential: "ENC") else {
             return XCTFail("expected success")
         }
         let target = BoardCloudTargetIdentity(vin: "VIN12345678901234", accountId: "sso-user-1", identityEpoch: "epoch-1")
@@ -261,7 +267,7 @@ final class BoardKeyTests: XCTestCase {
 
     func testProvisioningUsesActiveSessionOnly() {
         let control = "ENC'PWD"
-        let ok = BoardCloudProvision.make(session: activeSession(), controlCredential: control)
+        let ok = BoardCloudProvision.make(session: syntheticSession(), controlCredential: control)
         guard case .success(let provision) = ok else { return XCTFail("expected success") }
         XCTAssertEqual(provision.fields["vin"], "VIN12345678901234")
         XCTAssertEqual(provision.fields["ssoToken"], "sso-token")
@@ -275,23 +281,23 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(error.code, .notProvisioned)
         XCTAssertEqual(error.message, "当前未登录，无法写入云端凭据。")
 
-        var signedOut = activeSession()
+        var signedOut = syntheticSession()
         signedOut.status = .signedOut
         guard case .failure = BoardCloudProvision.make(session: signedOut, controlCredential: control) else {
             return XCTFail("signed-out session must not provision")
         }
-        guard case .failure(let missing) = BoardCloudProvision.make(session: activeSession(), controlCredential: nil) else {
+        guard case .failure(let missing) = BoardCloudProvision.make(session: syntheticSession(), controlCredential: nil) else {
             return XCTFail("missing control credential must fail")
         }
         XCTAssertTrue(missing.message.contains("secPwdEnc"))
-        var noSSO = activeSession()
+        var noSSO = syntheticSession()
         noSSO.ssoToken = nil
         guard case .failure(let missingSSO) = BoardCloudProvision.make(session: noSSO, controlCredential: control) else {
             return XCTFail("missing ssoToken must fail")
         }
         XCTAssertTrue(missingSSO.message.contains("ssoToken"))
         // Missing deviceId also blocks provisioning (deviceId is a required board field).
-        var emptyDevice = activeSession()
+        var emptyDevice = syntheticSession()
         emptyDevice.deviceId = ""
         XCTAssertTrue(BoardCloudProvision.make(session: emptyDevice, controlCredential: control).isFailure)
     }
