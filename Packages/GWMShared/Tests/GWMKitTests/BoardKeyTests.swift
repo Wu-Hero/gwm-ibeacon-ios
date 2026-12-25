@@ -152,6 +152,7 @@ final class BoardKeyTests: XCTestCase {
 
         // 2. Cloud shard received mismatch: staging aborts via cloud.abort, never commits, reports old config retained.
         let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: "VIN12345678901234", account: "sso-user-1", provisioned: true)
         link.setFrameAckMode(.wrongReceived)
         let service = BoardKeyService(link: link)
         guard case .success(let provision) = BoardCloudProvision.make(session: syntheticSession(), controlCredential: "ENC") else {
