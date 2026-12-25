@@ -656,7 +656,7 @@ final class BoardKeyControllerTests: XCTestCase {
         if case .rolledBack = controllerRb.otaProgress.phase {} else {
             XCTFail("同轮 rolledBack 且运行回旧构建应报告回滚，实际 \(controllerRb.otaProgress.phase)")
         }
-        XCTAssertNil(try BoardKeyStore(layoutRb).load()?.pendingOta)
+        XCTAssertNil(try BoardKeyStore(layout: layoutRb).load()?.pendingOta)
 
         // 3. PENDING_VERIFY + maintenance=boot -> pendingVerification, never .done, metadata kept, single upload.
         let layoutPv = try makeLayout()
@@ -672,7 +672,7 @@ final class BoardKeyControllerTests: XCTestCase {
             XCTFail("PENDING_VERIFY 首启自检未完成只能报待核对，实际 \(controllerPv.otaProgress.phase)")
         }
         XCTAssertEqual(linkPv.commandCount("ota.begin"), 1, "自检未完成绝不自动重传")
-        XCTAssertNotNil(try BoardKeyStore(layoutPv).load()?.pendingOta, "待核对升级保留本地元数据供稍后只读核对")
+        XCTAssertNotNil(try BoardKeyStore(layout: layoutPv).load()?.pendingOta, "待核对升级保留本地元数据供稍后只读核对")
 
         // 4. Maintenance=calibration blocks OTA on normal management connection gate.
         let layoutCal = try makeLayout()
@@ -699,7 +699,7 @@ final class BoardKeyControllerTests: XCTestCase {
         if case .failed = controllerRej.otaProgress.phase {} else {
             XCTFail("ota.end 被板端明确拒绝应 .failed，实际 \(controllerRej.otaProgress.phase)")
         }
-        XCTAssertNil(try BoardKeyStore(layoutRej).load()?.pendingOta)
+        XCTAssertNil(try BoardKeyStore(layout: layoutRej).load()?.pendingOta)
     }
 
     // MARK: Factory reset progress & verification
