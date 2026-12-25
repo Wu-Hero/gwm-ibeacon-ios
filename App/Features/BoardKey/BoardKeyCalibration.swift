@@ -270,10 +270,7 @@ extension BoardKeyController {
                 calNotice = errorMessage
                 return
             }
-            let statusOpt = try? await service.status()
-            if let s = statusOpt {
-                applyStatusSnapshot(s)
-            }
+            _ = try? await refreshStatusForCurrentTarget(service)
             calNotice = "已确认保存：靠近 \(enter) dBm，离开 \(exit) dBm。请点“结束标定并恢复钥匙”。"
             notice = "这台手机将优先使用单独标定的距离设置。"
         } catch {
@@ -314,10 +311,7 @@ extension BoardKeyController {
         do {
             try await service.calClear(id: device.id)
             devices = try await service.devices()
-            let statusOpt = try? await service.status()
-            if let s = statusOpt {
-                applyStatusSnapshot(s)
-            }
+            _ = try? await refreshStatusForCurrentTarget(service)
             calNotice = "已清除这台手机的标定，恢复使用通用距离设置。"
         } catch {
             fail(error)

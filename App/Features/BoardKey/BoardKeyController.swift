@@ -56,6 +56,7 @@ final class BoardKeyController {
     var externalIdentity: ProjectionIdentity?
     var lastCloudOutcome: BoardCloudWriteOutcome?
     var resetPendingVerification = false
+    var bindingSavePending = false
 
     var otaProgress = BoardOtaProgress()
     var firmwareImage: BoardFirmwareImage?
@@ -336,7 +337,6 @@ final class BoardKeyController {
     func handleLinkDropped() {
         guard phase != .idle || service != nil else { return }
         connectionEpoch = UUID()
-        phase = .idle
         service = nil
         if status != nil || !logPager.items.isEmpty {
             lastSnapshotAtMs = clock()
@@ -348,12 +348,37 @@ final class BoardKeyController {
         pairWindowTrackingActive = false
         rssiCurveState = .stopped
         lastRssiSampleAtPhoneMs = nil
+        if case .failed = phase {
+            // 连接失败原因已给出，保留 .failed，不覆盖成误导性的“未连接”。
+            expectedDisconnectNote = nil
+            return
+        }
+        phase = .idle
         if let expected = expectedDisconnectNote {
             notice = expected
-            expectedDisconnectNote = nil
         } else {
             notice = "连接已断开。重新连接后会自动核对未完成的操作。"
         }
+        expectedDisconnectNote = nil
+    }
+
+    /// 后台重连（OTA/云对账/恢复出厂）失败时同步控制器状态，避免仍显示“已连接”但队列已关闭。
+    func handleBackgroundReconnectFailure(service svc: BoardKeyService, epoch: UUID, message text: String) async {
+        guard connectionEpoch == epoch, service != nil, !isExitingFeature else { return }
+        await svc.close()
+        connectionEpoch = UUID()
+        service = nil
+        if phase != .idle { phase = .idle }
+        if status != nil { lastSnapshotAtMs = clock() }
+        resetCalibrationRuntime()
+        calModeActive = false
+        calDeadlineMs = nil
+        pairExpiresAtMs = nil
+        pairWindowTrackingActive = false
+        rssiCurveState = .stopped
+        lastRssiSampleAtPhoneMs = nil
+        expectedDisconnectNote = nil
+        notice = "重新连接车载板失败：\(text)。请靠近设备后重新连接，不会自动重传写入。"
     }
 
     func handleBoardEvent(_ event: BoardEvent) {
@@ -413,6 +438,7 @@ final class BoardKeyController {
         }
         isExitingFeature = false
         exitBox = BoardCancelBox()
+        expectedDisconnectNote = nil
         errorMessage = nil
         notice = nil
         activeOperation = .connect
@@ -438,7 +464,11 @@ final class BoardKeyController {
                 try await svc.authenticate(adminKeyHex: saved.adminKeyHex)
                 phase = .ready
                 lastSnapshotAtMs = nil
-                try? await svc.subscribeEvents(true)
+                do {
+                    try await BoardKeyController.subscribeEventsWithRetry(svc)
+                } catch {
+                    errorMessage = "已连接，但事件订阅失败；设备事件和信号曲线可能不会自动刷新。"
+                }
                 let firstRead = try await reloadAll()
                 persistRecordMetadataAfterVerifiedConnection()
                 await reconcilePersistedMetadataIfNeeded(firstRead)
@@ -487,28 +517,99 @@ final class BoardKeyController {
             let keyHex = BoardKeyAuth.generateAdminKeyHex()
             try await service.bindAdminKey(keyHex)
             try await service.authenticate(adminKeyHex: keyHex)
-            let saved = BoardKeyRecord(adminKeyHex: keyHex, updatedAtMs: clock())
+            let previous = record
+            let saved = BoardKeyRecord(
+                adminKeyHex: keyHex,
+                peripheralId: previous?.peripheralId,
+                label: previous?.label ?? "车载蓝牙钥匙",
+                updatedAtMs: clock(),
+                boardId: nil,
+                pendingCloudOp: previous?.pendingCloudOp,
+                pendingOta: previous?.pendingOta,
+                pendingFactoryReset: false
+            )
             do {
                 try store.save(saved)
                 record = saved
+                bindingSavePending = false
             } catch {
                 record = saved
+                bindingSavePending = true
                 phase = .ready
-                try? await service.subscribeEvents(true)
-                _ = try? await reloadAll()
-                errorMessage = "设备已绑定，但本机未能保存绑定信息。请勿退出 App，先重试保存。"
+                errorMessage = "设备已绑定，但本机未能保存绑定信息。请勿退出 App，先点“重试保存绑定信息”。"
                 return
             }
             phase = .ready
             connectionEpoch = UUID()
             timeTracker.reset()
-            try? await service.subscribeEvents(true)
-            try await reloadAll()
+            do {
+                try await BoardKeyController.subscribeEventsWithRetry(service)
+            } catch {
+                errorMessage = "已绑定，但事件订阅失败；设备事件和信号曲线可能不会自动刷新。"
+            }
+            let firstRead = try await reloadAll()
             persistRecordMetadataAfterVerifiedConnection()
-            notice = "已绑定，管理密钥保存在本机 App 内。"
+            let oldBoardId = previous?.boardId ?? previous?.pendingCloudOp?.boardId ?? previous?.pendingOta?.boardId
+            let newBoardId = status?.boardId
+            let hadPending = previous?.pendingCloudOp != nil || previous?.pendingOta != nil
+            var droppedOldPending = false
+            if hadPending, let oldBoardId, let newBoardId, oldBoardId != newBoardId {
+                // 不同板子的未完成核对记录不能沿用到新板；明确告知而不是静默保留/丢弃。
+                try? store.update { record in
+                    record.pendingCloudOp = nil
+                    record.pendingOta = nil
+                }
+                await refreshRecordFromStore()
+                droppedOldPending = true
+            }
+            let keptSameBoardPending = hadPending && !droppedOldPending
+                && oldBoardId != nil && oldBoardId == newBoardId
+            let keptUnknownBoardPending = hadPending && !droppedOldPending && !keptSameBoardPending
+            await reconcilePersistedMetadataIfNeeded(firstRead)
+            let stillPending = record?.pendingCloudOp != nil || record?.pendingOta != nil
+            if droppedOldPending {
+                notice = "已绑定新设备；与原设备关联的未完成核对记录已清除。管理密钥保存在本机 App 内。"
+            } else if keptSameBoardPending {
+                notice = stillPending
+                    ? "已重新绑定；原待核对记录仍待只读核对，不会自动重写。管理密钥保存在本机 App 内。"
+                    : "已重新绑定，原待核对记录已处理。管理密钥保存在本机 App 内。"
+            } else if keptUnknownBoardPending {
+                notice = "已重新绑定；原未完成核对记录已保留，请稍后只读核对。管理密钥保存在本机 App 内。"
+            } else if errorMessage == nil {
+                notice = "已绑定，管理密钥保存在本机 App 内。"
+            }
         } catch {
             fail(error)
         }
+    }
+
+    func retrySaveBinding() async {
+        guard bindingSavePending, let store, let saved = record else { return }
+        do {
+            try store.save(saved)
+            bindingSavePending = false
+            errorMessage = nil
+            notice = "绑定信息已保存到本机。"
+            if let firstRead = try? await reloadAll() {
+                persistRecordMetadataAfterVerifiedConnection()
+                await reconcilePersistedMetadataIfNeeded(firstRead)
+            }
+        } catch {
+            errorMessage = "绑定信息仍未保存：\(message(error))。请检查本机存储后重试。"
+        }
+    }
+
+    nonisolated static func subscribeEventsWithRetry(_ svc: BoardKeyService) async throws {
+        var lastError: Error = BoardKeyError(code: .transport, message: "事件订阅失败。")
+        for _ in 0..<2 {
+            do {
+                try await svc.subscribeEvents(true)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
     func disconnect() async {
@@ -530,6 +631,7 @@ final class BoardKeyController {
         resetCalibrationRuntime()
         calModeActive = false
         calDeadlineMs = nil
+        expectedDisconnectNote = nil
         await old?.close()
         notice = "管理连接已断开。若要换手机，请同时在系统蓝牙中断开。"
     }
@@ -636,21 +738,58 @@ final class BoardKeyController {
     // MARK: - Loading & status application
 
     func applyStatusSnapshot(_ s: BoardStatus) {
-        status = s
-        timeTracker.record(status: s, receivedAtMs: clock())
-        if s.isModernBoard, let remaining = s.pairRemainingMs {
+        var incoming = s
+        let incomingUnknown = incoming.targetMatch == nil || incoming.targetMatch == .unknown
+        if let old = status, old.isModernBoard, incoming.isModernBoard,
+           let oldBoardId = old.boardId, !oldBoardId.isEmpty, incoming.boardId == oldBoardId,
+           old.cloudRev == incoming.cloudRev,
+           old.cloudProvisioned == incoming.cloudProvisioned,
+           old.vehicleHint == incoming.vehicleHint,
+           incomingUnknown,
+           let oldMatch = old.targetMatch, oldMatch != .unknown,
+           sessionContext.isActive, sessionContext.target != nil {
+            // 无目标参数的 status.get 不代表目标已变化：同板同配置代次时保留上次已核对结果。
+            incoming.targetMatch = oldMatch
+        }
+        status = incoming
+        timeTracker.record(status: incoming, receivedAtMs: clock())
+        if incoming.isModernBoard, let remaining = incoming.pairRemainingMs {
             if remaining <= 0 && pairWindowTrackingActive { pairWindowNote = "配对窗口已关闭。" }
             updatePairDeadline(remainingMs: remaining)
         }
-        calModeActive = s.maintenance == .calibration && (s.calRemainingMs ?? 0) > 0
-        if let remaining = s.calRemainingMs { calDeadlineMs = remaining > 0 ? clock() + Int64(remaining) : nil }
+        calModeActive = incoming.maintenance == .calibration && (incoming.calRemainingMs ?? 0) > 0
+        if let remaining = incoming.calRemainingMs { calDeadlineMs = remaining > 0 ? clock() + Int64(remaining) : nil }
+        if incoming.maintenance == .normal { expectedDisconnectNote = nil }
         evaluatePairWindowProgress()
     }
 
     func refreshStatusIfAvailable(_ service: BoardKeyService) async {
         let epoch = connectionEpoch
-        guard let updated = (try? await service.status()), epoch == connectionEpoch, connected else { return }
-        applyStatusSnapshot(updated)
+        do {
+            _ = try await refreshStatusForCurrentTarget(service, expectedEpoch: epoch)
+        } catch {
+            // 仅后台状态刷新失败：保留现有快照，不覆盖用户正在进行的操作提示。
+        }
+    }
+
+    /// 读取板端状态并携带当前会话目标比对；目标在请求期间变化时不应用旧目标结论。
+    @discardableResult
+    func refreshStatusForCurrentTarget(_ service: BoardKeyService, expectedEpoch: UUID? = nil) async throws -> BoardStatus {
+        await refreshSessionContext()
+        let target = sessionContext.target
+        let s = try await service.status(expectedVin: target?.vin, expectedAccountId: target?.accountId)
+        if let expectedEpoch, expectedEpoch != connectionEpoch { return s }
+        let current = await currentTargetIdentityFresh()
+        if current?.digest != target?.digest {
+            // 会话目标在请求期间变化：保留最新板端数据，但旧的 match/mismatch 结论必须清除。
+            status?.targetMatch = .unknown
+            var cleared = s
+            cleared.targetMatch = .unknown
+            applyStatusSnapshot(cleared)
+        } else {
+            applyStatusSnapshot(s)
+        }
+        return s
     }
 
     @discardableResult
@@ -724,10 +863,18 @@ final class BoardKeyController {
     }
 
     func saveConfig() async {
-        guard canEditBoard, status?.maintenance == .normal else { return }
+        guard canEditBoard else { return }
+        guard status?.maintenance == .normal else {
+            errorMessage = "设备正在维护中，请等待维护结束或先结束标定后再保存设置。"
+            return
+        }
+        guard let expectedRev = status?.configRev else {
+            errorMessage = "无法确认设备配置版本，请刷新后重试，未写入设置。"
+            return
+        }
         await perform(.config) { service in
             let requested = draftConfig
-            _ = try await service.setConfig(requested, expectedRev: status?.configRev)
+            _ = try await service.setConfig(requested, expectedRev: expectedRev)
             let readback = try await service.config()
             savedConfig = readback
             guard readback.matchesSavedValues(requested) else {
@@ -738,8 +885,7 @@ final class BoardKeyController {
             draftConfig = readback
             draftDirty = false
             policyMigrationNotice = nil
-            let s = try await service.status()
-            applyStatusSnapshot(s)
+            let s = try await refreshStatusForCurrentTarget(service)
             let needsRestart = s.pendingRestart == true || (s.activeHidMode != nil && s.activeHidMode != readback.hidMode)
             notice = needsRestart ? "设置已保存，蓝牙设备类型将在重启后生效。" : "设置已保存并核对。"
         }
@@ -769,7 +915,11 @@ final class BoardKeyController {
     }
 
     func openPairWindow(seconds: Int = 120) async {
-        guard canEditBoard, status?.maintenance == .normal else { return }
+        guard canEditBoard else { return }
+        guard status?.maintenance == .normal else {
+            errorMessage = "设备正在维护中，请等待维护结束或先结束标定后再打开配对窗口。"
+            return
+        }
         await perform(.pair) { service in
             // Compare the pre-open baseline with the post-open list, not a stale status.get countdown.
             let baseline = try await service.devices()
@@ -852,6 +1002,10 @@ final class BoardKeyController {
         do {
             try store.save(base)
             record = base
+            if bindingSavePending {
+                bindingSavePending = false
+                errorMessage = nil
+            }
         } catch {
             notice = "未能在本机保存最新绑定信息，仍可查看设备状态。"
         }

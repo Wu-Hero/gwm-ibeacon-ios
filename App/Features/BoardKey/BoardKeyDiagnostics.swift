@@ -78,8 +78,7 @@ extension BoardKeyController {
         }
         do {
             // Status snapshot is authoritative round anchor: logSeq and bootId.
-            let s = try await service.status()
-            applyStatusSnapshot(s)
+            let s = try await refreshStatusForCurrentTarget(service)
             guard let bootID = s.bootId, !bootID.isEmpty else {
                 fieldVerifyNotice = "无法确认设备是否重启，请重新连接后再试。"
                 return
@@ -109,8 +108,7 @@ extension BoardKeyController {
             if activeOperation == .fieldVerify { activeOperation = nil }
         }
         do {
-            let s = try await service.status()
-            applyStatusSnapshot(s)
+            let s = try await refreshStatusForCurrentTarget(service)
 
             var collected: [BoardLogItem] = []
             var anyGap = false
@@ -228,7 +226,7 @@ extension BoardKeyController {
         lastRssiSampleAtPhoneMs = nil
         curveNotice = nil
         do {
-            try await service.subscribeEvents(true)
+            try await BoardKeyController.subscribeEventsWithRetry(service)
             try await service.setProxTrace(perMs: 1000)
             rssiCurveState = .waiting
             curveNotice = "已开启采集，等待设备发送信号。"

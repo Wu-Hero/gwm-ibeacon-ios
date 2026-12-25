@@ -549,10 +549,9 @@ public struct BoardKeyService: Sendable {
             // Clearing persisted metadata is idempotent to retry read-only if local save fails; never causes a rewrite.
             try? await hooks.saveMetadata(nil)
         case .targetMismatch:
-            // Clear only when board positively reported mismatch (terminal for this batch's confirmation).
-            if s.targetMatch == .mismatch || targetNow?.digest != metadata.targetDigest {
-                try? await hooks.saveMetadata(nil)
-            }
+            // 本地目标切换或板端目标不一致都不构成“已确证结果”：保留写前记录，
+            // 由用户切回原目标只读核对，或人工核实后显式清除，避免静默丢失未决写入证据。
+            break
         case .abortedBeforeCommit, .pendingVerification:
             break // Keep metadata for later read-only verification.
         }
@@ -576,9 +575,9 @@ public struct BoardKeyService: Sendable {
     }
 
     /// Use this same readback for both confirmation and the displayed state.
-    public func acknowledgeQuota() async throws -> BoardStatus {
+    public func acknowledgeQuota(expectedVin: String? = nil, expectedAccountId: String? = nil) async throws -> BoardStatus {
         _ = try await request("flow.ackTrip")
-        return try await status()
+        return try await status(expectedVin: expectedVin, expectedAccountId: expectedAccountId)
     }
 
     public func subscribeEvents(_ enabled: Bool) async throws {
@@ -771,7 +770,9 @@ public struct BoardKeyService: Sendable {
         onStatus: @escaping @Sendable (BoardStatus) async -> Void = { _ in },
         maxAttempts: Int = 8,
         intervalNanoseconds: UInt64 = 2_000_000_000,
-        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        expectedVin: String? = nil,
+        expectedAccountId: String? = nil
     ) async -> BoardOtaCheckResult {
         let attempts = max(1, maxAttempts)
         var lastResult: BoardOtaCheckResult = .pendingVerification("尚未完成重连核对")
@@ -780,7 +781,7 @@ public struct BoardKeyService: Sendable {
                 return .pendingVerification("已停止等待，请稍后核对升级结果。")
             }
             do {
-                let s = try await status()
+                let s = try await status(expectedVin: expectedVin, expectedAccountId: expectedAccountId)
                 await onStatus(s)
                 let result = BoardOtaVerifier.evaluate(status: s, metadata: metadata)
                 lastResult = result
@@ -797,7 +798,11 @@ public struct BoardKeyService: Sendable {
                 if !retry { return result }
             } catch {
                 // Board link dropped during reboot: reconnect before next status read.
-                try? await reconnect()
+                do {
+                    try await reconnect()
+                } catch {
+                    return .pendingVerification("重连车载板失败，请重新连接后核对升级结果，不会重新上传。")
+                }
             }
             if attempt < attempts - 1 {
                 // Reconnect if link may have dropped since last successful read; status() failure above already reconnected.

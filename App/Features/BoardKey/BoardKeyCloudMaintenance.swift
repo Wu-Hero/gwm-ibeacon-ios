@@ -40,19 +40,27 @@ extension BoardKeyController {
     private func makeReconnect(
         service svc: BoardKeyService, adminKeyHex: String, flags: [BoardCancelBox]
     ) -> @Sendable () async throws -> Void {
-        return {
+        let epoch = connectionEpoch
+        return { [weak self] in
             for flag in flags where flag.isCancelled {
                 throw BoardKeyError(code: .cancelled, message: "已离开或取消操作，不再重连。")
             }
             if Task.isCancelled { throw BoardKeyError(code: .cancelled) }
-            await svc.close()
-            try await svc.open()
-            for flag in flags where flag.isCancelled {
+            do {
                 await svc.close()
-                throw BoardKeyError(code: .cancelled)
+                try await svc.open()
+                for flag in flags where flag.isCancelled {
+                    await svc.close()
+                    throw BoardKeyError(code: .cancelled)
+                }
+                try await svc.authenticate(adminKeyHex: adminKeyHex)
+                try await BoardKeyController.subscribeEventsWithRetry(svc)
+            } catch {
+                await svc.close()
+                let text = (error as? BoardKeyError)?.message ?? error.localizedDescription
+                await self?.handleBackgroundReconnectFailure(service: svc, epoch: epoch, message: text)
+                throw error
             }
-            try await svc.authenticate(adminKeyHex: adminKeyHex)
-            try? await svc.subscribeEvents(true)
         }
     }
 
@@ -221,13 +229,37 @@ extension BoardKeyController {
     func acknowledgeQuota() async {
         guard canEditBoard else { return }
         await perform(.ackQuota) { service in
-            let readback = try await service.acknowledgeQuota()
-            applyStatusSnapshot(readback)
+            await refreshSessionContext()
+            let target = sessionContext.target
+            let readback = try await service.acknowledgeQuota(
+                expectedVin: target?.vin, expectedAccountId: target?.accountId
+            )
+            let current = await currentTargetIdentityFresh()
+            if current?.digest != target?.digest {
+                status?.targetMatch = .unknown
+            } else {
+                applyStatusSnapshot(readback)
+            }
             if readback.flow?.tripped == false && readback.storageState == .ok {
                 notice = "已解除流量限制，重新开始计量。近 30 天的记录已保留。"
             } else {
                 errorMessage = "未能确认流量限制已解除。请检查设备状态后重试。"
             }
+        }
+    }
+
+    /// 用户人工核实后清除本机待核对云记录；不发送任何板端命令，不改变板端配置。
+    func dismissCloudPendingRecord() async {
+        guard !isUiBusy, let store else { return }
+        do {
+            try store.update { record in
+                guard record.pendingCloudOp != nil else { throw BoardKeyError(code: .notBound) }
+                record.pendingCloudOp = nil
+            }
+            await refreshRecordFromStore()
+            notice = "已清除本机待核对记录；未更改车载板配置。"
+        } catch {
+            errorMessage = "未能清除本机待核对记录：\(message(error))。"
         }
     }
 
@@ -300,7 +332,13 @@ extension BoardKeyController {
             resetPendingVerification = false
             try? store.update { $0.pendingFactoryReset = false }
             await refreshRecordFromStore()
-            status = try? await service.status()
+            do {
+                _ = try await refreshStatusForCurrentTarget(service)
+                try? await BoardKeyController.subscribeEventsWithRetry(service)
+                if let list = try? await service.devices() { devices = list }
+            } catch {
+                // 状态刷新失败不改变结论：旧密钥仍被接受即重置未生效。
+            }
             errorMessage = "设备仍接受原绑定，重置未生效。已保留绑定，请检查设备存储。"
             notice = nil
         case .unconfirmed:
@@ -580,6 +618,8 @@ extension BoardKeyController {
         service svc: BoardKeyService, metadata: BoardPendingOta, keyHex: String, flags: [BoardCancelBox]
     ) async {
         otaProgress.phase = .checking
+        await refreshSessionContext()
+        let target = sessionContext.target
         let result = await svc.verifyOtaAfterRestart(
             metadata: metadata,
             reconnect: makeReconnect(service: svc, adminKeyHex: keyHex, flags: flags),
@@ -592,7 +632,9 @@ extension BoardKeyController {
                 await self?.applyVerifiedStatus(s, service: svc, flags: flags)
             },
             maxAttempts: otaVerifyMaxAttempts,
-            intervalNanoseconds: otaVerifyIntervalNs
+            intervalNanoseconds: otaVerifyIntervalNs,
+            expectedVin: target?.vin,
+            expectedAccountId: target?.accountId
         )
         await applyOtaResult(result, metadata: metadata)
     }
@@ -631,9 +673,7 @@ extension BoardKeyController {
     /// Read-only status.get with optional expected target (only local board comparison; never exported).
     func verifyCurrentTargetReadOnly() async {
         await perform(.cloudReconcile) { service in
-            let target = sessionContext.target
-            let s = try await service.status(expectedVin: target?.vin, expectedAccountId: target?.accountId)
-            applyStatusSnapshot(s)
+            _ = try await refreshStatusForCurrentTarget(service)
             notice = vehicleTargetSummary + "。" + autoControlSummary
         }
     }

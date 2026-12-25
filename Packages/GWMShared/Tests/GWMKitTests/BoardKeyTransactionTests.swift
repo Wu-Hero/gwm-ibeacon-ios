@@ -244,6 +244,23 @@ final class BoardKeyTransactionTests: XCTestCase {
         XCTAssertEqual(link.stringParam("status.get", "expectedVin"), selected.vin)
     }
 
+    func testReconcileLocalTargetSwitchKeepsPendingMetadata() async throws {
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: vin, account: account, provisioned: true, cloudRev: 6)
+        link.setStatus("lastCommit", ["batchId": "batch-fixed", "result": "committed", "rev": 6])
+        let history = MetadataHistoryBox()
+        let service = BoardKeyService(link: link)
+        let switched = target(epoch: "epoch-2")
+        let outcome = await service.reconcileCloud(
+            metadata: pendingCommitOp(), explicitlyRejected: false,
+            hooks: makeHooks(currentTarget: { switched }, saveMetadata: { meta in history.append(meta) })
+        )
+        guard case .targetMismatch = outcome else {
+            return XCTFail("本地目标已切换应返回 targetMismatch，实际 \(outcome)")
+        }
+        XCTAssertTrue(history.items.isEmpty, "目标不一致未确证结果时不得清除或覆盖待核对记录")
+    }
+
     func testCommitStrictCriteriaMatrix() {
         let meta = pendingCommitOp(baseRev: 5, commitSent: true)
         let base = baseModernStatus() // cloudRev = 6 == baseRev + 1, lastCommit.rev = 6, match, storage ok

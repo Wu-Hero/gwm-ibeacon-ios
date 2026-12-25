@@ -63,6 +63,10 @@ final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked 
     private var openTimeoutWork: DispatchWorkItem?
     private var openToken = UUID()
     private var didNotifyDisconnect = false
+    private var closeWaitToken: UUID?
+    private var closeWaitPeripheral: UUID?
+    private var closeWaitContinuation: CheckedContinuation<Void, Never>?
+    private var closeTimeoutWork: DispatchWorkItem?
 
     var onEvent: (@Sendable (BoardEvent) -> Void)?
     var onDisconnected: (@Sendable () -> Void)?
@@ -206,11 +210,42 @@ final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked 
         connectIssued = false
     }
 
+    private func finishCloseWait(_ token: UUID) {
+        guard closeWaitToken == token else { return }
+        closeTimeoutWork?.cancel()
+        closeTimeoutWork = nil
+        closeWaitToken = nil
+        closeWaitPeripheral = nil
+        let continuation = closeWaitContinuation
+        closeWaitContinuation = nil
+        continuation?.resume()
+    }
+
     func close() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             cbQueue.async {
-                self.failOpenAndDisconnect(BoardKeyError(code: .cancelled), cancelPeripheral: true)
-                continuation.resume()
+                if let previous = self.closeWaitToken {
+                    self.finishCloseWait(previous)
+                }
+                let error = BoardKeyError(code: .cancelled)
+                let target = self.peripheral
+                let needsWait = target != nil && target?.state != .disconnected
+                if needsWait, let target {
+                    // 等待系统真正回调旧连接的 didDisconnect，避免其晚到打断随后同 UUID 的新连接。
+                    let token = UUID()
+                    self.closeWaitToken = token
+                    self.closeWaitPeripheral = target.identifier
+                    self.closeWaitContinuation = continuation
+                    let work = DispatchWorkItem { [weak self] in
+                        self?.finishCloseWait(token)
+                    }
+                    self.closeTimeoutWork = work
+                    self.cbQueue.asyncAfter(deadline: .now() + 0.8, execute: work)
+                    self.failOpenAndDisconnect(error, cancelPeripheral: true)
+                } else {
+                    self.failOpenAndDisconnect(error, cancelPeripheral: true)
+                    continuation.resume()
+                }
             }
         }
     }
@@ -414,6 +449,10 @@ extension CoreBluetoothBoardConnection: CBCentralManagerDelegate, CBPeripheralDe
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if let token = closeWaitToken, closeWaitPeripheral == peripheral.identifier {
+            finishCloseWait(token)
+            return
+        }
         guard self.peripheral?.identifier == peripheral.identifier else { return }
         failOpenAndDisconnect(
                 BoardKeyError(code: .transport, message: "无法连接车载板。请确认设备在附近，且没有其他手机连接。"),
@@ -422,6 +461,10 @@ extension CoreBluetoothBoardConnection: CBCentralManagerDelegate, CBPeripheralDe
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if let token = closeWaitToken, closeWaitPeripheral == peripheral.identifier {
+            finishCloseWait(token)
+            return
+        }
         // Only handle if we still track this peripheral; intentional close and queue-invalidation clear it first.
         guard self.peripheral?.identifier == peripheral.identifier else { return }
         failOpenAndDisconnect(

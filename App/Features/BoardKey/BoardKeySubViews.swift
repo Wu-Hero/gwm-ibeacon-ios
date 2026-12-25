@@ -475,6 +475,7 @@ struct BoardKeyCloudView: View {
     @State private var showProvisionConfirm = false
     @State private var showClearConfirm = false
     @State private var showAckQuotaConfirm = false
+    @State private var showDismissPendingConfirm = false
 
     var body: some View {
         List {
@@ -513,6 +514,14 @@ struct BoardKeyCloudView: View {
                             }
                         }
                         .disabled(!controller.connected || controller.isUiBusy)
+                        Button("已人工核实，清除本机待核对记录", role: .destructive) {
+                            showDismissPendingConfirm = true
+                        }
+                        .disabled(controller.isUiBusy)
+                        Text("仅在人工核实设备状态后清除本机元数据，不会向板端发送命令。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .buttonStyle(.bordered)
@@ -594,6 +603,16 @@ struct BoardKeyCloudView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("解除后重新累计本轮用量，保留近 30 天记录。不补发旧指令。调高上限不会自动解除停用。")
+        }
+        .confirmationDialog("清除本机待核对记录？", isPresented: $showDismissPendingConfirm, titleVisibility: .visible) {
+            Button("确认清除本机记录", role: .destructive) {
+                Task {
+                    await controller.dismissCloudPendingRecord()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅清除本机保存的未完成写入元数据，不会向车载板发送任何命令，也不会改变板端配置或凭据。请确认已人工核对设备实际状态。")
         }
     }
 

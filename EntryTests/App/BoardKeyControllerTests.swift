@@ -807,6 +807,90 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertNil(controller.notice)
     }
 
+    func testStatusReadbackKeepsTargetMatchAndCheckQuotaTargeted() async throws {
+        let layout = try makeLayout()
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: sessionVin, account: sessionAccount, provisioned: true, cloudRev: 4)
+        let controller = try makeController(layout: layout, link: link)
+        await controller.connect()
+        XCTAssertEqual(controller.status?.targetMatch, .match)
+
+        link.setFlowTripped(true)
+        await controller.refresh()
+        XCTAssertEqual(controller.status?.targetMatch, .match)
+
+        await controller.acknowledgeQuota()
+        XCTAssertEqual(controller.status?.flow?.tripped, false)
+        XCTAssertEqual(controller.status?.targetMatch, .match, "解除流量限制后的回读必须保留目标核对")
+        XCTAssertEqual(link.stringParam("status.get", "expectedVin"), sessionVin)
+        XCTAssertEqual(link.stringParam("status.get", "expectedAccountId"), sessionAccount)
+
+        controller.updateDraft { $0.enterRssi = -66; $0.exitRssi = -72 }
+        await controller.saveConfig()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(controller.status?.targetMatch, .match, "保存设置后的回读必须保留目标核对")
+        XCTAssertEqual(link.intParam("config.set", "expectedRev"), 3)
+
+        // 无目标参数的板端状态不应抹掉同板同代次已核对的目标结果。
+        var unfiltered = try XCTUnwrap(controller.status)
+        unfiltered.targetMatch = .unknown
+        controller.applyStatusSnapshot(unfiltered)
+        XCTAssertEqual(controller.status?.targetMatch, .match, "同板同配置代次的无目标回读不得降级已知 targetMatch")
+
+        // 板端配置代次变化后不再沿用旧结论。
+        var changedRev = unfiltered
+        changedRev.cloudRev = (unfiltered.cloudRev ?? 0) + 1
+        controller.applyStatusSnapshot(changedRev)
+        XCTAssertEqual(controller.status?.targetMatch, .unknown, "cloudRev 变化后不得保留旧的 match 结论")
+    }
+
+    func testRebindPreservesPendingMetadataOnlyForSameBoard() async throws {
+        let layout1 = try makeLayout()
+        let link1 = SimulatedBoardLink()
+        let c1 = try makeController(layout: layout1, link: link1, preBindRecord: false)
+        await c1.connect()
+        XCTAssertEqual(c1.phase, .needsBinding)
+        let pending = BoardPendingOta(
+            attemptId: "attempt-old", boardId: link1.boardId, preBootId: "boot-1",
+            beforeBuildId: String(repeating: "a", count: 64), targetBuildId: String(repeating: "b", count: 64),
+            targetProject: "gwmkey_c3", targetVersion: "2.0.0", otaEndSent: true, createdAtMs: 1
+        )
+        let old = BoardKeyRecord(
+            adminKeyHex: String(repeating: "1", count: 64), peripheralId: "old-peripheral", label: "旧钥匙",
+            updatedAtMs: 1, boardId: link1.boardId, pendingOta: pending
+        )
+        try BoardKeyStore(layout: layout1).save(old)
+        c1.record = old
+        await c1.bindNewBoard()
+        let saved = try XCTUnwrap(try BoardKeyStore(layout: layout1).load())
+        XCTAssertNotEqual(saved.adminKeyHex, old.adminKeyHex)
+        XCTAssertEqual(saved.pendingOta?.attemptId, "attempt-old", "同一台板重新绑定不得丢失未完成核对记录")
+        XCTAssertEqual(saved.boardId, link1.boardId)
+        XCTAssertEqual(saved.label, "旧钥匙")
+        XCTAssertFalse(c1.bindingSavePending)
+
+        let layout2 = try makeLayout()
+        let link2 = SimulatedBoardLink()
+        let c2 = try makeController(layout: layout2, link: link2, preBindRecord: false)
+        await c2.connect()
+        let pendingOther = BoardPendingOta(
+            attemptId: "attempt-other", boardId: "OTHER-BOARD", preBootId: "boot-old",
+            beforeBuildId: String(repeating: "a", count: 64), targetBuildId: String(repeating: "b", count: 64),
+            targetProject: "gwmkey_c3", targetVersion: "2.0.0", otaEndSent: true, createdAtMs: 1
+        )
+        let oldOther = BoardKeyRecord(
+            adminKeyHex: String(repeating: "2", count: 64), updatedAtMs: 1,
+            boardId: "OTHER-BOARD", pendingOta: pendingOther
+        )
+        try BoardKeyStore(layout: layout2).save(oldOther)
+        c2.record = oldOther
+        await c2.bindNewBoard()
+        let saved2 = try XCTUnwrap(try BoardKeyStore(layout: layout2).load())
+        XCTAssertNil(saved2.pendingOta, "不同板子的旧待核对记录必须清除")
+        XCTAssertEqual(saved2.boardId, link2.boardId)
+        XCTAssertTrue(c2.notice?.contains("已绑定新设备") == true)
+    }
+
     // MARK: CoreBluetooth pure helpers (no radio touched)
 
     func testCoreBluetoothStaticHelpersAndFraming() {

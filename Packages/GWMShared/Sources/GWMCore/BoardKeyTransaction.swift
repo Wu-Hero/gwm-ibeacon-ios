@@ -326,7 +326,10 @@ public enum BoardOtaVerifier {
         if status.otaState == .PENDING_VERIFY || last.result == .pending {
             return .stillStarting("正在等待新固件完成自检")
         }
-        // Includes result == failed, otaState == UNKNOWN, missing fields: never claim success or rollback.
+        if last.result == .failed, let running = status.runningBuildId, running == metadata.beforeBuildId {
+            return .pendingVerification("设备报告本次升级失败，当前仍运行原固件；不会自动重试，请人工核实设备版本后清除本机记录。")
+        }
+        // Includes result == failed with unknown running build, otaState == UNKNOWN, missing fields: never claim success or rollback.
         return .pendingVerification("暂时无法确认升级或回滚结果")
     }
 

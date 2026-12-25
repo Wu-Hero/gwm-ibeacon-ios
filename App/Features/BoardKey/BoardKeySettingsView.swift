@@ -133,6 +133,17 @@ struct BoardKeySettingsView: View {
                 }
             }
 
+            if controller.bindingSavePending {
+                Button("重试保存绑定信息") {
+                    Task {
+                        await controller.retrySaveBinding()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(controller.isUiBusy)
+                .accessibilityIdentifier("boardkey.retrySaveBinding")
+            }
+
             if let snapshot = controller.snapshotBannerText {
                 Text(snapshot).font(.footnote).foregroundStyle(.orange)
             }
