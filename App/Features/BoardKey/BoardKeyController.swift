@@ -792,11 +792,13 @@ final class BoardKeyController {
 // MARK: - CoreBluetooth transport (GATT management service, contract v1)
 
 final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked Sendable {
-    static let serviceUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000001")
-    static let authUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000002")
-    static let commandUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000003")
-    static let notifyUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000004")
-    static let dataUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000005")
+    /* CBUUID is immutable after creation; nonisolated(unsafe) satisfies Swift 6
+     * strict concurrency for these process-wide constants. */
+    nonisolated(unsafe) static let serviceUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000001")
+    nonisolated(unsafe) static let authUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000002")
+    nonisolated(unsafe) static let commandUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000003")
+    nonisolated(unsafe) static let notifyUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000004")
+    nonisolated(unsafe) static let dataUUID = CBUUID(string: "67774D4B-4B45-5931-8000-000000000005")
 
     private let queue = DispatchQueue(label: "com.gwm.ibeacon.boardkey.ble")
     private var central: CBCentralManager?
