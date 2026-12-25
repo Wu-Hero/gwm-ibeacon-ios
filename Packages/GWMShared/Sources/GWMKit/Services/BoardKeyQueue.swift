@@ -323,7 +323,7 @@ public final class BoardRequestQueue: @unchecked Sendable {
             }
         }, onCancel: {
             self.cancelEntry(entryID)
-        }
+        })
     }
 
     public func isCurrent(_ entryID: UUID) -> Bool {
