@@ -725,7 +725,9 @@ struct BoardKeyDiagnosticsView: View {
 
     private var curveLinkSection: some View {
         Section("实时信号") {
-            NavigationLink(value: BoardKeyRoute.rssiCurve) {
+            NavigationLink {
+                BoardKeyRssiCurveView(controller: controller)
+            } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("查看蓝牙信号曲线").font(.body.weight(.medium))
                     Text("约每秒更新一次，离开页面后停止。")

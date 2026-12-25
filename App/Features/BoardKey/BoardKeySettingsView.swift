@@ -3,10 +3,6 @@ import GWMKit
 import SwiftUI
 import UIKit
 
-enum BoardKeyRoute: Hashable {
-    case phones, distance, cloud, diagnostics, upgrade, rssiCurve
-}
-
 enum BoardKeyCopy {
     static func bootBindingGuide(status: BoardStatus?) -> String {
         guard let status else { return "新固件短按 BOOT 打开配对，长按 3 秒进入标定。旧固件短按可能进入标定，再按一次退出后配对。" }
@@ -73,9 +69,6 @@ struct BoardKeySettingsView: View {
         }
         .navigationTitle("蓝牙钥匙（车载板）")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: BoardKeyRoute.self) { route in
-            destinationView(for: route)
-        }
         .background {
             RootLifecycleProbe {
                 controller.rootNavigationEvent(leftRoot: true)
@@ -88,24 +81,6 @@ struct BoardKeySettingsView: View {
         }
         .onChange(of: externalIdentity) { _, newValue in
             controller.updateExternalIdentity(newValue)
-        }
-    }
-
-    @ViewBuilder
-    private func destinationView(for route: BoardKeyRoute) -> some View {
-        switch route {
-        case .phones:
-            BoardKeyPhonesView(controller: controller)
-        case .distance:
-            BoardKeyDistanceView(controller: controller)
-        case .cloud:
-            BoardKeyCloudView(controller: controller)
-        case .diagnostics:
-            BoardKeyDiagnosticsView(controller: controller)
-        case .upgrade:
-            BoardKeyUpgradeView(controller: controller)
-        case .rssiCurve:
-            BoardKeyRssiCurveView(controller: controller)
         }
     }
 
@@ -209,21 +184,36 @@ struct BoardKeySettingsView: View {
 
     private var routesSection: some View {
         Section("钥匙设置") {
-            routeLink(.phones, "手机与配对", "添加手机，管理解锁和闭锁权限", "iphone")
+            routeLink("手机与配对", "添加手机，管理解锁和闭锁权限", "iphone") {
+                BoardKeyPhonesView(controller: controller)
+            }
                 .accessibilityIdentifier("boardkey.entry.phones")
-            routeLink(.distance, "距离与标定", "设置感应距离，为不同手机单独标定", "ruler")
+            routeLink("距离与标定", "设置感应距离，为不同手机单独标定", "ruler") {
+                BoardKeyDistanceView(controller: controller)
+            }
                 .accessibilityIdentifier("boardkey.entry.distance")
-            routeLink(.cloud, "云服务与流量", "核对车辆、更新授权、查看流量", "cloud")
+            routeLink("云服务与流量", "核对车辆、更新授权、查看流量", "cloud") {
+                BoardKeyCloudView(controller: controller)
+            }
                 .accessibilityIdentifier("boardkey.entry.cloud")
-            routeLink(.diagnostics, "诊断与现场验证", "检查连接和信号，查看操作记录", "stethoscope")
+            routeLink("诊断与现场验证", "检查连接和信号，查看操作记录", "stethoscope") {
+                BoardKeyDiagnosticsView(controller: controller)
+            }
                 .accessibilityIdentifier("boardkey.entry.diagnostics")
-            routeLink(.upgrade, "升级与维护", "更新固件或恢复出厂设置", "wrench.and.screwdriver")
+            routeLink("升级与维护", "更新固件或恢复出厂设置", "wrench.and.screwdriver") {
+                BoardKeyUpgradeView(controller: controller)
+            }
                 .accessibilityIdentifier("boardkey.entry.upgrade")
         }
     }
 
-    private func routeLink(_ route: BoardKeyRoute, _ title: String, _ subtitle: String, _ symbol: String) -> some View {
-        NavigationLink(value: route) {
+    private func routeLink<Destination: View>(
+        _ title: String, _ subtitle: String, _ symbol: String,
+        @ViewBuilder destination: () -> Destination
+    ) -> some View {
+        NavigationLink {
+            destination()
+        } label: {
             HStack(spacing: 12) {
                 Image(systemName: symbol)
                     .font(.body)
