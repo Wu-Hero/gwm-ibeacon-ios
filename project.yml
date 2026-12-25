@@ -120,6 +120,7 @@ targets:
     platform: iOS
     sources:
       - path: EntryTests
+      - path: Packages/GWMShared/Tests/GWMKitTests/SimulatedBoardLink.swift
       - path: Widget
         excludes:
           - CarKeyWidget.swift

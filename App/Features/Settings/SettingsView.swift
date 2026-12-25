@@ -44,9 +44,9 @@ struct SettingsView: View {
             }
             Section {
                 NavigationLink {
-                    BoardKeySettingsView()
+                    BoardKeySettingsView(identity: identity)
                 } label: {
-                    row("蓝牙钥匙（车载板）", "绑定手机、阈值策略、云端凭据与固件更新", "key.fill", .orange)
+                    row("蓝牙钥匙（车载板）", "管理手机、感应距离、车辆配置和固件", "key.fill", .orange)
                 }
                 .accessibilityIdentifier("boardkey.entry")
                 if let checkin {

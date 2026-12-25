@@ -10,7 +10,10 @@ def collect(folder: Path, dest: Path) -> None:
              "surround", "settings", "widget-settings", "widget", "widget-opaque", "tire-compact",
              "vehicle-picker", "parking", "parking-no-number", "settings-connected", "artwork",
              "history", "diagnostics", "vehicle-alert", "vehicle-normal", "vehicle-active-many",
-             "control-dark", "checkin-settings"}
+             "control-dark", "checkin-settings",
+             "boardkey-unconnected", "boardkey-ready", "boardkey-failed", "boardkey-legacy",
+             "boardkey-pairing", "boardkey-calibration", "boardkey-cloud", "boardkey-diagnostics",
+             "boardkey-upgrade", "boardkey-small-large", "boardkey-dark"}
     names.update(f"{page}-{scene}" for page in ("vehicle", "control", "widget")
                  for scene in ("first", "unknown", "parked", "failed", "recovered", "partial", "target"))
     missing = set(names)
