@@ -1500,7 +1500,11 @@ final class BoardKeyControllerTests: XCTestCase {
         await reopened.connect()
         XCTAssertFalse(reopened.resetPendingVerification)
         XCTAssertTrue(reopened.canEditBoard)
-        XCTAssertNil(try store.load()?.pendingFactoryReset)
+        let recovered = try XCTUnwrap(try store.load())
+        XCTAssertFalse(recovered.pendingFactoryReset)
+        XCTAssertNil(recovered.resetGeneration)
+        XCTAssertNil(recovered.resetBootId)
+        XCTAssertNotNil(recovered.snapshot)
         XCTAssertEqual(link.commandCount("factoryReset"), 0, "旧记录恢复不得自动发送重置")
     }
 
@@ -1518,7 +1522,7 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(try store.load()).pendingFactoryReset)
         // Login/target changed while the reset reply was lost: still must verify via new binding.
         try saveSession(layout, vin: "VIN99999999999999", revision: 2, epoch: "epoch-2")
-        let reopened = try makeController(layout: layout, link: link, preBindRecord: false)
+        let reopened = try makeController(layout: layout, link: link, preBindRecord: false, saveSessionFirst: false)
         await reopened.connect()
         XCTAssertEqual(reopened.phase, .needsBinding)
         XCTAssertTrue(reopened.resetPendingVerification)
@@ -1584,7 +1588,7 @@ final class BoardKeyControllerTests: XCTestCase {
         await controller.factoryReset()
 
         try saveSession(layout, vin: "VIN99999999999999", revision: 2, epoch: "epoch-2")
-        let reopened = try makeController(layout: layout, link: link, preBindRecord: false)
+        let reopened = try makeController(layout: layout, link: link, preBindRecord: false, saveSessionFirst: false)
         await reopened.connect()
         XCTAssertEqual(reopened.phase, .ready)
         XCTAssertEqual(reopened.status?.targetMatch, .mismatch)
@@ -2061,6 +2065,29 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertTrue(offline.autoEnabled)
     }
 
+    func testSnapshotSaveConflictPreservesReplacementBinding() async throws {
+        let layout = try makeLayout()
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: sessionVin, account: sessionAccount, provisioned: true, cloudRev: 4)
+        let controller = try makeController(layout: layout, link: link)
+        await controller.connect()
+        let status = try XCTUnwrap(controller.status)
+        let store = BoardKeyStore(layout: layout)
+        var replacement = try XCTUnwrap(try store.load())
+        replacement.adminKeyHex = String(repeating: "2", count: 64)
+        replacement.snapshot = try XCTUnwrap(replacement.snapshot).clearingLastAction()
+        try store.save(replacement)
+
+        XCTAssertFalse(controller.persistVerifiedSnapshot(status))
+        XCTAssertTrue(controller.bindingSavePending)
+        XCTAssertFalse(controller.snapshotTrusted)
+        XCTAssertNotNil(controller.errorMessage)
+        XCTAssertNil(controller.record?.snapshot)
+        await controller.disconnect()
+        XCTAssertNil(controller.offlineSnapshot)
+        XCTAssertEqual(try store.load(), replacement, "旧控制器不得清理另一份绑定的快照")
+    }
+
     func testSnapshotSaveFailureNeverDisplaysOldTrustedOfflineValue() async throws {
         let layout = try makeLayout()
         let link = SimulatedBoardLink()
@@ -2070,19 +2097,21 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertEqual(c.record?.snapshot?.autoEnabled, true)
         XCTAssertEqual(c.record?.snapshot?.lastAction, .lockSent)
 
-        // Simulate a local record race/failure: in-memory binding no longer matches the store.
-        c.record?.adminKeyHex = String(repeating: "2", count: 64)
-        let status = try XCTUnwrap(c.status)
-        XCTAssertFalse(c.persistVerifiedSnapshot(status))
+        // The failed write still belongs to this binding, so its old snapshot can be scrubbed.
+        let store = BoardKeyStore(layout: layout)
+        var expected = try XCTUnwrap(try store.load())
+        XCTAssertNotNil(expected.snapshot)
+        expected.snapshot = nil
+        c.invalidateSnapshotAfterSaveFailure(boardId: link.boardId)
         XCTAssertTrue(c.bindingSavePending)
         XCTAssertFalse(c.snapshotTrusted)
         XCTAssertNotNil(c.errorMessage)
         XCTAssertNil(c.record?.snapshot)
         await c.disconnect()
         XCTAssertNil(c.offlineSnapshot, "写盘失败后不得继续展示旧可信快照")
-        XCTAssertNil(try BoardKeyStore(layout: layout).load()?.snapshot)
+        XCTAssertEqual(try store.load(), expected, "同一绑定写盘失败时只应清除旧快照")
 
-        // Confirmed cloud clear with a snapshot save failure must not report success or trust old values.
+        // A failed preflight write must prevent the clear without invalidating the existing snapshot.
         let layout2 = try makeLayout()
         let link2 = SimulatedBoardLink()
         link2.setProvisionedState(vin: sessionVin, account: sessionAccount, provisioned: true, cloudRev: 4)
