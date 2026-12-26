@@ -13,48 +13,6 @@ public struct BoardInstallAck: Codable, Equatable, Sendable {
     }
 }
 
-/// Only the last authenticated phone's confirmed settings. No roster, credentials or vehicle identity.
-public struct BoardHomeSnapshot: Codable, Equatable, Sendable {
-    public let boardId: String
-    public let phoneId: String
-    public let autoEnabled: Bool
-    public let distances: BoardConfig
-    public let awaitingActivation: Bool
-    public let receivedAtMs: Int64
-    public var lastAction: BoardLastAction?
-    public private(set) var actionTargetDigest: String?
-
-    public init?(status: BoardStatus, receivedAtMs: Int64, actionTargetDigest: String? = nil) {
-        guard status.hasCompletePolicy, status.storageState == .ok, let id = status.boardId,
-              let phone = status.currentDevice, let saved = status.savedConfig else { return nil }
-        boardId = id
-        phoneId = phone.id
-        autoEnabled = phone.autoEnabled
-        distances = saved
-        awaitingActivation = status.configRev != status.effectiveRev
-        self.receivedAtMs = receivedAtMs
-        // Only a board-confirmed match for the current target may keep an action tip.
-        self.lastAction = status.targetMatch == .match && status.cloudProvisioned && actionTargetDigest != nil
-            ? status.lastAction : nil
-        self.actionTargetDigest = lastAction == nil ? nil : actionTargetDigest
-    }
-
-    /// Remove the old target's action tip without disturbing the confirmed switch/distances.
-    public func clearingLastAction() -> BoardHomeSnapshot {
-        var copy = self
-        copy.lastAction = nil
-        copy.actionTargetDigest = nil
-        return copy
-    }
-
-    /// Same confirmed state (ignoring receipt time) for deciding whether a fresh status must be written.
-    public func hasSameState(as other: BoardHomeSnapshot) -> Bool {
-        boardId == other.boardId && phoneId == other.phoneId && autoEnabled == other.autoEnabled &&
-            distances == other.distances && awaitingActivation == other.awaitingActivation &&
-            lastAction == other.lastAction && actionTargetDigest == other.actionTargetDigest
-    }
-}
-
 /// A readback fence, never a replayable command. Older bindings have no fence.
 public struct BoardPendingPolicy: Codable, Equatable, Sendable {
     public enum Scope: String, Codable, Sendable { case distance, phone, roster, forget, trial, quota }
