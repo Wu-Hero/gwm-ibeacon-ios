@@ -777,6 +777,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         link.setProvisionedState(vin: vin, account: account, provisioned: false, cloudRev: 7)
         link.setStatus("lastCommit", ["batchId": "clear-stale", "result": "cleared", "rev": 7])
         let selected = target()
+        let switchedTarget = target(epoch: "epoch-2")
         let metadata = BoardPendingCloudOp(
             batchId: "clear-stale", baseRev: 6, kind: .clear, boardId: boardId,
             targetDigest: selected.digest, previousProvisioned: true, commitSent: true, createdAtMs: 1
@@ -785,7 +786,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         let outcome = await BoardKeyService(link: link).reconcileCloud(
             metadata: metadata,
             hooks: makeHooks(
-                currentTarget: { target(epoch: "epoch-2") },
+                currentTarget: { switchedTarget },
                 saveMetadata: { item in history.append(item) }
             )
         )
