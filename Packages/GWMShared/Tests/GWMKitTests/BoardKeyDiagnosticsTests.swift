@@ -373,6 +373,25 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
         XCTAssertFalse(BoardDiagnosticExport.makeJSON(input: input).contains("SENTINEL"))
     }
 
+    func testBoardWaitAndReceiptReasonsStayStructured() throws {
+        let waits = ["signal", "linkLost", "nearLost", "sampleAge", "gapPending"]
+        let failures = ["noStatus", "readReply", "renewUnknown", "noCode", "httpStatus"]
+        let reasons = waits + failures
+        let logs = reasons.enumerated().map { index, reason in
+            logItem(UInt64(index + 1), kind: "net", result: waits.contains(reason) ? "wait" : "finished",
+                    detail: "2 U +300 \(reason)")
+        }
+        let input = BoardDiagnosticExportInput(appVersion: "1.0", status: nil, devices: [], samples: [],
+                                               curveHealthy: false, logs: logs)
+        let rows = try XCTUnwrap(BoardDiagnosticExport.makeJSONObject(input: input)["logs"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["reason"] as? String }, reasons)
+        for row in rows {
+            XCTAssertEqual(row["direction"] as? String, "unlock")
+            XCTAssertEqual(row["elapsedMs"] as? Int, 300)
+            XCTAssertNil(row["detail"])
+        }
+    }
+
     // MARK: D7 Flow sinceAck JSON & label byte limits
 
     func testLabelByteBoundariesAndFlowSinceAck() {

@@ -306,6 +306,8 @@ public enum BoardDiagnosticExport {
     private static let timingReasons: Set<String> = [
         "serial", "ready", "start", "retry", "spacing", "uart", "uncertain", "expired", "stale",
         "superseded", "notReady", "notPresent", "notSent", "cancelled", "accepted", "rejected", "unknown",
+        "signal", "linkLost", "nearLost", "sampleAge", "gapPending",
+        "noStatus", "readReply", "renewUnknown", "noCode", "httpStatus",
     ]
 
     /// Parse only the board's bounded timing tuple. Never export a raw detail string.
