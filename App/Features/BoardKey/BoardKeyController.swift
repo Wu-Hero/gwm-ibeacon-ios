@@ -3,6 +3,12 @@ import GWMCore
 import GWMKit
 import Observation
 
+enum BoardPairHandoverStage: Equatable, Sendable {
+    case idle
+    case windowOpen(deadlineMs: Int64)
+    case awaitingReadback
+}
+
 @MainActor @Observable
 final class BoardKeyController {
     enum Phase: Equatable {
@@ -23,39 +29,45 @@ final class BoardKeyController {
         }
     }
 
-    /// Single mutex token: self-check, calibration, upload, cloud writes, refresh etc. are mutually exclusive.
+    /// Only one foreground operation may own the management link at a time.
     enum Operation: Equatable, Sendable {
-        case connect, bind, refresh, selfCheck
-        case calibration, calSampling, calEnd
-        case provision, clearCloud, renew, ackQuota, cloudReconcile
+        case connect, bind, refresh
+        case provision, clearCloud, trial, ackQuota, cloudReconcile
         case ota, otaVerify
-        case config, device, pair, reset, logs, fieldVerify, curve
+        case config, device, pair, reset, logs, curve
     }
-
-    static let calibrationStepTitles = BoardCalibrationMath.stepTitles
 
     // MARK: - Observable UI state (all rendering reads in-memory state only, never SessionStore)
 
     var phase: Phase = .idle
     var status: BoardStatus?
-    var savedConfig: BoardConfig?
-    var draftConfig: BoardConfig = .recommended
-    var draftDirty = false
-    var policyMigrationNotice: String?
+    var incompletePolicy = false
+    var policyNeedsVerification: Bool { incompletePolicy || record?.pendingPolicy != nil }
+    var unverifiedDeviceID: String? {
+        guard let pending = record?.pendingPolicy, pending.requiresList else { return nil }
+        return pending.deviceId
+    }
     var devices: [BoardBoundDevice] = []
     var logPager = BoardLogPager()
-    var pairExpiresAtMs: Int64?
+    var pairHandoverStage: BoardPairHandoverStage = .idle
     var pairWindowNote: String?
+    var pairExpiresAtMs: Int64? {
+        if case .windowOpen(let deadlineMs) = pairHandoverStage { return deadlineMs }
+        return nil
+    }
+    var pairWindowTrackingActive: Bool { pairHandoverStage != .idle }
+    var pairPendingReadback: Bool { pairHandoverStage == .awaitingReadback }
     var errorMessage: String?
     var notice: String?
     var activeOperation: Operation?
-    var lastSnapshotAtMs: Int64?
     var expectedDisconnectNote: String?
     var lastEventText: String?
+    @ObservationIgnored var actionRefreshTask: Task<Void, Never>?
+    private var actionTarget: BoardCloudTargetIdentity?
+    private var targetEpoch = UUID()
     var sessionContext: BoardSessionContext = .signedOut
     var externalIdentity: ProjectionIdentity?
     var lastCloudOutcome: BoardCloudWriteOutcome?
-    var resetPendingVerification = false
     var bindingSavePending = false
 
     var otaProgress = BoardOtaProgress()
@@ -65,33 +77,13 @@ final class BoardKeyController {
     var otaVerifyMaxAttempts = 8
     var otaVerifyIntervalNs: UInt64 = 2_000_000_000
 
-    var selfCheckReport: BoardSelfCheckReport?
-
     var rssiCurveState: BoardRssiCurveState = .idle
     var rssiSamples: [BoardRssiSample] = []
     var lastRssiSampleAtPhoneMs: Int64?
     var curveNotice: String?
 
-    var calibrationDeviceId: String?
-    var calibrationTargetConfirmed = false
-    var calModeActive = false
-    var calDeadlineMs: Int64?
-    var calStepIndex = 0
-    var calStepMedians: [Int?] = [nil, nil, nil, nil]
-    var calLiveRssi: Int?
-    var calSuggestedEnter: Int?
-    var calSuggestedExit: Int?
-    var calAnomalyWarning: String?
-    var calPocketNotice: String?
-    var calNotice: String?
-
-    var fieldVerify: BoardFieldVerification?
-    var fieldTargetDeviceId: String?
-    var fieldVerifyNotice: String?
-
     var record: BoardKeyRecord?
     var logs: [BoardLogItem] { logPager.items }
-    var selfCheckItems: [BoardSelfCheckItem] { selfCheckReport?.items ?? [] }
 
     // MARK: - Internals (module-visible for focused extension files)
 
@@ -106,7 +98,9 @@ final class BoardKeyController {
     @ObservationIgnored var otaCancelBox: BoardCancelBox?
     @ObservationIgnored var exitBox = BoardCancelBox()
     @ObservationIgnored var pairBaselineDeviceIds: Set<String> = []
-    @ObservationIgnored var pairWindowTrackingActive = false
+    @ObservationIgnored var sessionReadToken = UUID()
+    var snapshotTrusted = true
+    var phonesVisible = false
     @ObservationIgnored var connectionEpoch = UUID()
     @ObservationIgnored var isExitingFeature = false
     @ObservationIgnored var timeTracker = BoardTimeTracker()
@@ -136,9 +130,29 @@ final class BoardKeyController {
 
     var connected: Bool { service != nil && phase == .ready }
     var isUiBusy: Bool { activeOperation != nil }
-    var canEditBoard: Bool { connected && status?.isModernBoard == true && status?.storageState == .ok && !isUiBusy }
-    var calSampling: Bool { activeOperation == .calSampling }
-    var selfCheckRunning: Bool { activeOperation == .selfCheck }
+    var hasPolicyProtocol: Bool { status?.caps == 3 }
+    var hasUpgradeProtocol: Bool { status?.isModernBoard == true }
+    var resetPendingVerification: Bool { record?.pendingFactoryReset == true }
+    var requiresRePairing: Bool {
+        resetPendingVerification || (record?.pendingOta?.firstInstall == true && record?.pendingOta?.otaEndSent == true)
+    }
+    var canBeginMaintenance: Bool { canManageCurrentBinding && record?.pendingCloudOp == nil }
+    private var canManageCurrentBinding: Bool {
+        connected && !isUiBusy && !bindingSavePending && !isExitingFeature && !requiresRePairing
+            && record?.boardId != nil && status?.boardId == record?.boardId && record?.stagedAdminKeyHex == nil
+            && record?.pendingOta == nil && record?.pendingInstallAck == nil && !policyNeedsVerification
+    }
+    var canCancelPair: Bool {
+        canBeginMaintenance && status?.hasCompletePolicy == true && status?.storageState == .ok
+            && (status?.maintenance == .normal || status?.maintenance == .pair)
+            && pairExpiresAtMs != nil
+    }
+    var canEditBoard: Bool { canEditPhone && record?.pendingCloudOp == nil }
+    var canEditPhone: Bool {
+        canManageCurrentBinding && status?.hasCompletePolicy == true && status?.storageState == .ok
+            && status?.maintenance == .normal && currentPhone?.enabled == true && currentPhone?.blocked == false
+            && !pairWindowTrackingActive
+    }
 
     var nowMs: Int64 { clock() }
 
@@ -149,7 +163,7 @@ final class BoardKeyController {
 
     var provisionBlockReason: String? {
         if !connected { return "请先连接车载板。" }
-        if status?.isModernBoard != true { return "旧固件只支持查看，请先阅读升级与维护说明。" }
+        if !hasPolicyProtocol { return "当前固件不支持新版设置，请先查看升级说明。" }
         if record?.pendingCloudOp != nil { return "请先核对上次写入结果。" }
         if !sessionContext.isActive { return "App 当前未登录，请先在 App 完成登录。" }
         if !sessionContext.hasVehicle { return "请先在 App 中选择车辆。" }
@@ -164,56 +178,18 @@ final class BoardKeyController {
     }
 
     var canFactoryReset: Bool {
-        canEditBoard && status?.maintenance == .normal
+        canEditBoard && status?.hasUpgradeBaseline == true && record?.pendingInstallAck == nil
     }
 
     var canUpgradeNow: Bool {
-        canEditBoard && status?.maintenance == .normal && firmwareImage != nil && record?.pendingOta == nil
+        canBeginMaintenance && hasUpgradeProtocol && status?.hasUpgradeBaseline == true
+            && firmwareImage != nil && record?.pendingInstallAck == nil
     }
 
     var pairCountdownText: String {
         guard let deadline = pairExpiresAtMs else { return "--" }
         let remain = max(0, deadline - clock())
         return String(format: "%d:%02d", remain / 60000, (remain / 1000) % 60)
-    }
-
-    var calCountdownText: String {
-        guard let deadline = calDeadlineMs else { return "--" }
-        let remain = max(0, deadline - clock())
-        let suffix = remain == 0 ? "（已到期）" : ""
-        return String(format: "%d:%02d", remain / 60000, (remain / 1000) % 60) + suffix
-    }
-
-    var currentCalibrationStepTitle: String {
-        Self.calibrationStepTitles[min(max(0, calStepIndex), Self.calibrationStepTitles.count - 1)]
-    }
-
-    var calibrationReadingsSummary: String {
-        zip(Self.calibrationStepTitles, calStepMedians).map { title, med in
-            "\(title)：\(med.map { "\($0) dBm" } ?? "--")"
-        }.joined(separator: "\n")
-    }
-
-    var selectedCalibrationDevice: BoardBoundDevice? {
-        guard let id = calibrationDeviceId else { return nil }
-        return devices.first(where: { $0.id == id })
-    }
-
-    var calibrationTargetSummary: String {
-        guard let device = selectedCalibrationDevice else { return "请选择要标定的手机" }
-        let suffix = String(device.id.suffix(4))
-        return "\(device.label) · 标识尾号 \(suffix)\(calibrationTargetConfirmed ? "（已确认本机目标）" : "（待确认本机目标）")"
-    }
-
-    var canSampleCalibration: Bool {
-        connected && calibrationDeviceId != nil && calibrationTargetConfirmed
-            && !isUiBusy && calModeActive
-    }
-
-    var canSaveCalibration: Bool {
-        canEditBoard && calModeActive && (calDeadlineMs ?? 0) > clock()
-            && selectedCalibrationDevice != nil && calibrationTargetConfirmed
-            && calSuggestedEnter != nil && calSuggestedExit != nil && calAnomalyWarning == nil
     }
 
     var vehicleTargetSummary: String {
@@ -231,67 +207,124 @@ final class BoardKeyController {
     }
 
     var currentPhoneSummary: String {
-        guard connected else { return "未连接" }
-        guard let id = status?.slotDeviceId, !id.isEmpty else {
-            return status?.maintenance == .calibration ? "正在标定，请确认目标手机" : "暂无手机连接"
-        }
-        guard let phone = devices.first(where: { $0.id == id }) else { return "手机信息待刷新" }
-        return "\(phone.label) · 尾号 \(id.suffix(4))"
+        if policyNeedsVerification { return "手机待核对" }
+        guard let phone = currentPhone else { return connected ? "手机待核对" : "未连接" }
+        return "\(phone.label) · 尾号 \(phone.id.suffix(4))"
     }
 
     var autoControlAllowed: Bool {
-        guard connected, let s = status, s.isModernBoard,
-              let phone = devices.first(where: { $0.id == s.slotDeviceId }),
-              phone.permissionsKnown, phone.connected, phone.enabled, phone.allowUnlock, phone.allowLock else { return false }
-        return s.maintenance == .normal
-            && s.storageState == .ok
-            && s.cloudProvisioned
-            && s.controlReady == true
-            && s.targetMatch == .match
-            && s.flow?.tripped == false
+        connected && status?.hasCompletePolicy == true && currentPhone?.autoEnabled == true
+            && currentPhone?.enabled == true && currentPhone?.blocked == false && !requiresRePairing
+            && record?.pendingOta == nil && record?.pendingCloudOp == nil && !pairWindowTrackingActive
+            && !(status?.trialState == .active && status?.pdpOnline == false)
+            && !(status?.trialState == .active && status?.trialWaitingForTime == true)
+            && status?.maintenance == .normal && status?.storageState == .ok
+            && status?.cloudProvisioned == true && status?.controlReady == true
+            && status?.targetMatch == .match && status?.flow?.tripped == false
+            && !policyNeedsVerification && confirmedDistances != nil && !distancePendingActivation
     }
 
     var autoControlSummary: String {
         guard connected, let s = status else { return "连接后可核对" }
-        if !s.isModernBoard { return "旧固件无法核实" }
+        if !hasPolicyProtocol { return "当前固件不支持新版设置" }
+        if resetPendingVerification || record?.pendingOta != nil { return "维护结果待核对，请查看固件与重置。" }
+        if record?.pendingCloudOp != nil { return "车辆写入待核对，请查看连接与车辆。" }
+        if policyNeedsVerification { return "上次设置待核对，不会自动重发。" }
         if s.maintenance != .normal { return "维护中，自动控制暂停" }
         if s.storageState != .ok { return "存储状态异常或未知" }
-        if !s.cloudProvisioned { return "尚未配置车辆" }
-        if s.targetMatch != .match { return "请先核对车辆" }
-        if s.flow?.tripped == true { return "已达流量上限，自动控制暂停" }
-        guard let phone = devices.first(where: { $0.id == s.slotDeviceId }), phone.connected, phone.permissionsKnown else { return "当前手机权限待核对" }
+        if confirmedDistances == nil { return "距离设置待核对" }
+        if distancePendingActivation { return "距离已保存，等待生效" }
+        guard let phone = currentPhone else { return "当前手机权限待核对" }
         if !phone.enabled { return "当前手机已停用" }
-        if s.controlReady != true || s.flow?.tripped != false { return "暂不可用，请运行自检" }
-        if autoControlAllowed { return "解锁和闭锁均已就绪，请以实际车门状态为准" }
-        return phone.allowLock ? "仅允许自动闭锁" : phone.allowUnlock ? "仅允许自动解锁" : "自动控制已关闭"
+        if !s.cloudProvisioned { return "请先在设备管理中写入车辆配置。" }
+        if s.targetMatch != .match { return "请先核对车辆，开关不会随 App 换车。" }
+        if s.flow?.tripped == true { return "已达流量上限，自动控制暂停" }
+        if !phone.autoEnabled { return "本机自动解闭锁已关闭" }
+        if s.trialState == .active && s.pdpOnline == false {
+            return s.trialWaitingForTime == true ? "等待同步时间，常驻连接暂未启动。" : "常驻网络暂时离线，请检查网络与流量。"
+        }
+        return autoControlAllowed ? "靠近解锁，离开闭锁" : "自动功能已开启，当前暂不可用"
+    }
+
+    var activeTrialState: BoardTrialState? {
+        guard connected, hasPolicyProtocol, !policyNeedsVerification,
+              let status, let state = status.trialState, let start = status.trialStartedAtMs,
+              (state == .unverified ? start == 0 : start > 0) else { return nil }
+        return state
+    }
+
+    private var networkVisit: UUID?
+    private var networkRequest: UUID?
+    private var networkVerified = false
+    var networkReading: Bool { networkRequest != nil }
+    var networkPageCurrent: Bool { connected && networkVerified && !networkReading }
+
+    func enterNetworkPage(_ visit: UUID) async {
+        guard !Task.isCancelled, networkVisit != visit else { return }
+        networkVisit = visit
+        networkRequest = nil
+        await refreshNetworkPage(visit)
+    }
+
+    func leaveNetworkPage(_ visit: UUID) {
+        guard networkVisit == visit else { return }
+        networkVisit = nil
+        networkRequest = nil
+        networkVerified = false
+    }
+
+    func refreshNetworkPage(_ visit: UUID) async {
+        guard networkVisit == visit, !networkReading else { return }
+        networkVerified = false
+        guard connected, !isUiBusy, !isExitingFeature, !Task.isCancelled else { return }
+        let request = UUID()
+        networkRequest = request
+        defer { if networkRequest == request { networkRequest = nil } }
+        guard let read = try? await lightStatus(), networkRequest == request, networkVisit == visit,
+              !Task.isCancelled, read.hasCompletePolicy, read.maintenance == .normal else { return }
+        applyStatusSnapshot(read)
+        if read.targetMatch != .match || read.lastAction == nil { clearPersistedSnapshotLastAction() }
+        if let pending = record?.pendingPolicy, pending.scope == .trial || pending.scope == .quota {
+            guard settlePolicy(pending, read: read) else { return }
+        }
+        networkVerified = true
+    }
+
+    var networkStatusSummary: String {
+        if networkVisit != nil && !networkPageCurrent {
+            return networkReading ? "正在读取设备状态…" : "网络状态待核对，请重新读取"
+        }
+        guard connected, !policyNeedsVerification, let s = status, let online = s.pdpOnline else { return "未知，待核对" }
+        if s.flow?.tripped == true { return "流量保护已停用联网" }
+        if online { return "数据连接在线" }
+        if activeTrialState == .active {
+            return s.trialWaitingForTime == true ? "等待同步时间，常驻连接暂未启动" : "数据连接离线，请检查信号和套餐"
+        }
+        return "数据连接未建立"
     }
 
     var nextStepText: String {
-        if phase == .needsBinding { return "请按下方说明打开绑定窗口，再点“绑定这块板子”。" }
+        if requiresRePairing { return "换代或重置待核对，请在设备管理中重新配对并绑定。" }
+        if phase == .needsBinding { return "按下板上 BOOT 键后，确认设备并绑定管理。" }
         if phase == .connecting { return "请保持手机靠近车载板。" }
-        if !connected {
-            if case .failed = phase { return "请打开蓝牙，靠近设备，确认其他手机已断开后重试。" }
-            return "点“连接板子”。如有其他手机已连接，请先在那台手机的蓝牙设置中断开。"
-        }
-        if status?.isModernBoard != true { return "请先查看“升级与维护”里的旧固件说明，勿直接清除或重置。" }
-        if status?.maintenance == .calibration { return "前往“距离与标定”完成或结束标定，恢复钥匙功能。" }
-        if status?.maintenance != .normal { return "请等待设备维护结束。" }
-        if !sessionContext.isActive { return "请先登录并选择车辆。" }
-        if status?.targetMatch != .match || status?.cloudProvisioned == false {
-            return "前往“云服务与流量”核对或写入当前车辆配置。"
-        }
-        if !autoControlAllowed { return "请前往“诊断与现场验证”运行自检。" }
-        return "请按现场三步验证钥匙功能，并核对实际车门状态。"
+        if !connected { return "请开启蓝牙并靠近已配对的车载板。" }
+        if !hasPolicyProtocol { return "请先查看设备管理中的固件升级说明。" }
+        return autoControlSummary
     }
 
     var bootSummaryText: String? {
         timeTracker.bootSummary(nowMs: clock())
     }
 
-    var snapshotBannerText: String? {
-        guard !connected, let stamp = lastSnapshotAtMs else { return nil }
-        let time = Date(timeIntervalSince1970: Double(stamp) / 1000.0).formatted(date: .omitted, time: .standard)
-        return "已断开。以下是 \(time) 收到的状态，不会实时更新。"
+    var offlineSnapshot: BoardHomeSnapshot? {
+        guard !connected, phase != .needsBinding, snapshotTrusted, !bindingSavePending, !policyNeedsVerification,
+              let record, !requiresRePairing, record.stagedAdminKeyHex == nil,
+              record.pendingCloudOp == nil, let cached = record.snapshot, cached.distances.isValid,
+              cached.receivedAtMs > 0, cached.receivedAtMs <= clock(),
+              cached.boardId == record.boardId, cached.phoneId == record.phoneId else { return nil }
+        guard sessionContext.isActive, let target = sessionContext.target,
+              cached.actionTargetDigest == target.digest else { return cached.clearingLastAction() }
+        return cached
     }
 
     var diagnosticExportJSON: String {
@@ -302,8 +335,7 @@ final class BoardKeyController {
         )
         let input = BoardDiagnosticExportInput(
             appVersion: appVersion, status: status, devices: devices,
-            fieldVerify: fieldVerify, samples: rssiSamples, curveHealthy: curveStatus.isHealthy,
-            selfCheck: selfCheckReport, logs: logPager.items
+            samples: rssiSamples, curveHealthy: curveStatus.isHealthy, logs: logPager.items
         )
         return BoardDiagnosticExport.makeJSON(input: input)
     }
@@ -317,17 +349,18 @@ final class BoardKeyController {
     func makeAndBindLink() -> any BoardConnection {
         let link = makeLink()
         if let core = link as? CoreBluetoothBoardConnection {
-            core.preferredPeripheralIdentifier = record?.peripheralId
+            let epoch = connectionEpoch
+            core.preferredPeripheralIdentifier = requiresRePairing ? nil : record?.peripheralId
             core.onDisconnected = { [weak self, weak core] in
                 Task { @MainActor in
-                    guard let self, let core, (self.service?.link as? CoreBluetoothBoardConnection) === core else { return }
+                    guard let self, let core, self.connectionEpoch == epoch, (self.service?.link as? CoreBluetoothBoardConnection) === core else { return }
                     self.handleLinkDropped()
                 }
             }
             core.onEvent = { [weak self, weak core] event in
                 Task { @MainActor in
-                    guard let self, let core, (self.service?.link as? CoreBluetoothBoardConnection) === core else { return }
-                    self.handleBoardEvent(event)
+                    guard let self, let core, self.connectionEpoch == epoch, self.connected, (self.service?.link as? CoreBluetoothBoardConnection) === core else { return }
+                    self.handleBoardEvent(event, epoch: epoch)
                 }
             }
         }
@@ -335,65 +368,95 @@ final class BoardKeyController {
     }
 
     func handleLinkDropped() {
-        guard phase != .idle || service != nil else { return }
-        connectionEpoch = UUID()
-        service = nil
-        if status != nil || !logPager.items.isEmpty {
-            lastSnapshotAtMs = clock()
+        guard service != nil else { return }
+        let expected = expectedDisconnectNote
+        if activeOperation == .ota || activeOperation == .otaVerify {
+            otaProgress.phase = .pendingVerification("升级中断，请重新连接核对，不会自动重传。")
         }
-        resetCalibrationRuntime()
-        calModeActive = false
-        calDeadlineMs = nil
-        pairExpiresAtMs = nil
-        pairWindowTrackingActive = false
-        rssiCurveState = .stopped
-        lastRssiSampleAtPhoneMs = nil
-        if case .failed = phase {
-            // 连接失败原因已给出，保留 .failed，不覆盖成误导性的“未连接”。
-            expectedDisconnectNote = nil
-            return
-        }
-        phase = .idle
-        if let expected = expectedDisconnectNote {
-            notice = expected
-        } else {
-            notice = "连接已断开。重新连接后会自动核对未完成的操作。"
-        }
-        expectedDisconnectNote = nil
+        if let store, let updated = try? store.load() { record = updated }
+        releaseSession(preservePairHandover: pairHandoverStage != .idle)
+        notice = expected ?? "连接已断开。请重新连接核对，不会自动重传写入。"
     }
 
-    /// 后台重连（OTA/云对账/恢复出厂）失败时同步控制器状态，避免仍显示“已连接”但队列已关闭。
     func handleBackgroundReconnectFailure(service svc: BoardKeyService, epoch: UUID, message text: String) async {
         guard connectionEpoch == epoch, service != nil, !isExitingFeature else { return }
+        let handoverFailed = pairHandoverStage != .idle
+        handleLinkDropped()
+        if handoverFailed {
+            resetPairHandover(note: "未确认新增手机：重新连接失败，未核对名单。")
+            notice = "未确认新增手机：重新连接失败，未核对名单。"
+        } else {
+            notice = "重新连接失败：\(text)。请重新连接核对，不会自动重传写入。"
+        }
         await svc.close()
-        connectionEpoch = UUID()
-        service = nil
-        if phase != .idle { phase = .idle }
-        if status != nil { lastSnapshotAtMs = clock() }
-        resetCalibrationRuntime()
-        calModeActive = false
-        calDeadlineMs = nil
-        pairExpiresAtMs = nil
-        pairWindowTrackingActive = false
-        rssiCurveState = .stopped
-        lastRssiSampleAtPhoneMs = nil
-        expectedDisconnectNote = nil
-        notice = "重新连接车载板失败：\(text)。请靠近设备后重新连接，不会自动重传写入。"
     }
 
-    func handleBoardEvent(_ event: BoardEvent) {
+    var liveActionSummary: String? {
+        guard connected, !policyNeedsVerification, !bindingSavePending, !requiresRePairing,
+              record?.pendingCloudOp == nil, record?.pendingOta == nil,
+              let s = status, s.hasCompletePolicy, s.storageState == .ok, s.maintenance == .normal,
+              s.boardId == record?.boardId, s.slotDeviceId == record?.phoneId,
+              s.targetMatch == .match, s.cloudProvisioned, sessionContext.isActive,
+              let target = sessionContext.target, target == actionTarget, let action = s.lastAction else { return nil }
+        return lastEventText ?? action.summary
+    }
+
+    // Events carry no target. They may prompt one local read, never provide the displayed result.
+    private func scheduleActionRead() {
+        guard liveActionReadAllowed, actionRefreshTask == nil, !isUiBusy, !networkReading else { return }
+        let epoch = connectionEpoch, identity = targetEpoch
+        actionRefreshTask = Task { [weak self] in
+            guard let self, epoch == self.connectionEpoch, identity == self.targetEpoch else { return }
+            defer { if epoch == self.connectionEpoch && identity == self.targetEpoch { self.actionRefreshTask = nil } }
+            guard let read = try? await self.lightStatus(), self.liveActionReadAllowed else { return }
+            self.applyStatusSnapshot(read)
+            self.lastEventText = self.status?.lastAction?.summary
+            if read.hasCompletePolicy { self.persistVerifiedSnapshot(read) }
+            else { self.clearPersistedSnapshotLastAction() }
+        }
+    }
+
+    private var liveActionReadAllowed: Bool {
+        connected && !policyNeedsVerification && !bindingSavePending && sessionContext.isActive
+            && sessionContext.target != nil && status?.targetMatch == .match && status?.cloudProvisioned == true
+            && status?.maintenance == .normal && record?.pendingCloudOp == nil && record?.pendingOta == nil
+            && !requiresRePairing
+    }
+
+    /// One BLE read only. The caller owns presentation; this cannot settle any journal entry.
+    func lightStatus() async throws -> BoardStatus {
+        guard connected, !isUiBusy, !isExitingFeature, let service, let before = status,
+              let saved = record, saved.boardId == before.boardId, let board = before.boardId,
+              let phone = before.slotDeviceId, phone == saved.phoneId, let generation = before.initGeneration
+        else { throw BoardKeyError(code: .busy) }
+        let epoch = connectionEpoch, identity = targetEpoch, target = sessionContext.target
+        var read = try await service.status(expectedVin: target?.vin, expectedAccountId: target?.accountId)
+        guard epoch == connectionEpoch, !isExitingFeature, !Task.isCancelled else { throw BoardKeyError(code: .cancelled) }
+        let current = await currentTargetIdentityFresh()
+        guard epoch == connectionEpoch, identity == targetEpoch, target == current, connected,
+              !isUiBusy, !Task.isCancelled, !isExitingFeature, record == saved, status == before,
+              read.boardId == board, read.slotDeviceId == phone, read.initGeneration == generation,
+              let cloud = read.cloudRev, cloud >= (before.cloudRev ?? 0),
+              read.bootId == before.bootId, read.initialized, read.storageState == .ok else {
+            throw BoardKeyError(code: .cancelled)
+        }
+        if target == nil { read.targetMatch = .unknown }
+        if read.targetMatch != .match { read.lastAction = nil }
+        return read
+    }
+
+    func handleBoardEvent(_ event: BoardEvent, epoch: UUID? = nil) {
+        guard epoch == nil || epoch == connectionEpoch else { return }
         switch event.kind {
         case .device:
-            lastEventText = "设备事件：\(event.type ?? "-")"
             schedulePassiveDeviceRefresh()
         case .proximity:
-            lastEventText = "接近判定：\(event.type ?? "-") · \(event.result ?? "-")"
+            scheduleActionRead()
         case .quota:
             if let tripped = event.tripped { status?.flow?.tripped = tripped }
             if event.tripped == true {
-                notice = "已达 4G 流量上限，自动控制暂停。请在“云服务与流量”手动解除限制。"
+                notice = "已达 4G 流量上限，自动控制暂停。请在“网络与流量”手动解除限制。"
             }
-            lastEventText = "累计流量 \(event.total ?? 0) 字节，\(event.tripped == true ? "已停用" : "使用中")"
         case .rssiTrace:
             guard rssiCurveState == .waiting || rssiCurveState == .live else { return }
             let stamp = clock()
@@ -402,7 +465,6 @@ final class BoardKeyController {
                 lastRssiSampleAtPhoneMs = stamp
                 rssiCurveState = .live
             }
-            lastEventText = "蓝牙信号：\(event.med.map(String.init) ?? "--") dBm"
         }
     }
 
@@ -414,14 +476,17 @@ final class BoardKeyController {
     }
 
     private func schedulePassiveDeviceRefresh() {
-        guard connected, activeOperation == nil, !eventRefreshInFlight, let svc = service else { return }
+        guard connected, activeOperation == nil, !eventRefreshInFlight, let svc = service,
+              phonesVisible, hasPolicyProtocol, !devices.isEmpty else { return }
         eventRefreshInFlight = true
         let epoch = connectionEpoch
+        let prior = record
         Task { [weak self] in
             let list = try? await svc.devices()
-            guard let self else { return }
+            guard let self, self.connectionEpoch == epoch else { return }
             self.eventRefreshInFlight = false
-            guard self.connectionEpoch == epoch, self.phase == .ready, let list else { return }
+            guard self.connectionEpoch == epoch, self.phase == .ready, !self.isUiBusy,
+                  self.record == prior, prior?.pendingPolicy == nil, let list else { return }
             self.devices = list
             self.evaluatePairWindowProgress()
         }
@@ -430,173 +495,123 @@ final class BoardKeyController {
     // MARK: - Connection lifecycle
 
     func connect() async {
-        guard activeOperation == nil, phase != .ready else { return }
+        guard activeOperation == nil, phase != .ready, !isExitingFeature else { return }
         guard let store else {
-            phase = .failed("存储不可用，无法保存管理密钥。")
-            errorMessage = phase.title
+            phase = .failed("无法保存管理密钥，请检查本机存储。")
             return
         }
-        isExitingFeature = false
+        if service != nil {
+            let old = releaseSession()
+            Task { await old?.close() }
+        }
+        connectionEpoch = UUID()
+        let epoch = connectionEpoch
         exitBox = BoardCancelBox()
-        expectedDisconnectNote = nil
+        bindingSavePending = false
         errorMessage = nil
         notice = nil
         activeOperation = .connect
-        defer { activeOperation = nil }
-
+        defer { if epoch == connectionEpoch { activeOperation = nil } }
         do {
             record = try store.load()
         } catch {
-            phase = .failed("本机板子绑定记录读取失败（未删除原记录）。")
-            errorMessage = "本机板子绑定记录读取失败，请检查本机存储后重试；不会自动删除原记录。"
+            phase = .failed("本机绑定记录读取失败，未删除原记录。")
+            errorMessage = phase.title
+            snapshotTrusted = false
             return
         }
-
-        let rawLink = makeAndBindLink()
-        let svc = BoardKeyService(link: rawLink)
+        let svc = BoardKeyService(link: makeAndBindLink())
         service = svc
+        phase = .connecting
         do {
-            phase = .connecting
             try await svc.open()
-            connectionEpoch = UUID()
-            timeTracker.reset()
-            if let saved = record {
-                try await svc.authenticate(adminKeyHex: saved.adminKeyHex)
-                phase = .ready
-                lastSnapshotAtMs = nil
-                do {
-                    try await BoardKeyController.subscribeEventsWithRetry(svc)
-                } catch {
-                    errorMessage = "已连接，但事件订阅失败；设备事件和信号曲线可能不会自动刷新。"
-                }
-                let firstRead = try await reloadAll()
-                persistRecordMetadataAfterVerifiedConnection()
-                await reconcilePersistedMetadataIfNeeded(firstRead)
-            } else {
+            guard epoch == connectionEpoch else { return }
+            guard let saved = record else {
                 phase = .needsBinding
-            }
-        } catch {
-            let boardError = error as? BoardKeyError
-            if boardError?.code == .authRequired, record != nil {
-                if record?.pendingFactoryReset == true, boardError?.isBoardErrorReply == true,
-                   let expected = record?.peripheralId, svc.link.connectedPeripheralIdentifier == expected {
-                    do {
-                        try store.remove()
-                        record = nil
-                        resetPendingVerification = false
-                        phase = .needsBinding
-                        notice = "已确认设备重置，本机旧绑定已删除。请重新绑定。"
-                    } catch {
-                        phase = .needsBinding
-                        errorMessage = "板端已拒绝旧密钥，但删除本机旧记录失败，请检查本机存储后手动处理。"
-                    }
-                } else {
-                    // Never delete the stored binding record automatically on failure.
-                    phase = .needsBinding
-                    notice = "绑定信息不匹配，原记录已保留。确认是自己的设备后再重新绑定。"
-                }
-            } else if boardError?.code == .cancelled {
-                phase = .idle
-                await svc.close()
-                service = nil
-            } else {
-                await svc.close()
-                service = nil
-                phase = .failed(message(error))
-                errorMessage = message(error)
-            }
-        }
-    }
-
-    func bindNewBoard() async {
-        guard activeOperation == nil, let service, let store, phase == .needsBinding else { return }
-        activeOperation = .bind
-        defer { activeOperation = nil }
-        errorMessage = nil
-        do {
-            let keyHex = BoardKeyAuth.generateAdminKeyHex()
-            try await service.bindAdminKey(keyHex)
-            try await service.authenticate(adminKeyHex: keyHex)
-            let previous = record
-            let saved = BoardKeyRecord(
-                adminKeyHex: keyHex,
-                peripheralId: previous?.peripheralId,
-                label: previous?.label ?? "车载蓝牙钥匙",
-                updatedAtMs: clock(),
-                boardId: nil,
-                pendingCloudOp: previous?.pendingCloudOp,
-                pendingOta: previous?.pendingOta,
-                pendingFactoryReset: false
-            )
-            do {
-                try store.save(saved)
-                record = saved
-                bindingSavePending = false
-            } catch {
-                record = saved
-                bindingSavePending = true
-                phase = .ready
-                errorMessage = "设备已绑定，但本机未能保存绑定信息。请勿退出 App，先点“重试保存绑定信息”。"
                 return
             }
-            phase = .ready
-            connectionEpoch = UUID()
-            timeTracker.reset()
             do {
-                try await BoardKeyController.subscribeEventsWithRetry(service)
-            } catch {
-                errorMessage = "已绑定，但事件订阅失败；设备事件和信号曲线可能不会自动刷新。"
-            }
-            let firstRead = try await reloadAll()
-            persistRecordMetadataAfterVerifiedConnection()
-            let oldBoardId = previous?.boardId ?? previous?.pendingCloudOp?.boardId ?? previous?.pendingOta?.boardId
-            let newBoardId = status?.boardId
-            let hadPending = previous?.pendingCloudOp != nil || previous?.pendingOta != nil
-            var droppedOldPending = false
-            if hadPending, let oldBoardId, let newBoardId, oldBoardId != newBoardId {
-                // 不同板子的未完成核对记录不能沿用到新板；明确告知而不是静默保留/丢弃。
-                try? store.update { record in
-                    record.pendingCloudOp = nil
-                    record.pendingOta = nil
+                try await svc.authenticate(adminKeyHex: saved.stagedAdminKeyHex ?? saved.adminKeyHex)
+            } catch let failure as BoardKeyError where failure.isBoardErrorReply && (failure.code == .authRequired || failure.code == .notBound) {
+                guard epoch == connectionEpoch else { return }
+                snapshotTrusted = false
+                phase = .needsBinding
+                if pairHandoverStage != .idle {
+                    resetPairHandover(note: "未确认新增手机：重新连接鉴权未通过，未核对名单。")
                 }
-                await refreshRecordFromStore()
-                droppedOldPending = true
+                notice = "原管理绑定已失效或设备不符。已保留旧记录，请核对实物后重新绑定。"
+                return
             }
-            let keptSameBoardPending = hadPending && !droppedOldPending
-                && oldBoardId != nil && oldBoardId == newBoardId
-            let keptUnknownBoardPending = hadPending && !droppedOldPending && !keptSameBoardPending
-            await reconcilePersistedMetadataIfNeeded(firstRead)
-            let stillPending = record?.pendingCloudOp != nil || record?.pendingOta != nil
-            if droppedOldPending {
-                notice = "已绑定新设备；与原设备关联的未完成核对记录已清除。管理密钥保存在本机 App 内。"
-            } else if keptSameBoardPending {
-                notice = stillPending
-                    ? "已重新绑定；原待核对记录仍待只读核对，不会自动重写。管理密钥保存在本机 App 内。"
-                    : "已重新绑定，原待核对记录已处理。管理密钥保存在本机 App 内。"
-            } else if keptUnknownBoardPending {
-                notice = "已重新绑定；原未完成核对记录已保留，请稍后只读核对。管理密钥保存在本机 App 内。"
-            } else if errorMessage == nil {
-                notice = "已绑定，管理密钥保存在本机 App 内。"
-            }
+            guard epoch == connectionEpoch else { return }
+            try await finishAuthentication(svc, epoch: epoch)
         } catch {
-            fail(error)
+            await failConnection(error, epoch: epoch)
         }
     }
 
-    func retrySaveBinding() async {
-        guard bindingSavePending, let store, let saved = record else { return }
+    private func failConnection(_ error: Error, epoch: UUID) async {
+        guard epoch == connectionEpoch else { return }
+        let hadHandover = pairHandoverStage != .idle
+        let old = releaseSession()
+        phase = .failed(message(error))
+        errorMessage = message(error)
+        if hadHandover { pairWindowNote = "未确认新增手机：重新连接失败，未核对名单。" }
+        await old?.close()
+    }
+
+    /// User has just confirmed the physical board. Persist the candidate BEFORE setAdminKey,
+    /// so loss of its reply (or app termination) only requires authentication, not another write.
+    func bindNewBoard() async {
+        guard !isUiBusy, !isExitingFeature, let service, let store, phase == .needsBinding else { return }
+        let epoch = connectionEpoch
+        activeOperation = .bind
+        defer { if epoch == connectionEpoch { activeOperation = nil } }
+        errorMessage = nil
+        snapshotTrusted = false
         do {
-            try store.save(saved)
-            bindingSavePending = false
-            errorMessage = nil
-            notice = "绑定信息已保存到本机。"
-            if let firstRead = try? await reloadAll() {
-                persistRecordMetadataAfterVerifiedConnection()
-                await reconcilePersistedMetadataIfNeeded(firstRead)
-            }
+            var staged = record ?? BoardKeyRecord(adminKeyHex: "", updatedAtMs: clock())
+            let key = staged.stagedAdminKeyHex ?? BoardKeyAuth.generateAdminKeyHex()
+            staged.stagedAdminKeyHex = key
+            try store.replace(record, with: staged)
+            record = staged
+            try await service.bindAdminKey(key)
+            guard epoch == connectionEpoch else { return }
+            try await service.authenticate(adminKeyHex: key)
+            guard epoch == connectionEpoch else { return }
+            try await finishAuthentication(service, epoch: epoch)
         } catch {
-            errorMessage = "绑定信息仍未保存：\(message(error))。请检查本机存储后重试。"
+            await failConnection(error, epoch: epoch)
         }
+    }
+
+    private func finishAuthentication(_ svc: BoardKeyService, epoch: UUID) async throws {
+        let read = try await readHomeStatus()
+        guard epoch == connectionEpoch else { return }
+        if record?.stagedAdminKeyHex != nil { try promoteCandidate(read.status) }
+        else if let current = record, current.boardId == nil, let board = read.status.boardId,
+                let store, read.status.hasUpgradeBaseline,
+                current.pendingCloudOp?.boardId == board || read.status.caps == 2 {
+            // Legacy records can establish the board now, but not the phone used for an old send.
+            var bound = current
+            bound.boardId = board
+            try store.replace(current, with: bound)
+            record = bound
+        } else if record?.pendingPolicy == nil, record?.pendingCloudOp == nil {
+            persistVerifiedSnapshot(read.status)
+        }
+        phase = .ready
+        snapshotTrusted = !bindingSavePending && record?.pendingPolicy == nil
+        if read.status.caps == 3 {
+            do { try await Self.subscribeEventsWithRetry(svc) }
+            catch {
+                guard epoch == connectionEpoch else { return }
+                errorMessage = "事件订阅失败，请重新连接。"
+            }
+        }
+        guard epoch == connectionEpoch else { return }
+        await reconcilePersistedMetadataIfNeeded(read)
+        guard epoch == connectionEpoch, !isExitingFeature else { return }
+        await resolvePairHandoverAfterReconnect(svc, epoch: epoch)
     }
 
     nonisolated static func subscribeEventsWithRetry(_ svc: BoardKeyService) async throws {
@@ -612,38 +627,65 @@ final class BoardKeyController {
         throw lastError
     }
 
-    func disconnect() async {
+    /// Invalidate synchronously before suspending; an old operation can never release a newer owner's lock.
+    @discardableResult
+    private func releaseSession(preservePairHandover: Bool = false) -> BoardKeyService? {
+        networkRequest = nil
+        networkVerified = false
+        actionRefreshTask?.cancel()
+        actionRefreshTask = nil
+        actionTarget = nil
+        connectionEpoch = UUID()
         exitBox.cancel()
         otaCancelBox?.cancel()
-        connectionEpoch = UUID()
+        otaCancelBox = nil
         let old = service
         service = nil
         phase = .idle
+        activeOperation = nil
         status = nil
         devices = []
-        lastSnapshotAtMs = nil
+        logPager = BoardLogPager()
+        lastCloudOutcome = nil
+        lastEventText = nil
+        timeTracker.reset()
         rssiCurveState = .stopped
         rssiSamples = []
         lastRssiSampleAtPhoneMs = nil
-        pairExpiresAtMs = nil
-        pairWindowTrackingActive = false
-        fieldVerify?.interrupt("用户主动断开连接，本轮现场验证已终止")
-        resetCalibrationRuntime()
-        calModeActive = false
-        calDeadlineMs = nil
+        curveNotice = nil
+        eventRefreshInFlight = false
+        if !preservePairHandover || isExitingFeature || pairHandoverStage == .idle {
+            pairHandoverStage = .idle
+            pairBaselineDeviceIds.removeAll()
+            pairWindowNote = nil
+        }
         expectedDisconnectNote = nil
+        return old
+    }
+
+    func disconnect() async {
+        let hadHandover = pairHandoverStage != .idle
+        let old = releaseSession()
+        if hadHandover { pairWindowNote = "未确认新增手机：已断开连接，未核对名单。" }
         await old?.close()
-        notice = "管理连接已断开。若要换手机，请同时在系统蓝牙中断开。"
     }
 
     // MARK: - Root session ownership (child pushes never disconnect; leaving root does)
 
     func rootAppeared() {
+        guard sessionObservationTask == nil else { return }
         isExitingFeature = false
-        exitBox = BoardCancelBox()
         startSessionObservationIfNeeded()
+        guard phase == .idle, record == nil, let store else { return }
+        do { record = try store.load() } catch {
+            phase = .failed("本机绑定记录读取失败，请检查存储。")
+            return
+        }
+        guard record != nil, !requiresRePairing else { return }
+        let epoch = connectionEpoch
         Task { [weak self] in
-            await self?.refreshSessionContext()
+            guard let self, epoch == self.connectionEpoch, !self.isExitingFeature else { return }
+            await self.connect()
         }
     }
 
@@ -661,11 +703,6 @@ final class BoardKeyController {
         otaCancelBox?.cancel()
         sessionObservationTask?.cancel()
         sessionObservationTask = nil
-        connectionEpoch = UUID()
-        pairExpiresAtMs = nil
-        pairWindowTrackingActive = false
-        resetCalibrationRuntime()
-        rssiCurveState = .stopped
 
         if case .uploading = otaProgress.phase {
             // Pre-commit upload cancelled via cancel box + link close; service will send ota.abort (link still open briefly).
@@ -677,14 +714,8 @@ final class BoardKeyController {
             )
         }
 
-        let closingService = service
-        service = nil
-        if phase != .idle { phase = .idle }
-        if status != nil { lastSnapshotAtMs = clock() }
-        activeOperation = nil
-        Task {
-            await closingService?.close()
-        }
+        let closingService = releaseSession()
+        Task { await closingService?.close() }
     }
 
     func startSessionObservationIfNeeded() {
@@ -698,6 +729,7 @@ final class BoardKeyController {
     }
 
     func updateExternalIdentity(_ identity: ProjectionIdentity?) {
+        if externalIdentity != identity { invalidateActionIdentity() }
         externalIdentity = identity
         Task { [weak self] in
             await self?.handleObservedSessionChange()
@@ -705,18 +737,29 @@ final class BoardKeyController {
     }
 
     func handleObservedSessionChange() async {
+        let epoch = connectionEpoch
         let oldKey = sessionIdentityKey(sessionContext)
         await refreshSessionContext()
+        guard epoch == connectionEpoch, !isExitingFeature else { return }
         let newKey = sessionIdentityKey(sessionContext)
         if oldKey != newKey {
-            status?.targetMatch = .unknown
-            if fieldVerify != nil {
-                fieldVerify?.interrupt("App 会话车辆或账号已变化，本轮现场验证作废，请重新开始")
-            }
             if connected {
                 notice = "账号或车辆已切换，车载板上的配置未改变。请重新核对车辆。"
             }
         }
+    }
+
+    private func invalidateActionIdentity() {
+        networkVerified = false
+        networkRequest = nil
+        targetEpoch = UUID()
+        actionRefreshTask?.cancel()
+        actionRefreshTask = nil
+        actionTarget = nil
+        lastEventText = nil
+        status?.targetMatch = .unknown
+        status?.lastAction = nil
+        clearPersistedSnapshotLastAction()
     }
 
     private func sessionIdentityKey(_ context: BoardSessionContext) -> String {
@@ -729,10 +772,19 @@ final class BoardKeyController {
             sessionContext = .signedOut
             return
         }
+        let epoch = connectionEpoch
+        let token = UUID()
+        sessionReadToken = token
         let loaded = await Task.detached { () -> SessionFile? in
             try? SessionStore(layout: layout).load()
         }.value
-        sessionContext = BoardSessionContext.make(session: loaded, controlCredential: controlCredential)
+        guard epoch == connectionEpoch, !isExitingFeature, token == sessionReadToken else { return }
+        let next = BoardSessionContext.make(session: loaded, controlCredential: controlCredential)
+        if sessionIdentityKey(sessionContext) != sessionIdentityKey(next) {
+            if sessionContext.target != nil { invalidateActionIdentity() }
+            else { targetEpoch = UUID() }
+        }
+        sessionContext = next
     }
 
     // MARK: - Loading & status application
@@ -742,6 +794,7 @@ final class BoardKeyController {
         let incomingUnknown = incoming.targetMatch == nil || incoming.targetMatch == .unknown
         if let old = status, old.isModernBoard, incoming.isModernBoard,
            let oldBoardId = old.boardId, !oldBoardId.isEmpty, incoming.boardId == oldBoardId,
+            old.bootId == incoming.bootId, old.slotDeviceId == incoming.slotDeviceId, old.initGeneration == incoming.initGeneration,
            old.cloudRev == incoming.cloudRev,
            old.cloudProvisioned == incoming.cloudProvisioned,
            old.vehicleHint == incoming.vehicleHint,
@@ -751,15 +804,27 @@ final class BoardKeyController {
             // 无目标参数的 status.get 不代表目标已变化：同板同配置代次时保留上次已核对结果。
             incoming.targetMatch = oldMatch
         }
+        if status?.bootId != incoming.bootId || status?.slotDeviceId != incoming.slotDeviceId || status?.cloudRev != incoming.cloudRev {
+            devices = []
+        }
+        let matched = s.targetMatch == .match && s.cloudProvisioned && s.hasCompletePolicy
+            && s.storageState == .ok && s.maintenance == .normal && sessionContext.isActive
+            && (record?.boardId == nil || s.boardId == record?.boardId)
+            && (record?.phoneId == nil || s.slotDeviceId == record?.phoneId)
+        if !matched || sessionContext.target == nil {
+            incoming.lastAction = nil
+            actionTarget = nil
+        } else { actionTarget = sessionContext.target }
+        if incoming.lastAction == nil || status?.lastAction != incoming.lastAction || status?.bootId != incoming.bootId
+            || status?.initGeneration != incoming.initGeneration
+            || status?.slotDeviceId != incoming.slotDeviceId { lastEventText = nil }
+        if status?.bootId != incoming.bootId { logPager = BoardLogPager() }
         status = incoming
         timeTracker.record(status: incoming, receivedAtMs: clock())
         if incoming.isModernBoard, let remaining = incoming.pairRemainingMs {
-            if remaining <= 0 && pairWindowTrackingActive { pairWindowNote = "配对窗口已关闭。" }
             updatePairDeadline(remainingMs: remaining)
         }
-        calModeActive = incoming.maintenance == .calibration && (incoming.calRemainingMs ?? 0) > 0
-        if let remaining = incoming.calRemainingMs { calDeadlineMs = remaining > 0 ? clock() + Int64(remaining) : nil }
-        if incoming.maintenance == .normal { expectedDisconnectNote = nil }
+        if incoming.maintenance == .normal && pairExpiresAtMs == nil { expectedDisconnectNote = nil }
         evaluatePairWindowProgress()
     }
 
@@ -775,170 +840,229 @@ final class BoardKeyController {
     /// 读取板端状态并携带当前会话目标比对；目标在请求期间变化时不应用旧目标结论。
     @discardableResult
     func refreshStatusForCurrentTarget(_ service: BoardKeyService, expectedEpoch: UUID? = nil) async throws -> BoardStatus {
+        let epoch = expectedEpoch ?? connectionEpoch
         await refreshSessionContext()
+        guard epoch == connectionEpoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }
         let target = sessionContext.target
-        let s = try await service.status(expectedVin: target?.vin, expectedAccountId: target?.accountId)
-        if let expectedEpoch, expectedEpoch != connectionEpoch { return s }
+        guard epoch == connectionEpoch else { throw BoardKeyError(code: .cancelled) }
+        var incoming = try await service.status(expectedVin: target?.vin, expectedAccountId: target?.accountId)
         let current = await currentTargetIdentityFresh()
-        if current?.digest != target?.digest {
-            // 会话目标在请求期间变化：保留最新板端数据，但旧的 match/mismatch 结论必须清除。
-            status?.targetMatch = .unknown
-            var cleared = s
-            cleared.targetMatch = .unknown
-            applyStatusSnapshot(cleared)
-        } else {
-            applyStatusSnapshot(s)
+        guard epoch == connectionEpoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }
+        let ids = [record?.boardId, record?.pendingOta?.boardId, record?.pendingCloudOp?.boardId].compactMap { $0 }
+        if incoming.isModernBoard, ids.contains(where: { $0 != incoming.boardId }) {
+            incompletePolicy = true
+            snapshotTrusted = false
+            status = nil
+            throw BoardKeyError(code: .invalid, message: "连接的不是已绑定的车载板，请核对设备。")
         }
-        return s
+        if current != target, record?.pendingPolicy != nil {
+            throw BoardKeyError(code: .cancelled, message: "账号或车辆已变化，请重新核对设置。")
+        }
+        if current != target || target == nil {
+            status?.targetMatch = .unknown
+            incoming.targetMatch = .unknown
+            incoming.lastAction = nil
+        }
+        applyStatusSnapshot(incoming)
+        return incoming
     }
 
+    /// The home screen never triggers config.get, device enumeration or log paging.
     @discardableResult
-    private func reloadAll() async throws -> (status: BoardStatus, comparedTo: BoardCloudTargetIdentity?) {
+    func readHomeStatus() async throws -> (status: BoardStatus, comparedTo: BoardCloudTargetIdentity?) {
         guard let service else { throw BoardKeyError(code: .transport) }
         let epoch = connectionEpoch
-        await refreshSessionContext()
-        let target = sessionContext.target
-        let s = try await service.status(expectedVin: target?.vin, expectedAccountId: target?.accountId)
-        guard connectionEpoch == epoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }
-        if let bound = record?.boardId, bound != s.boardId, s.isModernBoard {
-            throw BoardKeyError(code: .invalid, message: "当前连接的不是已绑定的车载板，请核对设备。")
-        }
-        applyStatusSnapshot(s)
-        let loaded = try await service.config()
-        savedConfig = loaded
-        if !draftDirty {
-            applySavedConfigToDraft(loaded)
-        }
-        try await reloadDevices(using: service)
-        await readLogs(using: service)
-        guard connectionEpoch == epoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }
-        return (s, target)
-    }
-
-    func applySavedConfigToDraft(_ loaded: BoardConfig) {
-        let migrated = loaded.migratingUnlockWindow()
-        draftConfig = migrated.config
-        if let old = migrated.migratedFrom {
-            policyMigrationNotice = "原设置为每 10 分钟解锁 \(old) 次，已调至支持的上限 4 次。点“保存设置”后生效。"
-            draftDirty = true
-        } else {
-            policyMigrationNotice = nil
-            draftDirty = false
-        }
+        let pending = record?.pendingPolicy
+        let read = try await refreshStatusForCurrentTarget(service, expectedEpoch: epoch)
+        guard epoch == connectionEpoch, pending == record?.pendingPolicy else { throw BoardKeyError(code: .cancelled) }
+        incompletePolicy = read.caps == 3 && !read.hasCompletePolicy
+        if let pending {
+            if !pending.requiresList && !settlePolicy(pending, read: read) {
+                errorMessage = "上次设置仍待核对，请连接原设备重新读取。不会自动重发。"
+            }
+        } else if phase == .ready { persistVerifiedSnapshot(read) }
+        return (read, sessionContext.target)
     }
 
     /// Only ordinary foreground actions use this scope. Transfers and recovery own their lifetimes.
     func perform(_ operation: Operation, _ action: @MainActor (BoardKeyService) async throws -> Void) async {
         guard !isUiBusy, !isExitingFeature, connected, let service else { return }
+        let epoch = connectionEpoch
         activeOperation = operation
-        defer { if activeOperation == operation { activeOperation = nil } }
+        defer { if epoch == connectionEpoch, activeOperation == operation { activeOperation = nil } }
         errorMessage = nil
         notice = nil
         do {
             try await action(service)
         } catch {
-            fail(error)
+            if epoch == connectionEpoch { fail(error) }
         }
     }
 
     func refresh() async {
         await perform(.refresh) { _ in
-            try await reloadAll()
-            notice = draftDirty ? "已刷新，未保存的修改已保留。" : "设备状态已刷新。"
-        }
-    }
-
-    // MARK: - Policy draft / saved / effective
-
-    func updateDraft(_ mutate: (inout BoardConfig) -> Void) {
-        mutate(&draftConfig)
-        draftDirty = true
-    }
-
-    func resetDraft() {
-        draftConfig = .recommended
-        draftDirty = true
-        policyMigrationNotice = nil
-        notice = "已填入推荐值，请点“保存设置”使其生效。"
-    }
-
-    func saveConfig() async {
-        guard canEditBoard else { return }
-        guard status?.maintenance == .normal else {
-            errorMessage = "设备正在维护中，请等待维护结束或先结束标定后再保存设置。"
-            return
-        }
-        guard let expectedRev = status?.configRev else {
-            errorMessage = "无法确认设备配置版本，请刷新后重试，未写入设置。"
-            return
-        }
-        await perform(.config) { service in
-            let requested = draftConfig
-            _ = try await service.setConfig(requested, expectedRev: expectedRev)
-            let readback = try await service.config()
-            savedConfig = readback
-            guard readback.matchesSavedValues(requested) else {
-                errorMessage = "设备返回的设置与修改不一致，请刷新后重试。"
-                draftDirty = true
-                return
-            }
-            draftConfig = readback
-            draftDirty = false
-            policyMigrationNotice = nil
-            let s = try await refreshStatusForCurrentTarget(service)
-            let needsRestart = s.pendingRestart == true || (s.activeHidMode != nil && s.activeHidMode != readback.hidMode)
-            notice = needsRestart ? "设置已保存，蓝牙设备类型将在重启后生效。" : "设置已保存并核对。"
+            try await readHomeStatus()
+            if !policyNeedsVerification && !bindingSavePending { notice = "设备状态已核对。" }
         }
     }
 
     // MARK: - Bound phones & pair window
 
     private func updatePairDeadline(remainingMs: Int) {
-        pairExpiresAtMs = remainingMs > 0 ? clock() + Int64(remainingMs) : nil
-        if remainingMs <= 0 { pairWindowTrackingActive = false }
+        guard pairHandoverStage != .idle else { return }
+        if remainingMs > 0 {
+            let wasAwaiting = pairHandoverStage == .awaitingReadback
+            pairHandoverStage = .windowOpen(deadlineMs: clock() + Int64(remainingMs))
+            if wasAwaiting {
+                pairWindowNote = BoardKeyCopy.handover
+                expectedDisconnectNote = pairWindowNote
+            }
+        } else {
+            switch pairHandoverStage {
+            case .windowOpen(_):
+                pairHandoverStage = .awaitingReadback
+                pairWindowNote = "配对窗口已关闭，待回连核对新增手机名单。"
+                expectedDisconnectNote = nil
+            case .awaitingReadback:
+                expectedDisconnectNote = nil
+            case .idle:
+                break
+            }
+        }
+    }
+
+    private func resetPairHandover(note: String?) {
+        pairHandoverStage = .idle
+        pairBaselineDeviceIds.removeAll()
+        pairWindowNote = note
+        expectedDisconnectNote = nil
+    }
+
+    private func settlePairHandoverIfUnconfirmed(noNewNote: String? = nil) {
+        guard pairHandoverStage == .awaitingReadback else { return }
+        let note: String
+        if let noNewNote = noNewNote {
+            note = noNewNote
+        } else if pairBaselineDeviceIds.isEmpty {
+            note = "未确认新增手机：添加前未读取手机名单，无法核对。"
+        } else {
+            note = "未确认新增手机：配对窗口已关闭，名单无新增。"
+        }
+        resetPairHandover(note: note)
     }
 
     private func evaluatePairWindowProgress() {
-        guard pairWindowTrackingActive, pairExpiresAtMs != nil,
+        guard pairHandoverStage != .idle, !pairBaselineDeviceIds.isEmpty,
               let added = devices.first(where: { !pairBaselineDeviceIds.contains($0.id) }) else { return }
-        updatePairDeadline(remainingMs: 0)
-        pairWindowNote = "已配对“\(added.label)”，配对窗口已关闭。"
+        resetPairHandover(note: "已配对“\(added.label)”，配对窗口已关闭。")
     }
 
-    private func reloadDevices(using service: BoardKeyService) async throws {
-        let epoch = connectionEpoch
-        let list = try await service.devices()
-        guard connectionEpoch == epoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }
-        devices = list
-        reconcileCalibrationTargetAfterListChange()
-        evaluatePairWindowProgress()
-    }
-
-    func openPairWindow(seconds: Int = 120) async {
-        guard canEditBoard else { return }
-        guard status?.maintenance == .normal else {
-            errorMessage = "设备正在维护中，请等待维护结束或先结束标定后再打开配对窗口。"
-            return
+    private func resolvePairHandoverAfterReconnect(_ svc: BoardKeyService, epoch: UUID) async {
+        guard epoch == connectionEpoch, !isExitingFeature, pairHandoverStage == .awaitingReadback,
+              hasPolicyProtocol else { return }
+        do {
+            let list = try await svc.devices()
+            guard epoch == connectionEpoch, !isExitingFeature else { return }
+            devices = list
+            evaluatePairWindowProgress()
+            settlePairHandoverIfUnconfirmed()
+        } catch {
+            guard epoch == connectionEpoch, !isExitingFeature else { return }
+            pairWindowNote = "配对窗口已关闭，待核对新增手机名单；请点击核对配对结果。"
         }
+    }
+
+    func loadPhones() async {
+        guard hasPolicyProtocol else { return }
+        await perform(.refresh) { service in try await reloadDevices(using: service) }
+    }
+
+    func reloadDevices(using service: BoardKeyService) async throws {
+        let epoch = connectionEpoch
+        let pending = record?.pendingPolicy
+        let read = pending?.requiresList == true ? try await readHomeStatus().status : nil
+        guard epoch == connectionEpoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }
+        let list = try await service.devices()
+        guard connectionEpoch == epoch, !isExitingFeature, pending == record?.pendingPolicy else {
+            throw BoardKeyError(code: .cancelled)
+        }
+        if let pending, pending.requiresList {
+            guard let read, settlePolicy(pending, read: read, list: list) else {
+                throw BoardKeyError(code: .busy, message: "请连接原设备重新核对完整手机名单。")
+            }
+        }
+        devices = list
+        evaluatePairWindowProgress()
+        settlePairHandoverIfUnconfirmed()
+    }
+
+    func addPhone() async {
+        guard canEditBoard, pairHandoverStage == .idle, devices.count < 12 else { return }
+        let epoch = connectionEpoch
         await perform(.pair) { service in
-            // Compare the pre-open baseline with the post-open list, not a stale status.get countdown.
-            let baseline = try await service.devices()
-            let window = try await service.pairOpen(seconds: seconds)
-            pairBaselineDeviceIds = Set(baseline.map(\.id))
-            pairWindowTrackingActive = window.remainingMs > 0
-            updatePairDeadline(remainingMs: window.remainingMs)
-            pairWindowNote = pairWindowTrackingActive ? "请在新手机的系统蓝牙中配对。" : "配对窗口已关闭。"
-            try await reloadDevices(using: service)
+            pairBaselineDeviceIds = Set(devices.map(\.id))
+            pairHandoverStage = .awaitingReadback
+            pairWindowNote = "添加请求待核对，若连接释放请在新手机上配对。退出前请核对车门。"
+            expectedDisconnectNote = pairWindowNote
+            do {
+                let window = try await service.pairAdd()
+                guard epoch == connectionEpoch else { return }
+                updatePairDeadline(remainingMs: window.remainingMs)
+                pairWindowNote = BoardKeyCopy.handover
+                expectedDisconnectNote = pairWindowNote
+                // The board releases this connection. No reads or automatic reconnection here.
+            } catch {
+                guard epoch == connectionEpoch else { return }
+                if (error as? BoardKeyError)?.isBoardErrorReply == true {
+                    resetPairHandover(note: "未确认新增手机：板端拒绝交接请求。")
+                } else {
+                    pairHandoverStage = .awaitingReadback
+                    pairWindowNote = "添加结果待核对：连接异常，请回连核对手机名单。"
+                    expectedDisconnectNote = pairWindowNote
+                }
+                throw error
+            }
         }
     }
 
     func closePairWindow() async {
-        guard canEditBoard else { return }
+        guard canCancelPair else { return }
+        let epoch = connectionEpoch
         await perform(.pair) { service in
-            try await service.pairStop()
-            updatePairDeadline(remainingMs: 0)
-            pairWindowNote = "已请求关闭配对窗口。"
-            await refreshStatusIfAvailable(service)
+            do {
+                try await service.pairStop()
+            } catch {
+                guard epoch == connectionEpoch else { return }
+                pairWindowNote = "取消配对窗口未成功，请重新核对窗口状态。"
+                throw error
+            }
+            guard epoch == connectionEpoch else { return }
+            if case .windowOpen(_) = pairHandoverStage { pairHandoverStage = .awaitingReadback }
+            do {
+                _ = try await readHomeStatus()
+                guard epoch == connectionEpoch, !isExitingFeature else { return }
+                if pairHandoverStage != .idle {
+                    let list = try await service.devices()
+                    guard epoch == connectionEpoch, !isExitingFeature else { return }
+                    devices = list
+                    evaluatePairWindowProgress()
+                    if pairHandoverStage == .awaitingReadback {
+                        let note = pairBaselineDeviceIds.isEmpty
+                            ? "未确认新增手机：已取消配对窗口，添加前未读取手机名单。"
+                            : "未确认新增手机：已取消配对窗口，名单无新增。"
+                        resetPairHandover(note: note)
+                    }
+                }
+            } catch {
+                guard epoch == connectionEpoch, !isExitingFeature else { return }
+                if pairHandoverStage != .idle {
+                    let note = pairBaselineDeviceIds.isEmpty
+                        ? "未确认新增手机：已取消配对窗口，未能核对名单。"
+                        : "未确认新增手机：已取消配对窗口，名单未确认。"
+                    resetPairHandover(note: note)
+                }
+                throw error
+            }
         }
     }
 
@@ -946,68 +1070,109 @@ final class BoardKeyController {
         await update(device, label: newLabel.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    func update(_ device: BoardBoundDevice, label: String? = nil, enabled: Bool? = nil,
-                allowUnlock: Bool? = nil, allowLock: Bool? = nil) async {
-        guard canEditBoard else { return }
-        await perform(.device) { service in
-            let patch = BoardDevicePatch(id: device.id, label: label, enabled: enabled, allowUnlock: allowUnlock, allowLock: allowLock)
-            _ = try await service.updateDevice(patch)
-            try await reloadDevices(using: service)
-            guard let updated = devices.first(where: { $0.id == device.id }),
-                  label == nil || label == updated.label, enabled == nil || enabled == updated.enabled,
-                  allowUnlock == nil || (updated.permissionsKnown && allowUnlock == updated.allowUnlock),
-                  allowLock == nil || (updated.permissionsKnown && allowLock == updated.allowLock) else {
-                errorMessage = "未能确认手机设置已保存，请刷新后核对。"
-                return
-            }
-            notice = label != nil ? "名称已保存。" : "手机设置已更新。"
-        }
-    }
-
     func kick(_ device: BoardBoundDevice) async {
-        guard canEditBoard else { return }
+        guard canManage(device), device.connected, device.id == currentPhone?.id else { return }
+        let epoch = connectionEpoch
         await perform(.device) { service in
             try await service.kick(id: device.id)
-            try await reloadDevices(using: service)
-            await refreshStatusIfAvailable(service)
-            notice = "已请求断开这台手机，不会触发闭锁。手机可能自动重连。"
+            guard epoch == connectionEpoch else { return }
+            notice = "已请求释放连接，不会触发闭锁。手机可能自动重连。"
         }
     }
 
     func forget(_ device: BoardBoundDevice) async {
-        guard canEditBoard else { return }
+        guard canRemoveAccess(device) else {
+            errorMessage = "请先用另一台可管理的手机连接并核对，再解绑本机。"
+            return
+        }
+        guard let before = status, let cloud = before.cloudRev else { return }
+        let epoch = connectionEpoch
         await perform(.device) { service in
-            try await service.forget(id: device.id)
-            try await reloadDevices(using: service)
-            guard !devices.contains(where: { $0.id == device.id }) else {
-                errorMessage = "手机仍在绑定列表中，请刷新后核对。"
-                return
+            do {
+                try await sendPolicy(.forget, before: before, deviceId: device.id, revision: device.deviceRev) {
+                    try await service.forget(id: device.id, expectedDeviceRev: device.deviceRev, expectedCloudRev: cloud)
+                }
+                guard epoch == connectionEpoch else { return }
+                try await reloadDevices(using: service)
+                guard epoch == connectionEpoch else { return }
+                guard !devices.contains(where: { $0.id == device.id }) else {
+                    errorMessage = "手机仍在绑定列表中，请重新核对。"
+                    return
+                }
+                notice = "已确认解绑。解绑不会锁车，请核对车门。"
+            } catch {
+                await recoverPolicyWrite(error, epoch: epoch, list: true)
             }
-            if fieldTargetDeviceId == device.id { setFieldTargetDevice(nil) }
-            notice = "已解绑，这台手机不能再触发自动解闭锁。"
         }
     }
 
     // MARK: - Internal record / error helpers (used across extension files)
 
-    func persistRecordMetadataAfterVerifiedConnection() {
-        guard let store, var base = record else { return }
-        // Never overwrite normal peripheral identity with a calibration temporary address.
-        if status?.maintenance != .calibration, let peripheralID = currentPeripheralUUIDString(), !peripheralID.isEmpty {
-            base.peripheralId = peripheralID
+    @discardableResult
+    func persistVerifiedSnapshot(_ status: BoardStatus, settling pending: BoardPendingPolicy? = nil) -> Bool {
+        guard let store, let current = record, current.pendingPolicy == pending, current.stagedAdminKeyHex == nil,
+              current.pendingCloudOp == nil || (current.pendingCloudOp?.phoneId ?? current.phoneId) == status.slotDeviceId,
+              !current.pendingFactoryReset, current.pendingOta?.firstInstall != true,
+              status.isModernBoard, let boardId = status.boardId, !boardId.isEmpty,
+              current.boardId == nil || current.boardId == boardId,
+              let snapshot = BoardHomeSnapshot(status: status, receivedAtMs: clock(),
+                  actionTargetDigest: actionTarget?.digest) else { return false }
+        let peripheral = status.maintenance == .normal ? currentPeripheralUUIDString() : nil
+        var updated: BoardKeyRecord?
+        do {
+            try store.update { disk in
+                guard disk == current else { throw BoardKeyError(code: .busy) }
+                disk.pendingPolicy = nil
+                disk.boardId = boardId
+                disk.snapshot = snapshot
+                disk.phoneId = snapshot.phoneId
+                if let peripheral { disk.peripheralId = peripheral }
+                updated = disk
+            }
+            if let updated { record = updated }
+            bindingSavePending = false
+            snapshotTrusted = true
+            return true
+        } catch {
+            invalidateSnapshotAfterSaveFailure(boardId: current.boardId ?? boardId)
+            return false
         }
-        if let boardID = status?.boardId, !boardID.isEmpty {
-            base.boardId = boardID
+    }
+
+    /// A failed local snapshot write must never leave the previous target/switch state
+    /// displayable offline. Disable trust in memory and best-effort scrub the stored snapshot.
+    func invalidateSnapshotAfterSaveFailure(boardId: String?) {
+        snapshotTrusted = false
+        bindingSavePending = true
+        errorMessage = "无法保存最新绑定状态，已停止展示旧离线快照；请检查本机存储后重新连接。"
+        guard let original = record else { return }
+        record?.snapshot = nil
+        guard let store, let boardId, original.boardId == boardId else { return }
+        try? store.update { disk in
+            guard disk == original else { throw BoardKeyError(code: .busy) }
+            disk.snapshot = nil
+        }
+    }
+
+    /// Remove only the previous target's action tip from the persisted offline snapshot.
+    func clearPersistedSnapshotLastAction() {
+        guard var saved = record, let snapshot = saved.snapshot, snapshot.lastAction != nil else { return }
+        let cleared = snapshot.clearingLastAction()
+        saved.snapshot = cleared
+        saved.phoneId = cleared.phoneId
+        guard let store else {
+            record = saved
+            return
         }
         do {
-            try store.save(base)
-            record = base
-            if bindingSavePending {
-                bindingSavePending = false
-                errorMessage = nil
-            }
+            try store.replace(record, with: saved)
+            record = saved
         } catch {
-            notice = "未能在本机保存最新绑定信息，仍可查看设备状态。"
+            if var current = record {
+                current.snapshot = cleared
+                record = current
+            }
+            invalidateSnapshotAfterSaveFailure(boardId: record?.boardId)
         }
     }
 

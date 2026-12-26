@@ -4,14 +4,32 @@ import GWMKit
 
 // MARK: - Cloud credentials / flow transactions, factory reset, firmware update (A, 09, 12, D7)
 
+private struct CloudTargetBaseline {
+    let provisioned: Bool
+    let targetMatch: BoardTargetMatch?
+    var recordedTargetChanged: Bool?
+
+    /// A commit is a real target change unless the board already reported this exact target.
+    var commitChangedTarget: Bool {
+        if let recordedTargetChanged { return recordedTargetChanged }
+        return !(provisioned && targetMatch == .match)
+    }
+}
+
 extension BoardKeyController {
     // MARK: - Hooks & fresh session helpers
 
     func refreshRecordFromStore() async {
         guard let store else { return }
-        record = await Task.detached { () -> BoardKeyRecord? in
-            try? store.load()
-        }.value
+        let epoch = connectionEpoch
+        let saved = await Task.detached { try? store.load() }.value
+        guard epoch == connectionEpoch, !isExitingFeature else { return }
+        guard let saved else {
+            bindingSavePending = true
+            errorMessage = "无法核对本机绑定记录，请重新连接。"
+            return
+        }
+        record = saved
     }
 
     func currentTargetIdentityFresh() async -> BoardCloudTargetIdentity? {
@@ -38,7 +56,7 @@ extension BoardKeyController {
     }
 
     private func makeReconnect(
-        service svc: BoardKeyService, adminKeyHex: String, flags: [BoardCancelBox]
+        service svc: BoardKeyService, adminKeyHex: String, flags: [BoardCancelBox], requireDisconnect: Bool = false
     ) -> @Sendable () async throws -> Void {
         let epoch = connectionEpoch
         return { [weak self] in
@@ -47,7 +65,16 @@ extension BoardKeyController {
             }
             if Task.isCancelled { throw BoardKeyError(code: .cancelled) }
             do {
-                await svc.close()
+                if requireDisconnect {
+                    guard await svc.link.closeForVerification() else {
+                        throw BoardKeyError(code: .transport, message: "未能确认旧连接已断开，请重新连接后再核对。")
+                    }
+                } else {
+                    await svc.close()
+                }
+                guard !Task.isCancelled, !flags.contains(where: { $0.isCancelled }) else {
+                    throw BoardKeyError(code: .cancelled)
+                }
                 try await svc.open()
                 for flag in flags where flag.isCancelled {
                     await svc.close()
@@ -64,31 +91,110 @@ extension BoardKeyController {
         }
     }
 
+    // A disconnected controller can still be unwinding an outstanding send.
+    private static var cloudWriters: Set<String> = []
+
+    private func saveCloudProgress(_ op: BoardPendingCloudOp?, expected: BoardPendingCloudOp?,
+                                   epoch: UUID, store: BoardKeyStore) throws {
+        guard epoch == connectionEpoch, !isExitingFeature, !bindingSavePending,
+              let current = record, current.pendingCloudOp == expected,
+              let board = current.boardId, (op ?? expected)?.boardId == board,
+              current.pendingOta == nil, !current.pendingFactoryReset else { throw BoardKeyError(code: .busy) }
+        var next = current
+        next.pendingCloudOp = op
+        next.updatedAtMs = nowMs
+        next.snapshot = nil
+        try store.replace(current, with: next)
+        record = next
+    }
+
+    @MainActor private final class CloudCursor {
+        var expected: BoardPendingCloudOp?
+        init(_ op: BoardPendingCloudOp?) { expected = op }
+    }
+
     private func makeCloudHooks(
         service svc: BoardKeyService, adminKeyHex: String, store: BoardKeyStore,
         sessionGuard: @escaping @Sendable () async -> Bool, flags: [BoardCancelBox]
     ) -> BoardCloudHooks {
-        BoardCloudHooks(
+        let target = sessionContext.target
+        let cursor = CloudCursor(record?.pendingCloudOp)
+        let epoch = connectionEpoch
+        return BoardCloudHooks(
             sessionGuard: sessionGuard,
             reconnect: makeReconnect(service: svc, adminKeyHex: adminKeyHex, flags: flags),
             currentTarget: { [weak self] in
                 await self?.currentTargetIdentityFresh()
             },
-            saveMetadata: { op in
-                try store.update { record in
-                    record.pendingCloudOp = op
-                    record.updatedAtMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+            saveMetadata: { [weak self] op in
+                guard let self else { throw BoardKeyError(code: .cancelled) }
+                try await MainActor.run {
+                    try self.saveCloudProgress(op, expected: cursor.expected, epoch: epoch, store: store)
+                    cursor.expected = op
                 }
             },
             onStatus: { [weak self] s in
-                await self?.applyVerifiedStatus(s, service: svc, flags: flags)
+                await self?.applyVerifiedStatus(s, flags: flags, target: target, persistSnapshot: true)
             }
         )
     }
 
-    private func applyCloudOutcome(_ outcome: BoardCloudWriteOutcome) async {
+    private func cloudTargetBaseline() -> CloudTargetBaseline? {
+        guard let s = status else { return nil }
+        return CloudTargetBaseline(provisioned: s.cloudProvisioned,
+                                   targetMatch: s.targetMatch,
+                                   recordedTargetChanged: nil)
+    }
+
+    /// Write the latest board-verified state for this board/phone before reporting a confirmed outcome.
+    private func ensureConfirmedCloudSnapshot() -> Bool {
+        guard let s = status, let current = record, s.isModernBoard,
+              let boardId = s.boardId, !boardId.isEmpty, current.boardId == boardId else { return false }
+        if let existing = current.snapshot,
+           let desired = BoardHomeSnapshot(status: s, receivedAtMs: existing.receivedAtMs,
+                                           actionTargetDigest: sessionContext.target?.digest),
+           existing.hasSameState(as: desired) {
+            return true
+        }
+        return persistVerifiedSnapshot(s)
+    }
+
+    private func applyCloudOutcome(_ outcome: BoardCloudWriteOutcome, baseline: CloudTargetBaseline?) async {
+        let epoch = connectionEpoch
         await refreshRecordFromStore()
-        guard !isExitingFeature else { return }
+        guard epoch == connectionEpoch, !isExitingFeature else { return }
+        let confirmedSnapshot: Bool
+        let clearsOldAction: Bool
+        switch outcome {
+        case .committed:
+            confirmedSnapshot = true
+            clearsOldAction = baseline?.commitChangedTarget ?? true
+        case .cleared:
+            confirmedSnapshot = true
+            clearsOldAction = true
+        case .oldConfigRetained:
+            confirmedSnapshot = true
+            clearsOldAction = false
+        default:
+            confirmedSnapshot = false
+            clearsOldAction = false
+        }
+        if clearsOldAction {
+            lastEventText = nil
+            status?.lastAction = nil
+        }
+        if confirmedSnapshot {
+            if bindingSavePending || !snapshotTrusted {
+                bindingSavePending = true
+                snapshotTrusted = false
+                if errorMessage == nil {
+                    errorMessage = "无法保存最新绑定状态，已停止展示旧离线快照；请检查本机存储后重新连接。"
+                }
+            } else if !ensureConfirmedCloudSnapshot() {
+                invalidateSnapshotAfterSaveFailure(boardId: record?.boardId)
+            }
+        }
+        guard epoch == connectionEpoch, !isExitingFeature, !bindingSavePending else { return }
         lastCloudOutcome = outcome
         switch outcome {
         case .committed, .cleared, .oldConfigRetained, .abortedBeforeCommit:
@@ -131,24 +237,28 @@ extension BoardKeyController {
 
     private func performCloudWrite(_ kind: BoardCloudOperationKind, confirmed: CloudConfirmation?) async {
         guard !isUiBusy, connected, let service, let layout, let store else { return }
-        guard status?.isModernBoard == true else {
+        guard hasPolicyProtocol else {
             errorMessage = "旧固件仅支持查看，不能写入或清除凭据。"
             return
         }
-        guard let snapshot = confirmed ?? cloudConfirmation, snapshot == cloudConfirmation,
+        guard canEditBoard, let snapshot = confirmed ?? cloudConfirmation, snapshot == cloudConfirmation,
               status?.storageState == .ok, status?.maintenance == .normal,
               record?.pendingCloudOp == nil, let key = record?.adminKeyHex else {
             errorMessage = "车辆或连接状态已变化，或有写入结果待核对。请刷新后重新确认。"
             return
         }
+        guard Self.cloudWriters.insert(snapshot.board).inserted else { return }
+        defer { Self.cloudWriters.remove(snapshot.board) }
         let op: Operation = kind == .commit ? .provision : .clearCloud
         activeOperation = op
-        defer { if activeOperation == op { activeOperation = nil } }
+        let epoch = connectionEpoch
+        defer { if epoch == connectionEpoch, activeOperation == op { activeOperation = nil } }
         let flags = [exitBox]
         let guardSession = makeSessionGuard(layout: layout, target: snapshot.target,
                                             expectedRevision: snapshot.sessionRevision, flags: flags)
         let hooks = makeCloudHooks(service: service, adminKeyHex: key, store: store,
                                    sessionGuard: guardSession, flags: flags)
+        let baseline = cloudTargetBaseline()
         errorMessage = nil
         lastCloudOutcome = nil
         do {
@@ -156,7 +266,7 @@ extension BoardKeyController {
             switch kind {
             case .commit:
                 let session = try await Task.detached { try SessionStore(layout: layout).load() }.value
-                guard snapshot == cloudConfirmation, let session,
+                guard epoch == connectionEpoch, snapshot == cloudConfirmation, let session,
                       session.identityEpoch == snapshot.target.identityEpoch,
                       session.sessionRevision == snapshot.sessionRevision else {
                     throw BoardKeyError(code: .cancelled, message: "确认后账号或车辆已变更，请重新核对。")
@@ -171,11 +281,76 @@ extension BoardKeyController {
                     expectedBoardId: snapshot.board, expectedBaseRev: snapshot.revision, hooks: hooks
                 )
             }
-            await applyCloudOutcome(outcome)
+            guard epoch == connectionEpoch else { return }
+            await applyCloudOutcome(outcome, baseline: baseline)
         } catch {
+            guard epoch == connectionEpoch else { return }
             await refreshRecordFromStore()
-            fail(error)
+            if epoch == connectionEpoch { fail(error) }
         }
+    }
+
+    struct CloudEnd: Equatable {
+        let epoch: UUID
+        let op: BoardPendingCloudOp
+        let target: BoardCloudTargetIdentity?
+        let boot: String?
+        let generation: Int?
+        let receipt: BoardLastCommit?
+        let phone: BoardBoundDevice
+        let summary: String
+    }
+
+    func checkCloudEnd(confirming previous: CloudEnd? = nil) async -> CloudEnd? {
+        guard let store, let saved = record, let op = saved.pendingCloudOp, op.commitSent,
+              !op.batchId.isEmpty, saved.boardId == op.boardId, !requiresRePairing,
+              saved.pendingOta == nil, saved.pendingInstallAck == nil, saved.stagedAdminKeyHex == nil,
+              !bindingSavePending, !policyNeedsVerification, unverifiedDeviceID == nil,
+              !pairWindowTrackingActive, !Self.cloudWriters.contains(op.boardId),
+              previous == nil || (previous?.epoch == connectionEpoch && previous?.op == op) else {
+            errorMessage = "请先等待原操作结束，并重新连接原车载板。"
+            return nil
+        }
+        var prompt: CloudEnd?
+        let epoch = connectionEpoch
+        await perform(.cloudReconcile) { svc in
+            if previous == nil {
+                let reconnect = makeReconnect(service: svc, adminKeyHex: saved.adminKeyHex, flags: [exitBox], requireDisconnect: true)
+                try await reconnect()
+            }
+            guard epoch == connectionEpoch, !isExitingFeature else { return }
+            let target = await currentTargetIdentityFresh()
+            guard epoch == connectionEpoch, !isExitingFeature,
+                  (op.kind == .clear && op.targetDigest == "clear") || target?.digest == op.targetDigest else {
+                throw BoardKeyError(code: .invalid, message: "请切回确认时的账号和车辆再核对。")
+            }
+            let read = try await svc.status(expectedVin: target?.vin, expectedAccountId: target?.accountId)
+            let current = await currentTargetIdentityFresh()
+            guard epoch == connectionEpoch, !isExitingFeature, current == target,
+                  !Self.cloudWriters.contains(op.boardId), record == saved, try store.load() == saved,
+                  read.boardId == op.boardId, read.hasCompletePolicy, read.maintenance == .normal,
+                  read.storageState == .ok, let phone = read.currentDevice, phone.enabled, !phone.blocked,
+                  (op.phoneId ?? saved.phoneId) == phone.id,
+                  op.initGeneration == nil || op.initGeneration == read.initGeneration else {
+                throw BoardKeyError(code: .invalid, message: "设备、连接或记录有变化，请恢复原设备后重新连接核对。")
+            }
+            applyStatusSnapshot(read)
+            guard op.matchesOriginalState(read) else {
+                await runReadOnlyCloudReconcile(op, service: svc, store: store, initialRead: (read, target))
+                return
+            }
+            let vehicle = read.cloudProvisioned ? (read.targetMatch?.title ?? "待核对") : "未配置车辆"
+            let checked = CloudEnd(epoch: epoch, op: op, target: target, boot: read.bootId,
+                                   generation: read.initGeneration, receipt: read.lastCommit, phone: phone,
+                                   summary: "当前：\(vehicle)，本机自动解闭锁\(phone.autoEnabled ? "开" : "关")。")
+            guard let previous else { prompt = checked; return }
+            guard checked == previous else { throw BoardKeyError(code: .busy, message: "状态已变化，请重新核对。") }
+            try saveCloudProgress(nil, expected: op, epoch: epoch, store: store)
+            lastCloudOutcome = nil
+            lastEventText = nil
+            notice = "已结束本机核对，未确认上次写入结果。请按当前设备状态重新确认。"
+        }
+        return prompt
     }
 
     func reconcilePendingCloud() async {
@@ -196,196 +371,252 @@ extension BoardKeyController {
         guard let key = record?.adminKeyHex else { return }
         let hooks = makeCloudHooks(service: svc, adminKeyHex: key, store: store,
                                    sessionGuard: { true }, flags: [exitBox])
+        let epoch = connectionEpoch
+        var baseline = cloudTargetBaseline()
+        baseline?.recordedTargetChanged = metadata.targetChanged
         let outcome = await svc.reconcileCloud(metadata: metadata, hooks: hooks, initialRead: initialRead)
-        await applyCloudOutcome(outcome)
+        if epoch == connectionEpoch { await applyCloudOutcome(outcome, baseline: baseline) }
     }
 
     /// Runs under .connect, using only the status and comparison target from this connection.
     func reconcilePersistedMetadataIfNeeded(_ read: (status: BoardStatus, comparedTo: BoardCloudTargetIdentity?)) async {
         guard !isExitingFeature, let store, let service else { return }
+        let epoch = connectionEpoch
+        if resetPendingVerification {
+            await reconcilePendingFactoryReset(read.status, store: store)
+            guard epoch == connectionEpoch else { return }
+            if resetPendingVerification { return }
+        }
+        if let ota = record?.pendingOta, !ota.otaEndSent {
+            // The app may have exited during transfer. beforeEnd persists the commit marker
+            // before sending ota.end; never discard an attempt that advanced during this read.
+            let s = read.status
+            guard !bindingSavePending, var saved = record, saved.boardId == ota.boardId,
+                  saved.stagedAdminKeyHex == nil, s.boardId == ota.boardId, s.hasUpgradeBaseline,
+                  s.runningProject == ota.targetProject, s.runningBuildId == ota.beforeBuildId,
+                  s.lastOta?.attemptId != ota.attemptId,
+                  (ota.firstInstall == true && s.caps == 2) ||
+                    (ota.firstInstall == false && s.caps == 3 && s.initGeneration == ota.previousGeneration) else {
+                otaProgress.phase = .pendingVerification("未能核对中断上传前的设备和固件，已保留记录。")
+                return
+            }
+            saved.pendingOta = nil
+            do {
+                try store.replace(record, with: saved)
+                record = saved
+                otaProgress.phase = .failed("上次上传在提交前中断，设备仍运行原固件。")
+                otaNotice = "如需升级，请重新选择固件。不会自动重传。"
+            } catch {
+                bindingSavePending = true
+                errorMessage = "无法核对本机上传记录，请重新连接。"
+            }
+            return
+        }
+        if let ota = record?.pendingOta, ota.firstInstall == true {
+            await applyOtaResult(BoardOtaVerifier.evaluate(status: read.status, metadata: ota), metadata: ota)
+            return
+        }
+        await finishInstallAck(read.status, service: service, store: store)
+        guard epoch == connectionEpoch else { return }
         if let cloud = record?.pendingCloudOp {
             await runReadOnlyCloudReconcile(cloud, service: service, store: store, initialRead: read)
+            guard epoch == connectionEpoch else { return }
         }
         if let ota = record?.pendingOta {
             await applyOtaResult(BoardOtaVerifier.evaluate(status: read.status, metadata: ota), metadata: ota)
         }
     }
 
-    // MARK: - Renewal & flow ack (J4: readback confirmed only)
+    // MARK: Re-pairing and staged binding promotion
 
-    func renewNow() async {
-        await perform(.renew) { service in
-            guard status?.isModernBoard == true else {
-                errorMessage = "旧固件仅可查看，不能续期。"
-                return
-            }
-            let result = try await service.renewNow()
-            if result.isBusinessSuccess { notice = result.statusSummary }
-            else { errorMessage = result.statusSummary }
-            await refreshStatusIfAvailable(service)
+    func promoteCandidate(_ s: BoardStatus) throws {
+        guard let store, var next = record, let key = next.stagedAdminKeyHex,
+              let board = s.boardId, !board.isEmpty, s.bootId?.isEmpty == false,
+              s.storageState == .ok, s.maintenance == .normal,
+              s.caps == 2 || s.hasCompletePolicy,
+              next.boardId == nil || next.boardId == board else {
+            throw BoardKeyError(code: .invalid, message: "设备身份或初始化待核对。已保留原记录和新管理密钥，请重新连接。")
         }
+        let firstInstall = next.pendingOta?.firstInstall == true
+        let reset = next.pendingFactoryReset
+        if firstInstall || reset {
+            guard s.hasCompletePolicy, let generation = s.initGeneration,
+                  s.currentDevice?.autoEnabled == false, !s.cloudProvisioned,
+                  s.savedConfig == BoardConfig(), s.effectiveConfig == BoardConfig(),
+                  s.trialState == .unverified, next.boardId == board else {
+                throw BoardKeyError(code: .invalid, message: "未能核对同板初始化结果，旧绑定和待核对记录已保留。")
+            }
+            if reset {
+                guard let prior = next.resetGeneration, prior > 0, generation > prior,
+                      let boot = next.resetBootId, !boot.isEmpty, s.bootId != boot,
+                      s.installProof == nil, !firstInstall else {
+                    throw BoardKeyError(code: .invalid, message: "尚未确认重置后的新代次，请稍后重新连接核对。")
+                }
+                next.pendingFactoryReset = false
+                next.resetGeneration = nil
+                next.resetBootId = nil
+                next.pendingResetBaseline = nil
+                next.pendingInstallAck = nil
+            } else {
+                guard let ota = next.pendingOta,
+                      case .confirmed = BoardOtaVerifier.evaluate(status: s, metadata: ota) else {
+                    throw BoardKeyError(code: .invalid, message: "本次安装凭证或运行镜像待核对。请重新连接，不要再次上传。")
+                }
+                next.pendingInstallAck = BoardInstallAck(attemptId: ota.attemptId, initGeneration: generation)
+            }
+            next.pendingCloudOp = nil
+            next.pendingPolicy = nil
+            next.pendingOta = nil
+        }
+        next.adminKeyHex = key
+        next.stagedAdminKeyHex = nil
+        next.boardId = board
+        next.peripheralId = currentPeripheralUUIDString()
+        next.updatedAtMs = clock()
+        if next.pendingPolicy == nil {
+            next.snapshot = BoardHomeSnapshot(status: s, receivedAtMs: next.updatedAtMs,
+                                              actionTargetDigest: sessionContext.target?.digest)
+            next.phoneId = next.snapshot?.phoneId
+        }
+        try store.replace(record, with: next)
+        record = next
+        bindingSavePending = false
+        if firstInstall {
+            otaProgress.phase = .done(s.firmwareVersion)
+            otaNotice = "已核对首次换代并保存新绑定。"
+        }
+        notice = reset ? "已核对出厂重置并保存新绑定。" : "已核对设备，新管理绑定已保存在本机。"
     }
 
-    func acknowledgeQuota() async {
-        guard canEditBoard else { return }
-        await perform(.ackQuota) { service in
-            await refreshSessionContext()
-            let target = sessionContext.target
-            let readback = try await service.acknowledgeQuota(
-                expectedVin: target?.vin, expectedAccountId: target?.accountId
-            )
-            let current = await currentTargetIdentityFresh()
-            if current?.digest != target?.digest {
-                status?.targetMatch = .unknown
-            } else {
-                applyStatusSnapshot(readback)
-            }
-            if readback.flow?.tripped == false && readback.storageState == .ok {
-                notice = "已解除流量限制，重新开始计量。近 30 天的记录已保留。"
-            } else {
-                errorMessage = "未能确认流量限制已解除。请检查设备状态后重试。"
-            }
-        }
-    }
-
-    /// 用户人工核实后清除本机待核对云记录；不发送任何板端命令，不改变板端配置。
-    func dismissCloudPendingRecord() async {
-        guard !isUiBusy, let store else { return }
+    private func finishInstallAck(_ s: BoardStatus, service: BoardKeyService, store: BoardKeyStore) async {
+        guard let ack = record?.pendingInstallAck, record?.stagedAdminKeyHex == nil,
+              s.boardId == record?.boardId, s.initialized, s.initGeneration == ack.initGeneration,
+              s.storageState == .ok, s.maintenance == .normal,
+              s.installProof == nil || s.installProof?.attemptId == ack.attemptId else { return }
+        let epoch = connectionEpoch
         do {
-            try store.update { record in
-                guard record.pendingCloudOp != nil else { throw BoardKeyError(code: .notBound) }
-                record.pendingCloudOp = nil
-            }
-            await refreshRecordFromStore()
-            notice = "已清除本机待核对记录；未更改车载板配置。"
+            try await service.acknowledgeInstall(attemptId: ack.attemptId, initGeneration: ack.initGeneration)
+            guard epoch == connectionEpoch, var saved = record, saved.pendingInstallAck == ack else { return }
+            saved.pendingInstallAck = nil
+            try store.replace(record, with: saved)
+            record = saved
+            status?.installProof = nil
         } catch {
-            errorMessage = "未能清除本机待核对记录：\(message(error))。"
+            if epoch == connectionEpoch { notice = "新绑定已保存，安装确认回执待核对。下次连接仅重试确认。" }
         }
     }
 
-    // MARK: - Factory reset with progress record & post-reboot verification (09)
+    // MARK: Factory reset. Rejection of a key, a BLE identifier or a reboot is not evidence of erasure.
+
+    private func reconcilePendingFactoryReset(_ read: BoardStatus, store: BoardKeyStore) async {
+        guard let current = record, current.pendingFactoryReset else { return }
+        let outcome = BoardResetReconciler.evaluate(
+            status: read, baseline: current.pendingResetBaseline,
+            expectedBoardId: current.boardId,
+            authenticatedWithStoredKey: current.stagedAdminKeyHex == nil,
+            legacyBootId: current.resetBootId,
+            legacyGeneration: current.resetGeneration,
+            legacySnapshot: current.snapshot
+        )
+        switch outcome {
+        case .pendingVerification(let detail):
+            notice = detail
+        case .notStarted(let detail):
+            var next = current
+            next.pendingFactoryReset = false
+            next.resetGeneration = nil
+            next.resetBootId = nil
+            next.pendingResetBaseline = nil
+            next.updatedAtMs = clock()
+            if let saved = BoardHomeSnapshot(status: read, receivedAtMs: next.updatedAtMs) {
+                next.boardId = read.boardId ?? next.boardId
+                next.snapshot = saved
+                next.phoneId = saved.phoneId
+                if let peripheral = currentPeripheralUUIDString(), read.maintenance == .normal {
+                    next.peripheralId = peripheral
+                }
+            }
+            do {
+                try store.replace(current, with: next)
+                record = next
+                errorMessage = nil
+                notice = detail
+            } catch {
+                bindingSavePending = true
+                errorMessage = "无法保存重置核对结果，请重新连接核对，不会自动再次重置。"
+            }
+        }
+    }
 
     func factoryReset() async {
-        guard !isUiBusy, let store else { return }
-        guard status?.isModernBoard == true else {
-            errorMessage = "旧固件仅可查看，不能恢复出厂设置。"
+        guard canFactoryReset, let store, let service, var pending = record,
+              let s = status, let boardId = s.boardId, !boardId.isEmpty, boardId == pending.boardId,
+              let generation = s.initGeneration, generation > 0,
+              let boot = s.bootId, !boot.isEmpty,
+              s.storageState == .ok, s.maintenance == .normal, s.cloudStateKnown,
+              let cloudRev = s.cloudRev,
+              let configRev = s.configRev, let effectiveRev = s.effectiveRev,
+              let savedConfig = s.savedConfig, let effectiveConfig = s.effectiveConfig,
+              let device = s.currentDevice, !device.id.isEmpty else {
+            errorMessage = "无法核对重置前设备状态，未发送重置指令。请重新连接后再试。"
             return
         }
-        guard connected, let service else { return }
-
+        let epoch = connectionEpoch
         activeOperation = .reset
-        defer {
-            if activeOperation == .reset { activeOperation = nil }
-        }
+        defer { if epoch == connectionEpoch { activeOperation = nil } }
         errorMessage = nil
         notice = nil
-
-        // Persist reset-in-progress BEFORE sending factoryReset; propagate storage failure and abort if unsaveable.
+        pending.pendingFactoryReset = true
+        pending.resetGeneration = generation
+        pending.resetBootId = boot
+        pending.pendingResetBaseline = BoardPendingResetBaseline(
+            boardId: boardId, bootId: boot, initGeneration: generation,
+            cloudRev: cloudRev, cloudProvisioned: s.cloudProvisioned, lastCommit: s.lastCommit,
+            configRev: configRev, effectiveRev: effectiveRev,
+            savedConfig: savedConfig, effectiveConfig: effectiveConfig,
+            phoneId: device.id, autoEnabled: device.autoEnabled
+        )
+        pending.updatedAtMs = clock()
         do {
-            try store.update { record in
-                record.pendingFactoryReset = true
-                record.updatedAtMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
-            }
+            try store.replace(record, with: pending)
+            record = pending
         } catch {
-            errorMessage = "无法保存重置进度，未发送重置指令。请检查本机存储。"
+            errorMessage = "无法保存重置进度，未发送重置指令。"
             return
         }
-        resetPendingVerification = true
-        record = try? store.load()
-
+        expectedDisconnectNote = BoardKeyCopy.rePair
         do {
             try await service.factoryReset()
-        } catch let error as BoardKeyError where error.isBoardErrorReply {
-            // Board explicitly refused/failed reset: keep local record, clear pending reset flag.
-            try? store.update { $0.pendingFactoryReset = false }
-            await refreshRecordFromStore()
-            resetPendingVerification = false
-            errorMessage = "设备未能完成重置，已保留本机绑定。"
-            return
         } catch {
-            // Reply lost / link dropped during factoryReset: uncertain — never delete local record early.
-            await svcCloseAndKeepSnapshot(service)
-            notice = "连接中断，重置结果待核对。本机绑定已保留，重新连接后将自动核对。"
-            return
-        }
-
-        // Wait through the firmware's scheduled reboot before comparing the same peripheral.
-        notice = "设备正在重启，确认重置成功后才会删除本机绑定。"
-        let oldAdminKey = record?.adminKeyHex ?? ""
-        let check = await verifyFactoryResetByAuthRejection(service: service, oldAdminKey: oldAdminKey)
-
-        switch check {
-        case .wiped:
-            do {
-                try store.remove()
-                record = nil
-                resetPendingVerification = false
-                status = nil
-                devices = []
-                phase = .needsBinding
-                notice = "已确认恢复出厂设置，旧绑定已删除。请重新配对和绑定。"
-            } catch {
-                errorMessage = "设备已重置，但未能删除本机绑定。请检查本机存储后重连。"
+            guard epoch == connectionEpoch else { return }
+            let boardFailure = error as? BoardKeyError
+            let boardRejection: BoardKeyErrorCode? = boardFailure?.isBoardErrorReply == true ? boardFailure?.code : nil
+            // Only rejections that occur before board_reset_begin (mgmt_gatt.c) prove the reset
+            // never started. storage/authRequired/transport and other replies keep pending evidence.
+            if let code = boardRejection,
+               code == .busy || code == .invalid || code == .unsupported {
+                pending.pendingFactoryReset = false
+                pending.resetBootId = nil
+                pending.resetGeneration = nil
+                pending.pendingResetBaseline = nil
+                do {
+                    try store.replace(record, with: pending)
+                    record = pending
+                } catch { bindingSavePending = true }
+                expectedDisconnectNote = nil
+                errorMessage = "设备在开始重置前拒绝（\(code.rawValue)），已保留原车辆配置和权限；未自动重试。"
+                await refreshStatusIfAvailable(service)
+                return
             }
-        case .stillAcceptsOldKey:
-            // Positive proof reset did not clear admin key: board is still reachable with the old key.
-            resetPendingVerification = false
-            try? store.update { $0.pendingFactoryReset = false }
-            await refreshRecordFromStore()
-            do {
-                _ = try await refreshStatusForCurrentTarget(service)
-                try? await BoardKeyController.subscribeEventsWithRetry(service)
-                if let list = try? await service.devices() { devices = list }
-            } catch {
-                // 状态刷新失败不改变结论：旧密钥仍被接受即重置未生效。
-            }
-            errorMessage = "设备仍接受原绑定，重置未生效。已保留绑定，请检查设备存储。"
-            notice = nil
-        case .unconfirmed:
-            resetPendingVerification = true
-            phase = .idle
-            await service.close()
-            self.service = nil
-            if status != nil { lastSnapshotAtMs = clock() }
-            notice = "重置结果待核对。已保留本机绑定，请稍后重新连接。"
-        }
-    }
-
-    enum FactoryResetCheckResult: Equatable, Sendable {
-        case wiped, stillAcceptsOldKey, unconfirmed
-    }
-
-    private func svcCloseAndKeepSnapshot(_ svc: BoardKeyService) async {
-        await svc.close()
-        if phase != .idle { phase = .idle }
-        if status != nil { lastSnapshotAtMs = clock() }
-        self.service = nil
-    }
-
-    /// Returns .wiped ONLY when a reconnected board positively rejects the old admin key (admin key wiped).
-    private func verifyFactoryResetByAuthRejection(service svc: BoardKeyService, oldAdminKey: String) async -> FactoryResetCheckResult {
-        guard !oldAdminKey.isEmpty else { return .unconfirmed }
-        try? await Task.sleep(for: .milliseconds(950))
-        for attempt in 0..<4 {
-            if attempt > 0 {
-                try? await Task.sleep(for: .milliseconds(1200))
-            }
-            if isExitingFeature { return .unconfirmed }
-            await svc.close()
-            do {
-                try await svc.open()
-                try await svc.authenticate(adminKeyHex: oldAdminKey)
-                return .stillAcceptsOldKey
-            } catch let error as BoardKeyError where error.code == .authRequired && error.isBoardErrorReply {
-                guard let expected = record?.peripheralId, svc.link.connectedPeripheralIdentifier == expected else {
-                    return .unconfirmed
-                }
-                return .wiped
-            } catch {
-                continue
+            if let code = boardRejection {
+                errorMessage = "重置结果待核对（设备返回 \(code.rawValue)），已保留本机记录，不会自动再次重置。重新连接后会核对是否已开始。"
+            } else {
+                errorMessage = "重置结果待核对，已保留本机记录，不会自动再次重置。重新连接后会核对是否已开始。"
             }
         }
-        return .unconfirmed
+        guard epoch == connectionEpoch else { return }
+        notice = BoardKeyCopy.rePair
+        await disconnect()
     }
 
     // MARK: - Firmware import & OTA (12, B1)
@@ -413,6 +644,7 @@ extension BoardKeyController {
 
     /// Bounded background read (<= 1.5 MiB) before parsing on a detached task; never reads unbounded Data on main thread.
     func loadFirmwareFile(from url: URL) async -> String? {
+        let epoch = connectionEpoch
         let values = try? url.resourceValues(forKeys: [.fileSizeKey])
         if let size = values?.fileSize, size > BoardFirmwareImage.maxImageBytes {
             firmwareImage = nil
@@ -434,6 +666,7 @@ extension BoardKeyController {
                 return .failure(BoardKeyError(code: .otaBadImage, message: "读取固件文件失败。"))
             }
         }.value
+        guard epoch == connectionEpoch, !isExitingFeature else { return nil }
         return prepareFirmware(validated)
     }
 
@@ -446,41 +679,56 @@ extension BoardKeyController {
         otaNotice = "正在取消上传，不会自动重传…"
     }
 
-    private func clearOtaRecord(_ attemptId: String) async throws {
+    private func clearOtaRecord(_ attemptId: String) throws {
         guard let store else { throw BoardKeyError(code: .storage) }
         try store.update { record in
             guard record.pendingOta?.attemptId == attemptId else { throw BoardKeyError(code: .cancelled) }
             record.pendingOta = nil
         }
-        await refreshRecordFromStore()
+        if record?.pendingOta?.attemptId == attemptId { record?.pendingOta = nil }
     }
 
-    func dismissOtaPendingRecord() async {
-        guard !isUiBusy, let pending = record?.pendingOta else { return }
-        do {
-            try await clearOtaRecord(pending.attemptId)
-            otaNotice = "已清除本机待核对的升级记录。"
-        } catch {
-            errorMessage = "未能清除升级记录，请检查本机存储后重试。"
+    /// Clears only the exact persisted OTA transaction that produced a terminal read-only result.
+    /// A late result for another attempt, or a failed atomic write, leaves the freeze in place.
+    private func clearVerifiedOtaRecord(_ expected: BoardPendingOta) throws {
+        guard let store else { throw BoardKeyError(code: .storage) }
+        var cleared: BoardKeyRecord?
+        try store.update { current in
+            guard current == self.record, current.boardId == expected.boardId, current.pendingOta == expected,
+                  !current.pendingFactoryReset, current.pendingInstallAck == nil else {
+                throw BoardKeyError(code: .cancelled, message: "升级记录已变化，未解除另一笔升级冻结。")
+            }
+            current.pendingOta = nil
+            cleared = current
         }
+        guard let cleared else { throw BoardKeyError(code: .storage) }
+        record = cleared
     }
 
-    func startFirmwareUpdate() async {
+    func startFirmwareUpdate(confirmedFirstInstall: Bool = false) async {
         guard !isUiBusy, connected, let service, let store, let image = firmwareImage else { return }
+        guard status?.caps != 2 || confirmedFirstInstall else {
+            errorMessage = "首次换代会清空板端业务数据，需先确认车辆隔离和重配步骤。"
+            return
+        }
         guard record?.pendingOta == nil else {
             otaNotice = "请先核对上次升级结果，避免重复上传。"
             return
         }
-        guard status?.isModernBoard == true else {
+        guard hasUpgradeProtocol else {
             errorMessage = "旧固件不能在这里升级，请先查看旧固件说明。"
             return
         }
         guard status?.maintenance == .normal else {
-            errorMessage = "请先结束标定或等待设备维护完成，再开始升级。"
+            errorMessage = "请等待设备维护结束，再开始升级。"
             return
         }
         guard status?.storageState == .ok else {
             errorMessage = "设备存储异常，无法升级。"
+            return
+        }
+        guard canUpgradeNow else {
+            errorMessage = "设备身份或运行版本尚未核实，不能升级。"
             return
         }
         guard image.project == "gwmkey_c3" else {
@@ -502,30 +750,36 @@ extension BoardKeyController {
             attemptId: attemptID, boardId: boardID, preBootId: preBoot,
             beforeBuildId: status?.runningBuildId, targetBuildId: image.buildId,
             targetProject: image.project, targetVersion: image.version,
-            otaEndSent: false, createdAtMs: clock()
+            otaEndSent: false, createdAtMs: clock(), firstInstall: status?.caps == 2,
+            previousGeneration: status?.initGeneration
         )
         do {
             try store.update { record in
-                guard record.pendingOta == nil else { throw BoardKeyError(code: .busy) }
+                guard record.pendingOta == nil, !record.pendingFactoryReset, record.boardId == boardID,
+                      record.pendingCloudOp == nil, record.pendingPolicy == nil, record.pendingInstallAck == nil,
+                      record.stagedAdminKeyHex == nil, record.adminKeyHex == self.record?.adminKeyHex else {
+                    throw BoardKeyError(code: .busy)
+                }
                 record.pendingOta = pending
             }
         } catch {
             errorMessage = "无法保存升级进度，未开始上传。请检查本机存储。"
             return
         }
+        let epoch = connectionEpoch
         let box = BoardCancelBox()
         otaCancelBox = box
         let flags = [box, exitBox]
         let keyHex = record?.adminKeyHex ?? (try? store.load())?.adminKeyHex ?? ""
         activeOperation = .ota
         defer {
-            if activeOperation == .ota { activeOperation = nil }
+            if connectionEpoch == epoch, activeOperation == .ota { activeOperation = nil }
             if otaCancelBox === box {
                 otaCancelBox = nil
                 expectedDisconnectNote = nil
             }
         }
-        await refreshRecordFromStore()
+        record?.pendingOta = pending
         errorMessage = nil
         notice = nil
         otaNotice = nil
@@ -551,7 +805,20 @@ extension BoardKeyController {
                     }
                 }
             )
+            guard epoch == connectionEpoch else { return }
             await refreshRecordFromStore()
+            guard epoch == connectionEpoch else { return }
+            guard !bindingSavePending, let committed = record?.pendingOta,
+                  committed.attemptId == attemptID, committed.otaEndSent else {
+                otaProgress.phase = .pendingVerification("无法确认本机升级记录，请重新连接核对。")
+                return
+            }
+            if committed.firstInstall == true {
+                otaProgress.phase = .pendingVerification("首次换代待核对。请重新配对并绑定管理。")
+                otaNotice = BoardKeyCopy.rePair
+                await disconnect()
+                return
+            }
             for flag in flags where flag.isCancelled {
                 otaProgress = BoardOtaProgress(
                     phase: .pendingVerification("设备可能仍在重启，请稍后核对"),
@@ -564,11 +831,20 @@ extension BoardKeyController {
                 ? "未收到完整确认，正在核对设备状态，不会重新上传。"
                 : nil
             await runOtaVerificationLoop(
-                service: service, metadata: pending, keyHex: keyHex, flags: flags
+                service: service, metadata: committed, keyHex: keyHex, flags: flags
             )
         } catch {
-            // Only pre-end failures or explicit board rejection of ota.end throw here: switch not committed.
-            try? await clearOtaRecord(attemptID)
+            // A thrown error is pre-commit or a definite refusal. Never clear an unrelated attempt.
+            if epoch != connectionEpoch {
+                try? store.update { saved in
+                    guard saved.pendingOta?.attemptId == attemptID, saved.pendingOta?.otaEndSent == false else {
+                        throw BoardKeyError(code: .cancelled)
+                    }
+                    saved.pendingOta = nil
+                }
+                return
+            }
+            try? clearOtaRecord(attemptID)
             let cancelled = (error as? BoardKeyError)?.code == .cancelled || box.isCancelled
             otaProgress = BoardOtaProgress(
                 phase: .failed(cancelled ? "已取消上传" : message(error)),
@@ -604,10 +880,13 @@ extension BoardKeyController {
             otaNotice = "没有待核对的升级记录。"
             return
         }
-        activeOperation = .otaVerify
-        defer {
-            if activeOperation == .otaVerify { activeOperation = nil }
+        if metadata.firstInstall == true {
+            otaNotice = "请重新配对并绑定，换代核对不会再次上传。"
+            return
         }
+        let epoch = connectionEpoch
+        activeOperation = .otaVerify
+        defer { if epoch == connectionEpoch { activeOperation = nil } }
         errorMessage = nil
         await runOtaVerificationLoop(
             service: service, metadata: metadata, keyHex: saved.adminKeyHex, flags: [exitBox]
@@ -618,6 +897,7 @@ extension BoardKeyController {
         service svc: BoardKeyService, metadata: BoardPendingOta, keyHex: String, flags: [BoardCancelBox]
     ) async {
         otaProgress.phase = .checking
+        let epoch = connectionEpoch
         await refreshSessionContext()
         let target = sessionContext.target
         let result = await svc.verifyOtaAfterRestart(
@@ -629,21 +909,28 @@ extension BoardKeyController {
             },
             onStatus: { [weak self] s in
                 guard s.boardId == metadata.boardId else { return }
-                await self?.applyVerifiedStatus(s, service: svc, flags: flags)
+                await self?.applyVerifiedStatus(s, flags: flags, target: target)
             },
             maxAttempts: otaVerifyMaxAttempts,
             intervalNanoseconds: otaVerifyIntervalNs,
             expectedVin: target?.vin,
             expectedAccountId: target?.accountId
         )
+        guard epoch == connectionEpoch, !isExitingFeature else { return }
         await applyOtaResult(result, metadata: metadata)
     }
 
     /// One terminal-state policy for reconnect, post-upload verification and manual checks.
     private func applyOtaResult(_ result: BoardOtaCheckResult, metadata: BoardPendingOta) async {
         guard !isExitingFeature else { return }
-        guard record?.pendingOta?.attemptId == metadata.attemptId else {
+        otaNotice = nil
+        guard record?.pendingOta == metadata, record?.pendingFactoryReset == false,
+              record?.pendingInstallAck == nil, !bindingSavePending else {
             otaProgress.phase = .pendingVerification("升级记录已变更，请重新连接后核对。")
+            return
+        }
+        if metadata.firstInstall == true, case .confirmed = result {
+            otaProgress.phase = .pendingVerification("请重新配对并完成新管理绑定，核对本次安装。")
             return
         }
         otaProgress.phase = BoardOtaVerifier.phase(for: result)
@@ -651,30 +938,37 @@ extension BoardKeyController {
         case .confirmed, .rolledBack:
             otaNotice = nil
             do {
-                try await clearOtaRecord(metadata.attemptId)
+                try clearVerifiedOtaRecord(metadata)
             } catch {
                 errorMessage = "升级结果已确认，但未能清除本机记录。下次连接时将再次核对。"
+            }
+        case .failed:
+            do {
+                try clearVerifiedOtaRecord(metadata)
+                otaNotice = "本次升级失败，仍运行原固件。已解除本笔升级冻结；如需重试，请重新选择固件并确认，不会自动上传。"
+            } catch {
+                errorMessage = "已取得本次失败证据，但未能安全清除本机记录；仍保持待核对，请稍后重试。"
             }
         case .stillStarting, .pendingVerification:
             otaNotice = "请稍后点“核对升级结果”，无需重新上传。"
         case .manualVerification:
-            otaNotice = "请先检查设备上的实际版本，再清除本机记录。"
+            otaNotice = "请先检查设备上的实际版本和绑定。"
         }
     }
 
-    private func applyVerifiedStatus(_ s: BoardStatus, service svc: BoardKeyService, flags: [BoardCancelBox]) {
-        guard !isExitingFeature, !flags.contains(where: { $0.isCancelled }) else { return }
-        service = svc
-        phase = .ready
-        lastSnapshotAtMs = nil
-        applyStatusSnapshot(s)
-    }
-
-    /// Read-only status.get with optional expected target (only local board comparison; never exported).
-    func verifyCurrentTargetReadOnly() async {
-        await perform(.cloudReconcile) { service in
-            _ = try await refreshStatusForCurrentTarget(service)
-            notice = vehicleTargetSummary + "。" + autoControlSummary
+    private func applyVerifiedStatus(
+        _ s: BoardStatus, flags: [BoardCancelBox], target: BoardCloudTargetIdentity?,
+        persistSnapshot: Bool = false
+    ) {
+        guard connected, !isExitingFeature, !flags.contains(where: { $0.isCancelled }),
+              s.boardId == record?.boardId else { return }
+        var checked = s
+        if target == nil || target != sessionContext.target {
+            status?.targetMatch = .unknown
+            checked.targetMatch = .unknown
         }
+        if checked.targetMatch != .match { checked.lastAction = nil }
+        applyStatusSnapshot(checked)
+        if persistSnapshot { persistVerifiedSnapshot(checked) }
     }
 }

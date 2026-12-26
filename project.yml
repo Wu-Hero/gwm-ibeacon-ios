@@ -47,7 +47,7 @@ targets:
             CFBundleURLSchemes: [gwmibeacon]
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
-        NSBluetoothAlwaysUsageDescription: "用于连接车载蓝牙钥匙板（GwmKeyC3），管理已绑定手机、阈值策略、云端凭据并在蓝牙上更新板子固件。"
+        NSBluetoothAlwaysUsageDescription: "用于连接车载蓝牙钥匙板（GwmKeyC3），管理已绑定手机、距离策略、云端凭据并在蓝牙上更新板子固件。"
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
     entitlements:

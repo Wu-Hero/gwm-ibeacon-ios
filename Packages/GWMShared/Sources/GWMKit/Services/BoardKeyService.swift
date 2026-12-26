@@ -3,6 +3,108 @@ import GWMCore
 
 // MARK: - Local binding record (board-key.json, same store/file protection as SessionFile)
 
+public struct BoardInstallAck: Codable, Equatable, Sendable {
+    public let attemptId: String
+    public let initGeneration: Int
+
+    public init(attemptId: String, initGeneration: Int) {
+        self.attemptId = attemptId
+        self.initGeneration = initGeneration
+    }
+}
+
+/// Only the last authenticated phone's confirmed settings. No roster, credentials or vehicle identity.
+public struct BoardHomeSnapshot: Codable, Equatable, Sendable {
+    public let boardId: String
+    public let phoneId: String
+    public let autoEnabled: Bool
+    public let distances: BoardConfig
+    public let awaitingActivation: Bool
+    public let receivedAtMs: Int64
+    public var lastAction: BoardLastAction?
+    public private(set) var actionTargetDigest: String?
+
+    public init?(status: BoardStatus, receivedAtMs: Int64, actionTargetDigest: String? = nil) {
+        guard status.hasCompletePolicy, status.storageState == .ok, let id = status.boardId,
+              let phone = status.currentDevice, let saved = status.savedConfig else { return nil }
+        boardId = id
+        phoneId = phone.id
+        autoEnabled = phone.autoEnabled
+        distances = saved
+        awaitingActivation = status.configRev != status.effectiveRev
+        self.receivedAtMs = receivedAtMs
+        // Only a board-confirmed match for the current target may keep an action tip.
+        self.lastAction = status.targetMatch == .match && status.cloudProvisioned && actionTargetDigest != nil
+            ? status.lastAction : nil
+        self.actionTargetDigest = lastAction == nil ? nil : actionTargetDigest
+    }
+
+    /// Remove the old target's action tip without disturbing the confirmed switch/distances.
+    public func clearingLastAction() -> BoardHomeSnapshot {
+        var copy = self
+        copy.lastAction = nil
+        copy.actionTargetDigest = nil
+        return copy
+    }
+
+    /// Same confirmed state (ignoring receipt time) for deciding whether a fresh status must be written.
+    public func hasSameState(as other: BoardHomeSnapshot) -> Bool {
+        boardId == other.boardId && phoneId == other.phoneId && autoEnabled == other.autoEnabled &&
+            distances == other.distances && awaitingActivation == other.awaitingActivation &&
+            lastAction == other.lastAction && actionTargetDigest == other.actionTargetDigest
+    }
+}
+
+/// A readback fence, never a replayable command. Older bindings have no fence.
+public struct BoardPendingPolicy: Codable, Equatable, Sendable {
+    public enum Scope: String, Codable, Sendable { case distance, phone, roster, forget, trial, quota }
+    public let id: UUID
+    public let scope: Scope
+    public let boardId: String
+    public let generation: Int
+    public let phoneId: String
+    public let deviceId: String?
+    public let revision: Int?
+    public let cloudRev: Int
+
+    public init?(scope: Scope, before: BoardStatus, deviceId: String?, revision: Int?) {
+        guard before.hasCompletePolicy, let board = before.boardId, let phone = before.slotDeviceId,
+              let generation = before.initGeneration, let cloud = before.cloudRev else { return nil }
+        self.id = UUID()
+        self.scope = scope
+        self.boardId = board
+        self.generation = generation
+        self.phoneId = phone
+        self.deviceId = deviceId
+        self.revision = revision
+        self.cloudRev = cloud
+    }
+
+    public var requiresList: Bool { scope == .roster || scope == .forget }
+
+    public func canResolve(with read: BoardStatus, list: [BoardBoundDevice]?) -> Bool {
+        guard read.hasCompletePolicy, read.storageState == .ok, read.maintenance == .normal,
+              read.boardId == boardId, read.initGeneration == generation, read.slotDeviceId == phoneId,
+              let cloud = read.cloudRev, cloud >= cloudRev else { return false }
+        switch scope {
+        case .phone, .distance:
+            let observed = scope == .phone ? read.currentDevice?.deviceRev : read.configRev
+            guard let revision, let observed else { return false }
+            return revision > 0 && observed >= revision
+        case .trial: return read.trialState != nil && read.trialStartedAtMs != nil
+        case .quota: return read.flow != nil
+        case .roster, .forget:
+            guard let list, let deviceId, let revision, revision > 0,
+                  list.count <= 12, list.allSatisfy({ $0.permissionsKnown && $0.deviceRev > 0 }),
+                  list.contains(where: { $0.id == phoneId && $0.connected }) else { return false }
+            guard let row = list.first(where: { $0.id == deviceId }) else {
+                return scope == .forget || scope == .roster
+            }
+            return row.deviceRev >= revision
+        }
+    }
+}
+
 public struct BoardKeyRecord: Codable, Equatable, Sendable {
     public var adminKeyHex: String
     public var peripheralId: String?
@@ -10,9 +112,17 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
     public var updatedAtMs: Int64
     public var boardId: String?
     /// Non-credential reconciliation metadata only; VIN/account/tokens are never stored here.
+    public var pendingPolicy: BoardPendingPolicy?
     public var pendingCloudOp: BoardPendingCloudOp?
     public var pendingOta: BoardPendingOta?
     public var pendingFactoryReset: Bool
+    public var stagedAdminKeyHex: String?
+    public var phoneId: String?
+    public var snapshot: BoardHomeSnapshot?
+    public var resetGeneration: Int?
+    public var resetBootId: String?
+    public var pendingResetBaseline: BoardPendingResetBaseline?
+    public var pendingInstallAck: BoardInstallAck?
 
     public init(
         adminKeyHex: String, peripheralId: String? = nil, label: String = "车载蓝牙钥匙",
@@ -31,7 +141,9 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case adminKeyHex, peripheralId, label, updatedAtMs, boardId
-        case pendingCloudOp, pendingOta, pendingFactoryReset
+        case pendingCloudOp, pendingOta, pendingFactoryReset, pendingPolicy
+        case stagedAdminKeyHex, phoneId, snapshot, resetGeneration, resetBootId, pendingInstallAck
+        case pendingResetBaseline
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,9 +153,17 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? "车载蓝牙钥匙"
         updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         boardId = try container.decodeIfPresent(String.self, forKey: .boardId)
+        pendingPolicy = try container.decodeIfPresent(BoardPendingPolicy.self, forKey: .pendingPolicy)
         pendingCloudOp = try container.decodeIfPresent(BoardPendingCloudOp.self, forKey: .pendingCloudOp)
         pendingOta = try container.decodeIfPresent(BoardPendingOta.self, forKey: .pendingOta)
         pendingFactoryReset = try container.decodeIfPresent(Bool.self, forKey: .pendingFactoryReset) ?? false
+        stagedAdminKeyHex = try container.decodeIfPresent(String.self, forKey: .stagedAdminKeyHex)
+        phoneId = try container.decodeIfPresent(String.self, forKey: .phoneId)
+        snapshot = try container.decodeIfPresent(BoardHomeSnapshot.self, forKey: .snapshot)
+        resetGeneration = try container.decodeIfPresent(Int.self, forKey: .resetGeneration)
+        resetBootId = try container.decodeIfPresent(String.self, forKey: .resetBootId)
+        pendingResetBaseline = try container.decodeIfPresent(BoardPendingResetBaseline.self, forKey: .pendingResetBaseline)
+        pendingInstallAck = try container.decodeIfPresent(BoardInstallAck.self, forKey: .pendingInstallAck)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -53,9 +173,17 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         try container.encode(label, forKey: .label)
         try container.encode(updatedAtMs, forKey: .updatedAtMs)
         try container.encodeIfPresent(boardId, forKey: .boardId)
+        try container.encodeIfPresent(pendingPolicy, forKey: .pendingPolicy)
         try container.encodeIfPresent(pendingCloudOp, forKey: .pendingCloudOp)
         try container.encodeIfPresent(pendingOta, forKey: .pendingOta)
         try container.encode(pendingFactoryReset, forKey: .pendingFactoryReset)
+        try container.encodeIfPresent(stagedAdminKeyHex, forKey: .stagedAdminKeyHex)
+        try container.encodeIfPresent(phoneId, forKey: .phoneId)
+        try container.encodeIfPresent(snapshot, forKey: .snapshot)
+        try container.encodeIfPresent(resetGeneration, forKey: .resetGeneration)
+        try container.encodeIfPresent(resetBootId, forKey: .resetBootId)
+        try container.encodeIfPresent(pendingResetBaseline, forKey: .pendingResetBaseline)
+        try container.encodeIfPresent(pendingInstallAck, forKey: .pendingInstallAck)
     }
 }
 
@@ -84,6 +212,16 @@ public struct BoardKeyStore: Sendable {
         }
     }
 
+    /// The candidate key, old binding and pending proofs advance together, never via a remove/save gap.
+    public func replace(_ previous: BoardKeyRecord?, with next: BoardKeyRecord) throws {
+        try db.transaction { files in
+            guard try files.load(BoardKeyRecord.self, from: Self.fileName) == previous else {
+                throw BoardKeyError(code: .busy, message: "本机绑定记录已变化，请重新连接。")
+            }
+            try files.save(next, to: Self.fileName)
+        }
+    }
+
     public func remove() throws {
         try db.transaction { try $0.remove(Self.fileName) }
     }
@@ -101,7 +239,7 @@ public struct BoardCommand: Sendable {
         id = BoardRequestID.next()
         self.name = name
         var body: [String: Any] = ["id": id, "version": 1, "cmd": name]
-        if let params, !params.isEmpty { body["params"] = params }
+        if let params { body["params"] = params }
         bytes = try JSONSerialization.data(withJSONObject: body)
     }
 }
@@ -109,6 +247,7 @@ public struct BoardCommand: Sendable {
 public protocol BoardConnection: Sendable {
     func open() async throws
     func close() async
+    func closeForVerification() async -> Bool
     func perform(_ command: BoardCommand) async throws -> BoardReplyEnvelope
     func writeFrame(_ frame: Data, context: BoardFrameContext) async throws -> BoardReplyEnvelope
     /// Maximum ATT write bytes (peripheral.maximumWriteValueLength(for: .withResponse)).
@@ -117,6 +256,8 @@ public protocol BoardConnection: Sendable {
 }
 
 public extension BoardConnection {
+    // A transport without disconnect evidence cannot authorize manual settlement.
+    func closeForVerification() async -> Bool { await close(); return false }
     var maxWriteLength: Int { 244 }
     var connectedPeripheralIdentifier: String? { nil }
 }
@@ -188,7 +329,6 @@ public struct BoardKeyService: Sendable {
 
     // MARK: Generic request (strict id/cmd/ok validation; never auto-retried)
 
-    /// Internal (module-visible) for read-only diagnostics extension in this module.
     func request(_ command: String, _ params: [String: Any]? = nil) async throws -> Any? {
         let request = try BoardCommand(command, params)
         let reply = try await link.perform(request)
@@ -227,41 +367,31 @@ public struct BoardKeyService: Sendable {
         return config
     }
 
-    public func setConfig(_ config: BoardConfig, expectedRev: Int? = nil) async throws -> BoardConfig {
-        if let error = config.validationError() {
-            throw BoardKeyError(code: .invalid, message: error)
+    public func setConfig(_ config: BoardConfig, expectedRev: Int) async throws -> BoardConfig {
+        guard config.isValid else {
+            throw BoardKeyError(code: .invalid, message: "解锁距离不能比闭锁距离更远。")
         }
-        var params: [String: Any] = [
-            "enterRssi": config.enterRssi, "exitRssi": config.exitRssi,
-            "enterHoldS": config.enterHoldS, "exitHoldS": config.exitHoldS,
-            "coolDownS": config.coolDownS, "unlockWindowMax": config.unlockWindowMax,
-            "hidMode": config.hidMode, "flowSoft": config.flowSoftBytes, "flowHard": config.flowHardBytes,
-        ]
-        if let expectedRev { params["expectedRev"] = expectedRev }
-        let data = try await request("config.set", params)
-        // Never substitute request values when the reply lacks a valid config.
-        guard let parsed = BoardJSON.config(data) else {
-            throw BoardKeyError(code: .transport, message: "板端 config.set 未返回有效配置，不按请求值冒充已保存。")
+        guard BoardJSON.revision(expectedRev) != nil else { throw BoardKeyError(code: .invalid) }
+        let data = try await request("config.set", [
+            "unlockDistance": config.unlockDistance.rawValue,
+            "lockDistance": config.lockDistance.rawValue,
+            "expectedRev": expectedRev,
+        ])
+        guard let parsed = BoardJSON.config(data), parsed == config,
+              let rev = BoardJSON.revision(BoardJSON.dict(data)?["configRev"]), rev > expectedRev else {
+            throw BoardKeyError(code: .transport, message: "无法确认设备已保存新的距离设置，请刷新核对。")
         }
         return parsed
     }
 
-    public func pairOpen(seconds: Int = 120) async throws -> BoardPairWindow {
-        let bounded = min(300, max(30, seconds))
-        let data = try await request("pair.open", ["sec": bounded])
-        let d = BoardJSON.dict(data)
-        let expires = BoardJSON.int64(d?["expiresAtMs"])
-        let receivedAt = now()
-        let remaining: Int
-        if let boardRemaining = BoardJSON.int(d?["remainingMs"]), boardRemaining >= 0 {
-            remaining = boardRemaining
-        } else if let expires, expires > receivedAt, expires < receivedAt + 3_600_000 {
-            // Only use epoch-looking expiresAtMs; legacy uptime-ms expiresAtMs would fail this window check.
-            remaining = Int(min(Int64(Int.max), expires - receivedAt))
-        } else {
-            remaining = bounded * 1000
+    public func pairAdd() async throws -> BoardPairWindow {
+        let data = try await request("pair.add", [:])
+        guard let d = BoardJSON.dict(data), let remaining = BoardJSON.revision(d["remainingMs"]),
+              (1...120_000).contains(remaining) else {
+            throw BoardKeyError(code: .transport, message: "添加手机结果待核对。请勿重复开启交接。")
         }
-        return BoardPairWindow(remainingMs: remaining, expiresAtMs: expires, receivedAtMs: receivedAt, requestedSeconds: bounded)
+        return BoardPairWindow(remainingMs: remaining, expiresAtMs: BoardJSON.int64(d["expiresAtMs"]),
+                               receivedAtMs: now(), requestedSeconds: 120)
     }
 
     public func pairStop() async throws {
@@ -272,26 +402,53 @@ public struct BoardKeyService: Sendable {
 
     public func devices() async throws -> [BoardBoundDevice] {
         let data = try await request("devices.list")
-        guard let devices = BoardJSON.devices(data) else {
+        let page = BoardJSON.dict(data)
+        guard page?["hasMore"] == nil || BoardJSON.strictBool(page?["hasMore"]) == false,
+              page?["gap"] == nil || BoardJSON.strictBool(page?["gap"]) == false,
+              let devices = BoardJSON.devices(data), devices.count <= 12 else {
             throw BoardKeyError(code: .transport, message: "板端设备列表返回无法解析。")
         }
         return devices
     }
 
     public func updateDevice(_ patch: BoardDevicePatch) async throws -> BoardBoundDevice {
-        if let label = patch.label {
+        guard !patch.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              patch.expectedDeviceRev > 0, BoardJSON.revision(patch.expectedDeviceRev) != nil,
+              BoardJSON.revision(patch.expectedCloudRev) != nil else {
+            throw BoardKeyError(code: .invalid, message: "手机标识或版本无效，请刷新后重试。")
+        }
+        var params: [String: Any] = [
+            "id": patch.id, "expectedDeviceRev": patch.expectedDeviceRev, "expectedCloudRev": patch.expectedCloudRev,
+        ]
+        let label = patch.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (label, patch.enabled, patch.autoEnabled) {
+        case (let label?, nil, nil):
             if let error = BoardDeviceLabel.validationError(for: label) {
                 throw BoardKeyError(code: .invalid, message: error)
             }
+            params["label"] = label
+        case (nil, let enabled?, nil): params["enabled"] = enabled
+        case (nil, nil, let autoEnabled?): params["autoEnabled"] = autoEnabled
+        default:
+            throw BoardKeyError(code: .invalid, message: "每次只能修改一项手机设置。")
         }
-        var params: [String: Any] = ["id": patch.id]
-        if let label = patch.label { params["label"] = label }
-        if let enabled = patch.enabled { params["enabled"] = enabled }
-        if let allowUnlock = patch.allowUnlock { params["allowUnlock"] = allowUnlock }
-        if let allowLock = patch.allowLock { params["allowLock"] = allowLock }
+        // Never transmit account or vehicle identifiers for a rename or an off switch.
+        if patch.enabled == true || patch.autoEnabled == true {
+            guard let vin = patch.expectedVin, !vin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let account = patch.expectedAccountId, !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw BoardKeyError(code: .invalid, message: "开启前必须核对当前车辆和账号。")
+            }
+            params["expectedVin"] = vin
+            params["expectedAccountId"] = account
+        }
         let data = try await request("devices.update", params)
-        guard let device = BoardJSON.device(data), device.id == patch.id else {
-            throw BoardKeyError(code: .transport, message: "板端设备更新返回无效或 id 不匹配。")
+        guard let device = BoardJSON.device(data), device.permissionsKnown, device.id == patch.id,
+              device.deviceRev > patch.expectedDeviceRev,
+              label == nil || label == device.label,
+              patch.enabled == nil || patch.enabled == device.enabled,
+              patch.enabled == nil || !device.autoEnabled,
+              patch.autoEnabled == nil || patch.autoEnabled == device.autoEnabled else {
+            throw BoardKeyError(code: .transport, message: "无法确认设备已更新手机设置，请刷新核对。")
         }
         return device
     }
@@ -300,18 +457,21 @@ public struct BoardKeyService: Sendable {
         _ = try await request("devices.kick", ["id": id])
     }
 
-    public func forget(id: String) async throws {
-        _ = try await request("devices.forget", ["id": id])
+    public func forget(id: String, expectedDeviceRev: Int, expectedCloudRev: Int) async throws {
+        guard !id.isEmpty, expectedDeviceRev > 0, expectedCloudRev >= 0 else { throw BoardKeyError(code: .invalid) }
+        _ = try await request("devices.forget", [
+            "id": id, "expectedDeviceRev": expectedDeviceRev, "expectedCloudRev": expectedCloudRev,
+        ])
     }
 
-    // MARK: Verified cloud transactions (new board caps >= 2 only)
+    // MARK: Verified cloud transactions (caps 3 writes; older pending records are read-only)
 
     private func preflightModernBoard(
         expectedBoardId: String?, expectedBaseRev: Int?,
         expectedVin: String? = nil, expectedAccountId: String? = nil
     ) async throws -> BoardStatus {
         let pre = try await status(expectedVin: expectedVin, expectedAccountId: expectedAccountId)
-        guard pre.isModernBoard else {
+        guard pre.caps == 3 else {
             throw BoardKeyError(code: .unsupported, message: "旧固件仅支持查看，不能更改车辆配置。")
         }
         guard let boardId = pre.boardId, !boardId.isEmpty else {
@@ -326,12 +486,13 @@ public struct BoardKeyService: Sendable {
         guard pre.storageState == .ok else {
             throw BoardKeyError(code: .storage, message: "板端存储状态非正常，拒绝开始配置写入。")
         }
-        guard let cloudRev = pre.cloudRev else {
+        guard pre.hasCompletePolicy, let cloudRev = pre.cloudRev else {
             throw BoardKeyError(code: .transport, message: "无法确认当前配置版本，未开始写入。")
         }
         if let expectedBaseRev, cloudRev != expectedBaseRev {
             throw BoardKeyError(code: .busy, message: "设备上的车辆配置已改变，请刷新后重新确认。")
         }
+        guard pre.hasCompletePolicy else { throw BoardKeyError(code: .unsupported, message: "设备状态不完整，不能更改车辆配置。") }
         return pre
     }
 
@@ -365,13 +526,15 @@ public struct BoardKeyService: Sendable {
         var metadata = BoardPendingCloudOp(
             batchId: batchId, baseRev: baseRev, kind: .commit, boardId: boardId,
             targetDigest: target.digest, previousProvisioned: pre.cloudProvisioned,
-            commitSent: false, createdAtMs: now()
+            commitSent: false, createdAtMs: now(),
+            targetChanged: !(pre.cloudProvisioned && pre.targetMatch == .match)
         )
 
-        // Stage all fields into an empty board staging set; commit is never sent from this do block.
+        metadata.captureBaseline(pre)
+        try Task.checkCancellation()
+        try await hooks.saveMetadata(metadata)
         do {
             try Task.checkCancellation()
-            try await hooks.saveMetadata(metadata)
             let beginReply = try await request("cloud.begin", ["batchId": batchId, "baseRev": baseRev])
             if let d = BoardJSON.dict(beginReply) {
                 if let echoedBatch = BoardJSON.string(d["batchId"]), echoedBatch != batchId {
@@ -426,9 +589,10 @@ public struct BoardKeyService: Sendable {
             }
         } catch {
             await bestEffort("cloud.abort", ["batchId": batchId])
-            try? await hooks.saveMetadata(nil)
-            if let check = try? await status(), check.boardId == boardId, pre.cloudProvisioned, check.cloudProvisioned,
-               check.cloudRev == baseRev, check.storageState == .ok, check.lastCommit?.batchId != batchId {
+            if let check = try? await status(), metadata.matchesOriginalState(check) {
+                do { try await hooks.saveMetadata(nil) }
+                catch { return .pendingVerification("无法保存核对结果，请重新连接。") }
+                await hooks.onStatus(check)
                 return .oldConfigRetained("提交前中止且读回确认基准代次未变、存储正常")
             }
             return .abortedBeforeCommit((error as? BoardKeyError)?.message ?? "传输已取消或中断。")
@@ -437,7 +601,8 @@ public struct BoardKeyService: Sendable {
         // Pre-commit identity guard: account, vehicle, identityEpoch and sessionRevision must be unchanged.
         guard !Task.isCancelled, await hooks.sessionGuard() else {
             await bestEffort("cloud.abort", ["batchId": batchId])
-            try? await hooks.saveMetadata(nil)
+            do { try await hooks.saveMetadata(nil) }
+            catch { return .pendingVerification("本机进度未能保存，请重新连接后核对。") }
             return .abortedBeforeCommit("账号、车辆或登录状态已改变，请重新确认。")
         }
 
@@ -447,7 +612,8 @@ public struct BoardKeyService: Sendable {
             try await hooks.saveMetadata(metadata)
         } catch {
             await bestEffort("cloud.abort", ["batchId": batchId])
-            try? await hooks.saveMetadata(nil)
+            do { try await hooks.saveMetadata(nil) }
+            catch { return .pendingVerification("本机进度未能保存，请重新连接后核对。") }
             return .abortedBeforeCommit("无法保存操作进度，请检查本机存储。")
         }
 
@@ -470,12 +636,14 @@ public struct BoardKeyService: Sendable {
         guard let baseRev = pre.cloudRev, let boardId = pre.boardId else {
             throw BoardKeyError(code: .transport, message: "缺少基准代次或板标识。")
         }
-        let metadata = BoardPendingCloudOp(
+        var metadata = BoardPendingCloudOp(
             batchId: batchId, baseRev: baseRev, kind: .clear, boardId: boardId,
             targetDigest: (await hooks.currentTarget())?.digest ?? "clear",
-            previousProvisioned: pre.cloudProvisioned, commitSent: true, createdAtMs: now()
+            previousProvisioned: pre.cloudProvisioned, commitSent: true, createdAtMs: now(),
+            targetChanged: true
         )
         // Persist before sending the single-shot clear so lost replies reconcile read-only.
+        metadata.captureBaseline(pre)
         try await hooks.saveMetadata(metadata)
         return await sendCloudOnce(metadata, hooks: hooks)
     }
@@ -485,7 +653,8 @@ public struct BoardKeyService: Sendable {
         let committing = metadata.kind == .commit
         guard !Task.isCancelled, await hooks.sessionGuard() else {
             if committing { await bestEffort("cloud.abort", ["batchId": metadata.batchId]) }
-            try? await hooks.saveMetadata(nil)
+            do { try await hooks.saveMetadata(nil) }
+            catch { return .pendingVerification("本机进度未能保存，请重新连接后核对。") }
             return .abortedBeforeCommit("账号或车辆已变化，请重新确认。")
         }
         let explicitlyRejected: Bool
@@ -508,11 +677,19 @@ public struct BoardKeyService: Sendable {
         initialRead: (status: BoardStatus, comparedTo: BoardCloudTargetIdentity?)? = nil
     ) async -> BoardCloudWriteOutcome {
         let targetNow = await hooks.currentTarget()
-        let expected = metadata.kind == .commit && targetNow?.digest == metadata.targetDigest ? targetNow : nil
+        let targetlessClear = metadata.kind == .clear && metadata.targetDigest == "clear"
+        let expected: BoardCloudTargetIdentity?
+        if targetlessClear {
+            expected = nil
+        } else if let targetNow, targetNow.digest == metadata.targetDigest {
+            expected = targetNow
+        } else {
+            return .targetMismatch("登录状态或车辆已改变，请重新核对写入结果。")
+        }
         var readStatus: BoardStatus?
         // Reuse only the just-authenticated connection's read, never a UI snapshot from an earlier session.
         if let initialRead, initialRead.status.boardId == metadata.boardId,
-           metadata.kind == .clear || (expected != nil && initialRead.comparedTo == expected) {
+           targetlessClear || initialRead.comparedTo == expected {
             readStatus = initialRead.status
         } else {
             for attempt in 0..<2 {
@@ -531,6 +708,13 @@ public struct BoardKeyService: Sendable {
             return .pendingVerification("暂时无法读取设备状态，请重新连接后核对。")
         }
 
+        guard metadata.initGeneration == nil || (s.initialized && metadata.initGeneration == s.initGeneration),
+              metadata.phoneId == nil || metadata.phoneId == s.slotDeviceId else {
+            return .pendingVerification("设备初始化代次或管理手机不符，请重新连接原设备。")
+        }
+        guard s.maintenance == .normal else {
+            return .pendingVerification("设备仍在维护，请稍后重新核对。")
+        }
         let outcome: BoardCloudWriteOutcome
         switch metadata.kind {
         case .commit:
@@ -539,15 +723,18 @@ public struct BoardKeyService: Sendable {
                 status: s, metadata: metadata, currentTarget: rechecked, explicitlyRejected: explicitlyRejected
             )
         case .clear:
+            let rechecked = await hooks.currentTarget()
             outcome = BoardCloudReconciler.evaluateClear(
-                status: s, metadata: metadata, explicitlyRejected: explicitlyRejected
+                status: s, metadata: metadata,
+                currentTarget: targetlessClear ? nil : rechecked,
+                explicitlyRejected: explicitlyRejected
             )
         }
 
         switch outcome {
         case .committed, .cleared, .oldConfigRetained:
-            // Clearing persisted metadata is idempotent to retry read-only if local save fails; never causes a rewrite.
-            try? await hooks.saveMetadata(nil)
+            do { try await hooks.saveMetadata(nil) }
+            catch { return .pendingVerification("本机进度未能保存，请重新连接后核对。") }
         case .targetMismatch:
             // 本地目标切换或板端目标不一致都不构成“已确证结果”：保留写前记录，
             // 由用户切回原目标只读核对，或人工核实后显式清除，避免静默丢失未决写入证据。
@@ -558,25 +745,35 @@ public struct BoardKeyService: Sendable {
         return outcome
     }
 
-    // MARK: Renewal, flow, events, diagnostics, calibration
+    // MARK: Trial, flow, events and diagnostics
 
-    public func renewNow(kind: String = "all") async throws -> BoardTokenExpiry {
-        let data = try await request("cloud.renewNow", ["kind": kind])
-        guard let d = BoardJSON.dict(data), let ok = BoardJSON.strictBool(d["ok"]) else {
-            throw BoardKeyError(code: .transport, message: "cloud.renewNow 返回缺少业务层布尔 ok，不能按成功处理。")
-        }
-        return BoardTokenExpiry(
-            accessExpiresAtMs: BoardJSON.int64(d["accessTokenExpiresAtMs"]),
-            securityExpiresAtMs: BoardJSON.int64(d["securityTokenExpiresAtMs"]),
-            ok: ok,
-            accessOk: BoardJSON.bool(d["accessOk"]),
-            securityOk: BoardJSON.bool(d["securityOk"])
-        )
+    private func expectEmpty(_ name: String, _ params: [String: Any]) async throws {
+        let result = try await request(name, params)
+        guard BoardJSON.dict(result)?.isEmpty == true else { throw BoardKeyError(code: .transport) }
+    }
+
+    public func startTrial(startedAtMs: Int64) async throws {
+        guard startedAtMs > 0 else { throw BoardKeyError(code: .invalid) }
+        try await expectEmpty("trial.start", ["confirmed": true, "startedAtMs": startedAtMs])
+    }
+
+    public func endTrial() async throws {
+        try await expectEmpty("trial.end", [:])
+    }
+
+    public func acknowledgeInstall(attemptId: String, initGeneration: Int) async throws {
+        guard !attemptId.isEmpty, initGeneration > 0 else { throw BoardKeyError(code: .invalid) }
+        try await expectEmpty("install.ack", ["attemptId": attemptId, "initGeneration": initGeneration])
+    }
+
+    /// Controller callers use their identity-guarded home read for verification.
+    public func acknowledgeQuotaTrip() async throws {
+        _ = try await request("flow.ackTrip")
     }
 
     /// Use this same readback for both confirmation and the displayed state.
     public func acknowledgeQuota(expectedVin: String? = nil, expectedAccountId: String? = nil) async throws -> BoardStatus {
-        _ = try await request("flow.ackTrip")
+        try await acknowledgeQuotaTrip()
         return try await status(expectedVin: expectedVin, expectedAccountId: expectedAccountId)
     }
 
@@ -592,39 +789,6 @@ public struct BoardKeyService: Sendable {
         guard let d = BoardJSON.dict(data), BoardJSON.int(d["perMs"]) == perMs else {
             throw BoardKeyError(code: .transport, message: "prox.trace 回包周期与请求不一致。")
         }
-    }
-
-    public func modemStatus() async throws -> String {
-        let data = try await request("modem.status")
-        if let d = BoardJSON.dict(data) { return BoardJSON.string(d["result"]) ?? "" }
-        return BoardJSON.string(data) ?? ""
-    }
-
-    public func calRead() async throws -> BoardCalSample {
-        let data = try await request("cal.read")
-        let d = BoardJSON.dict(data)
-        return BoardCalSample(
-            active: BoardJSON.bool(d?["active"]) ?? false,
-            rssi: BoardJSON.int(d?["rssi"]),
-            remainingMs: BoardJSON.int(d?["remainingMs"]),
-            atMs: BoardJSON.int64(d?["atMs"])
-        )
-    }
-
-    @discardableResult
-    public func calSet(id: String, enterRssi: Int, exitRssi: Int) async throws -> BoardBoundDevice? {
-        let data = try await request("cal.set", [
-            "id": id, "enterRssi": enterRssi, "exitRssi": exitRssi,
-        ])
-        return BoardJSON.device(data)
-    }
-
-    public func calClear(id: String) async throws {
-        _ = try await request("cal.clear", ["id": id])
-    }
-
-    public func calEnd() async throws {
-        _ = try await request("cal.end")
     }
 
     /// New forward/backward page API: beforeSeq is exclusive, limit 1..50, items ascending by seq.
@@ -667,19 +831,17 @@ public struct BoardKeyService: Sendable {
         if let d = BoardJSON.dict(data) {
             for key in ["complete", "ok", "storageOk", "bondsCleared", "cleared"] {
                 if let value = BoardJSON.bool(d[key]), value == false {
-                    throw BoardKeyError(code: .storage, message: "板端恢复出厂部分项目未成功（\(key)=false），已保留本机记录。", isBoardErrorReply: true)
+                    throw BoardKeyError(code: .storage, message: "板端恢复出厂部分项目未成功（\(key)=false），已保留本机记录。")
                 }
             }
         }
     }
 
-    public func reboot() async throws {
-        _ = try await request("board.reboot")
-    }
-
-    // MARK: Firmware update (BLE only, never over 4G; capability caps>=2 gated by caller & service pre-check)
+    // MARK: Firmware update (BLE only, caller checks the authenticated upgrade baseline)
 
     public func beginOta(image: BoardFirmwareImage, attemptId: String) async throws -> Int {
+        guard image.project == "gwmkey_c3", !image.data.isEmpty, image.data.count <= BoardFirmwareImage.maxImageBytes,
+              BoardKeyAuth.isHex(image.buildId, count: 64) else { throw BoardKeyError(code: .otaBadImage) }
         guard UUID(uuidString: attemptId) != nil else {
             throw BoardKeyError(code: .invalid, message: "attemptId 必须是 UUID 字符串。")
         }
@@ -707,6 +869,7 @@ public struct BoardKeyService: Sendable {
         shouldContinue: @escaping @Sendable () async -> Bool = { !Task.isCancelled },
         beforeEnd: @Sendable () async throws -> Void = {}
     ) async throws -> BoardOtaUploadResult {
+        guard !Task.isCancelled, await shouldContinue() else { throw BoardKeyError(code: .cancelled) }
         let chunkLimit = try await beginOta(image: image, attemptId: attemptId)
         var endAttempted = false
         let total = image.data.count
@@ -792,7 +955,7 @@ public struct BoardKeyService: Sendable {
                 case .pendingVerification where s.bootId == metadata.preBootId:
                     // Board has not rebooted yet right after ota.end — wait briefly and read again.
                     retry = true
-                case .confirmed, .rolledBack, .manualVerification, .pendingVerification:
+                case .confirmed, .rolledBack, .failed, .manualVerification, .pendingVerification:
                     retry = false
                 }
                 if !retry { return result }

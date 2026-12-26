@@ -102,10 +102,35 @@ public struct BoardPendingCloudOp: Codable, Equatable, Sendable {
     /// Set to true and persisted BEFORE sending cloud.commit / cloud.clear on the wire.
     public var commitSent: Bool
     public var createdAtMs: Int64
+    /// True when preflight proved the board did not already hold this target (old target or none).
+    /// Nil only for records persisted before this field existed.
+    public var targetChanged: Bool?
+    public var initGeneration: Int?
+    public var phoneId: String?
+    public var previousReceipt: BoardLastCommit?
+    public var receiptObserved: Bool?
+
+    public mutating func captureBaseline(_ status: BoardStatus) {
+        initGeneration = status.initGeneration
+        phoneId = status.slotDeviceId
+        previousReceipt = status.lastCommit
+        receiptObserved = true
+    }
+
+    public func matchesOriginalState(_ status: BoardStatus) -> Bool {
+        guard !boardId.isEmpty, status.boardId == boardId, status.cloudStateKnown,
+              status.cloudProvisioned == previousProvisioned, status.cloudRev == baseRev,
+              status.storageState == .ok, status.maintenance == .normal,
+              initGeneration == nil || status.initGeneration == initGeneration,
+              receiptObserved != true || previousReceipt == status.lastCommit else { return false }
+        guard let last = status.lastCommit else { return true }
+        return last.batchId != batchId && last.rev == baseRev && (last.result == .committed) == previousProvisioned
+    }
 
     public init(
         batchId: String, baseRev: Int, kind: BoardCloudOperationKind, boardId: String,
-        targetDigest: String, previousProvisioned: Bool, commitSent: Bool, createdAtMs: Int64
+        targetDigest: String, previousProvisioned: Bool, commitSent: Bool, createdAtMs: Int64,
+        targetChanged: Bool? = nil
     ) {
         self.batchId = batchId
         self.baseRev = baseRev
@@ -115,6 +140,7 @@ public struct BoardPendingCloudOp: Codable, Equatable, Sendable {
         self.previousProvisioned = previousProvisioned
         self.commitSent = commitSent
         self.createdAtMs = createdAtMs
+        self.targetChanged = targetChanged
     }
 }
 
@@ -128,11 +154,14 @@ public struct BoardPendingOta: Codable, Equatable, Sendable {
     public var targetVersion: String
     public var otaEndSent: Bool
     public var createdAtMs: Int64
+    /// Absent on records from before the caps 3 transition.
+    public var firstInstall: Bool?
+    public var previousGeneration: Int?
 
     public init(
         attemptId: String, boardId: String, preBootId: String, beforeBuildId: String?,
         targetBuildId: String, targetProject: String, targetVersion: String,
-        otaEndSent: Bool = false, createdAtMs: Int64
+        otaEndSent: Bool = false, createdAtMs: Int64, firstInstall: Bool? = nil, previousGeneration: Int? = nil
     ) {
         self.attemptId = attemptId
         self.boardId = boardId
@@ -143,6 +172,45 @@ public struct BoardPendingOta: Codable, Equatable, Sendable {
         self.targetVersion = targetVersion
         self.otaEndSent = otaEndSent
         self.createdAtMs = createdAtMs
+        self.firstInstall = firstInstall
+        self.previousGeneration = previousGeneration
+    }
+}
+
+/// Non-secret snapshot captured before sending factoryReset. Used only to prove that a reset
+/// request never began while the old admin key still authenticates the same board.
+public struct BoardPendingResetBaseline: Codable, Equatable, Sendable {
+    public let boardId: String
+    public let bootId: String
+    public let initGeneration: Int
+    public let cloudRev: Int
+    public let cloudProvisioned: Bool
+    public let lastCommit: BoardLastCommit?
+    public let configRev: Int
+    public let effectiveRev: Int
+    public let savedConfig: BoardConfig
+    public let effectiveConfig: BoardConfig
+    public let phoneId: String
+    public let autoEnabled: Bool
+
+    public init(
+        boardId: String, bootId: String, initGeneration: Int,
+        cloudRev: Int, cloudProvisioned: Bool, lastCommit: BoardLastCommit?,
+        configRev: Int, effectiveRev: Int, savedConfig: BoardConfig, effectiveConfig: BoardConfig,
+        phoneId: String, autoEnabled: Bool
+    ) {
+        self.boardId = boardId
+        self.bootId = bootId
+        self.initGeneration = initGeneration
+        self.cloudRev = cloudRev
+        self.cloudProvisioned = cloudProvisioned
+        self.lastCommit = lastCommit
+        self.configRev = configRev
+        self.effectiveRev = effectiveRev
+        self.savedConfig = savedConfig
+        self.effectiveConfig = effectiveConfig
+        self.phoneId = phoneId
+        self.autoEnabled = autoEnabled
     }
 }
 
@@ -169,13 +237,13 @@ public enum BoardCloudWriteOutcome: Equatable, Sendable {
         switch self {
         case .committed(_, let ready):
             return ready ? "已确认写入车辆配置。请在首页核对手机权限和自动控制状态。"
-                         : "已确认写入车辆配置，但自动控制暂不可用。请运行设备自检。"
+                         : "已确认写入车辆配置，但自动控制暂不可用。请检查网络与流量。"
         case .cleared:
             return "已清除车辆配置，自动解闭锁已停用。"
         case .abortedBeforeCommit(let reason):
             return "未提交车辆配置：\(reason)"
         case .oldConfigRetained:
-            return "设备仍保留原配置。如需更改，请重新确认。"
+            return "设备未切换，仍保留原车辆配置；手机权限请按当前读回核对。"
         case .targetMismatch(let detail):
             return "目标不一致：\(detail)"
         case .pendingVerification:
@@ -209,19 +277,25 @@ public enum BoardCloudReconciler {
            last.result == .committed,
            last.rev == cloudRev,
            cloudRev == metadata.baseRev + 1,
-           status.targetMatch == .match,
+           status.cloudStateKnown, status.cloudProvisioned, status.targetMatch == .match,
            storageOk {
             return .committed(cloudRev: cloudRev, controlReady: status.controlReady == true)
         }
-        if status.targetMatch == .mismatch {
-            return .targetMismatch("设备上的车辆或账号与当前选择不一致。")
-        }
+        let baseRevUnchanged = status.cloudRev == metadata.baseRev
+        let lastCommitNotThisBatch = status.lastCommit?.batchId != metadata.batchId
         // Only claim old config retained when commit definitely did not take effect and readback is clean.
         let commitKnownNotApplied = (!metadata.commitSent || explicitlyRejected)
-            && status.cloudRev == metadata.baseRev
-            && status.lastCommit?.batchId != metadata.batchId
-        if commitKnownNotApplied, storageOk, status.cloudProvisioned == metadata.previousProvisioned {
-            return .oldConfigRetained("代次仍为基准 \(metadata.baseRev)，存储正常")
+            && baseRevUnchanged && lastCommitNotThisBatch
+        if commitKnownNotApplied, metadata.matchesOriginalState(status) {
+            return .oldConfigRetained("基准代次未变化，原车辆配置未切换。请按当前读回核对本机权限。")
+        }
+        // A sent commit without an explicit board rejection has an uncertain receipt and must stay pending,
+        // including while the board still reports the old target.
+        if metadata.commitSent && !explicitlyRejected && baseRevUnchanged && lastCommitNotThisBatch {
+            return .pendingVerification("提交回执未确认且未收到板端拒绝，请只读核对，不会自动重写。")
+        }
+        if status.targetMatch == .mismatch {
+            return .targetMismatch("设备上的车辆或账号与当前选择不一致。")
         }
         return .pendingVerification("回执或批次/代次/比对证据不足（cloudRev=\(status.cloudRev.map(String.init) ?? "未知")，targetMatch=\(status.targetMatch?.rawValue ?? "缺失")，storage=\(status.storageState?.rawValue ?? "缺失")）")
     }
@@ -229,6 +303,7 @@ public enum BoardCloudReconciler {
     public static func evaluateClear(
         status: BoardStatus,
         metadata: BoardPendingCloudOp,
+        currentTarget: BoardCloudTargetIdentity?,
         explicitlyRejected: Bool = false
     ) -> BoardCloudWriteOutcome {
         guard status.isModernBoard else {
@@ -237,6 +312,11 @@ public enum BoardCloudReconciler {
         guard let boardId = status.boardId, !boardId.isEmpty, boardId == metadata.boardId else {
             return .pendingVerification("板标识缺失或与清除时不一致")
         }
+        // A current target is required for normal clear records. The literal "clear" marker
+        // is retained only for records written before target identity was captured.
+        guard metadata.targetDigest == "clear" || currentTarget?.digest == metadata.targetDigest else {
+            return .targetMismatch("登录状态或车辆已改变，请重新核对清除结果。")
+        }
         let storageOk = status.storageState == .ok
         if let last = status.lastCommit,
            let cloudRev = status.cloudRev,
@@ -244,17 +324,101 @@ public enum BoardCloudReconciler {
            last.result == .cleared,
            last.rev == cloudRev,
            cloudRev == metadata.baseRev + 1,
-           status.cloudProvisioned == false,
+           status.cloudStateKnown, !status.cloudProvisioned,
            storageOk {
             return .cleared(cloudRev: cloudRev)
         }
         let clearKnownNotApplied = (!metadata.commitSent || explicitlyRejected)
             && status.cloudRev == metadata.baseRev
             && status.lastCommit?.batchId != metadata.batchId
-        if clearKnownNotApplied, storageOk, status.cloudProvisioned == metadata.previousProvisioned {
+        if clearKnownNotApplied, metadata.matchesOriginalState(status) {
             return .oldConfigRetained("代次仍为基准 \(metadata.baseRev)，原记录未变化")
         }
         return .pendingVerification("清除回执丢失或状态证据不足，未确认清除是否生效")
+    }
+}
+
+// MARK: - Factory reset reconciliation
+
+public enum BoardResetRecoveryOutcome: Equatable, Sendable {
+    /// Evidence proves the reset request never began: original config/permissions remain.
+    case notStarted(String)
+    /// Evidence is missing or shows a changed/uncertain state: keep pending and do not resend.
+    case pendingVerification(String)
+
+    public var didConfirmNotStarted: Bool {
+        if case .notStarted = self { return true }
+        return false
+    }
+
+    public var summaryText: String {
+        switch self {
+        case .notStarted(let detail), .pendingVerification(let detail):
+            return detail
+        }
+    }
+}
+
+public enum BoardResetReconciler {
+    /// Exits pending factory-reset verification only when the old admin key still authenticates
+    /// the same board and every reset-relevant field exactly matches the pre-request baseline.
+    public static func evaluate(
+        status: BoardStatus,
+        baseline: BoardPendingResetBaseline?,
+        expectedBoardId: String? = nil,
+        authenticatedWithStoredKey: Bool,
+        legacyBootId: String? = nil,
+        legacyGeneration: Int? = nil,
+        legacySnapshot: BoardHomeSnapshot? = nil
+    ) -> BoardResetRecoveryOutcome {
+        guard authenticatedWithStoredKey else {
+            return .pendingVerification("未确认以原管理密钥完成认证，重置结果仍待核对；请重新连接核对，不会自动再次重置。")
+        }
+        guard status.caps == 3, status.initialized, status.storageState == .ok,
+              status.maintenance == .normal, status.cloudStateKnown,
+              let boardId = status.boardId, !boardId.isEmpty,
+              let bootId = status.bootId, !bootId.isEmpty,
+              let generation = status.initGeneration, generation > 0,
+              let cloudRev = status.cloudRev else {
+            return .pendingVerification("板端存储或维护状态与未开始重置不一致，重置结果仍待核对；请保持隔离并重新连接核对，不会自动再次重置。")
+        }
+        guard expectedBoardId == nil || expectedBoardId == boardId else {
+            return .pendingVerification("当前连接设备与重置前记录不是同一块板，保留待核对记录；请核对实物并重新连接，不会自动再次重置。")
+        }
+        if let baseline {
+            guard boardId == baseline.boardId else {
+                return .pendingVerification("当前连接设备与重置前记录不是同一块板，保留待核对记录；请核对实物并重新连接，不会自动再次重置。")
+            }
+            guard bootId == baseline.bootId else {
+                return .pendingVerification("设备启动标识已变化，重置可能已执行或设备已重启；请按重新配对流程核对，不会自动再次重置。")
+            }
+            guard generation == baseline.initGeneration else {
+                return .pendingVerification("初始化代次已变化，重置可能已开始；请按重新配对流程核对，不会自动再次重置。")
+            }
+            guard cloudRev == baseline.cloudRev, status.cloudProvisioned == baseline.cloudProvisioned,
+                  status.lastCommit == baseline.lastCommit,
+                  status.configRev == baseline.configRev, status.effectiveRev == baseline.effectiveRev,
+                  status.savedConfig == baseline.savedConfig, status.effectiveConfig == baseline.effectiveConfig,
+                  status.currentDevice?.id == baseline.phoneId,
+                  status.currentDevice?.autoEnabled == baseline.autoEnabled else {
+                return .pendingVerification("板端车辆配置或权限状态与重置前不一致，无法确认重置未开始；请重新连接核对，不会自动再次重置。")
+            }
+        } else {
+            // Older builds persisted only identifiers plus a verified home snapshot. Same board,
+            // boot and generation with storage ok/normal already rules out reset_begin, but require
+            // the snapshot to match as well instead of accepting the old key alone.
+            guard let legacyBootId, !legacyBootId.isEmpty,
+                  let legacyGeneration, legacyGeneration > 0,
+                  let snapshot = legacySnapshot,
+                  bootId == legacyBootId, generation == legacyGeneration,
+                  snapshot.boardId == boardId,
+                  status.currentDevice?.id == snapshot.phoneId,
+                  status.currentDevice?.autoEnabled == snapshot.autoEnabled,
+                  status.savedConfig == snapshot.distances else {
+                return .pendingVerification("本机缺少重置前状态基线，无法确认重置未开始；请连接核对，若旧密钥失效请短按 BOOT 重新配对绑定，不会自动再次重置。")
+            }
+        }
+        return .notStarted("未发现本次重置已开始：同一块板端仍以原管理密钥响应，启动标识、初始化代次和原车辆配置及权限均未变化，存储正常且无维护。不会自动再次重置；如需重置请重新确认。")
     }
 }
 
@@ -263,6 +427,8 @@ public enum BoardCloudReconciler {
 public enum BoardOtaCheckResult: Equatable, Sendable {
     case confirmed(version: String)
     case rolledBack(detail: String)
+    /// The ordinary OTA attempt failed after the boot switch was recorded, and the original build is still running.
+    case failed(detail: String)
     /// Rebooted into new partition with this attempt bound, but first-boot health check still pending.
     case stillStarting(String)
     case pendingVerification(String)
@@ -272,7 +438,9 @@ public enum BoardOtaCheckResult: Equatable, Sendable {
 public enum BoardOtaVerifier {
     public static func evaluate(status: BoardStatus, metadata: BoardPendingOta) -> BoardOtaCheckResult {
         // Missing pre-upgrade baseline fields -> manual verification (e.g. legacy migration without baseline).
-        guard !metadata.boardId.isEmpty, !metadata.preBootId.isEmpty, metadata.beforeBuildId != nil else {
+        guard !metadata.boardId.isEmpty, !metadata.preBootId.isEmpty,
+              let beforeBuild = metadata.beforeBuildId, !beforeBuild.isEmpty,
+              !metadata.targetBuildId.isEmpty, !metadata.targetProject.isEmpty else {
             return .manualVerification("缺少升级前的设备或版本信息，请人工核对。")
         }
         guard status.isModernBoard else {
@@ -289,6 +457,17 @@ public enum BoardOtaVerifier {
         }
         if status.maintenance == .boot {
             return .stillStarting("设备正在启动自检")
+        }
+        guard metadata.otaEndSent else { return .pendingVerification("未确认上传提交。") }
+        if metadata.firstInstall == true, status.lastOta?.result != .rolledBack || status.caps != 2 {
+            guard status.initialized, status.maintenance == .normal, status.storageState == .ok,
+                  status.otaState == .VALID, status.runningProject == metadata.targetProject,
+                  status.runningBuildId == metadata.targetBuildId,
+                  status.installProof?.attemptId == metadata.attemptId,
+                  status.installProof?.targetBuildId == metadata.targetBuildId else {
+                return .pendingVerification("首次换代待核对，请重新配对、绑定后确认本次安装。")
+            }
+            return .confirmed(version: status.firmwareVersion)
         }
         guard let last = status.lastOta else {
             return .pendingVerification("重启后未找到升级记录")
@@ -314,10 +493,14 @@ public enum BoardOtaVerifier {
 
         // Coordinator contract: only same-round lastOta.result == rolledBack may be called a rollback.
         if last.result == .rolledBack {
+            guard status.runningProject == metadata.targetProject, status.maintenance == .normal,
+                  status.storageState == .ok, status.otaState == .VALID else {
+                return .pendingVerification("原固件未完成启动核对。")
+            }
             guard let running = status.runningBuildId, running != metadata.targetBuildId else {
                 return .pendingVerification("暂时无法确认是否已恢复原固件")
             }
-            if metadata.beforeBuildId != running {
+            if beforeBuild != running {
                 return .pendingVerification("当前固件与升级前的版本不一致，无法确认回滚")
             }
             return .rolledBack(detail: "已恢复原固件 \(status.firmwareVersion)")
@@ -326,9 +509,25 @@ public enum BoardOtaVerifier {
         if status.otaState == .PENDING_VERIFY || last.result == .pending {
             return .stillStarting("正在等待新固件完成自检")
         }
-        if last.result == .failed, let running = status.runningBuildId, running == metadata.beforeBuildId {
-            return .pendingVerification("设备报告本次升级失败，当前仍运行原固件；不会自动重试，请人工核实设备版本后清除本机记录。")
+
+        if last.result == .failed {
+            // A failed ordinary OTA is recoverable only with a complete, same-round proof. In particular,
+            // an absent/changed generation, first-install record, UNKNOWN state, or same target build stays frozen.
+            guard metadata.firstInstall == false, !metadata.attemptId.isEmpty,
+                  metadata.targetProject == "gwmkey_c3",
+                  let generation = metadata.previousGeneration, generation > 0,
+                  status.initialized, status.initGeneration == generation,
+                  status.runningProject == metadata.targetProject,
+                  status.runningBuildId == beforeBuild,
+                  beforeBuild != metadata.targetBuildId,
+                  status.otaState == .VALID,
+                  status.storageState == .ok,
+                  status.maintenance == .normal else {
+                return .pendingVerification("设备报告本次升级失败，但缺少同板、代次、原构建或运行状态的完整证据；暂不解除核对。")
+            }
+            return .failed(detail: "本次升级失败，仍运行原固件")
         }
+
         // Includes result == failed with unknown running build, otaState == UNKNOWN, missing fields: never claim success or rollback.
         return .pendingVerification("暂时无法确认升级或回滚结果")
     }
@@ -337,6 +536,7 @@ public enum BoardOtaVerifier {
         switch result {
         case .confirmed(let version): return .done(version)
         case .rolledBack(let detail): return .rolledBack(detail)
+        case .failed(let detail): return .failed(detail)
         case .stillStarting(let detail): return .pendingVerification(detail)
         case .pendingVerification(let detail): return .pendingVerification(detail)
         case .manualVerification(let detail): return .manualVerification(detail)

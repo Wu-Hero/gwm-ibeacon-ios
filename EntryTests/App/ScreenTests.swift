@@ -552,16 +552,15 @@ final class ScreenTests: XCTestCase {
         )
         let phoneA = BoardBoundDevice(
             id: "phone-aaaa1111", label: "本机 iPhone", lastSeenMs: 1000, connected: true,
-            enabled: true, allowUnlock: true, allowLock: true, permissionsKnown: true
+            enabled: true, autoEnabled: true, deviceRev: 2, permissionsKnown: true
         )
         let phoneB = BoardBoundDevice(
             id: "phone-bbbb2222", label: "家人备用手机", lastSeenMs: 900, connected: false,
-            enabled: true, allowUnlock: true, allowLock: false,
-            calibrated: true, enterRssi: -60, exitRssi: -68, permissionsKnown: true
+            enabled: true, autoEnabled: false, deviceRev: 1, permissionsKnown: true
         )
         let unknownPermPhone = BoardBoundDevice(
             id: "phone-cccc3333", label: "旧版记录手机", lastSeenMs: 800, connected: false,
-            enabled: false, allowUnlock: false, allowLock: false, permissionsKnown: false
+            enabled: false, autoEnabled: false, deviceRev: 1, permissionsKnown: false
         )
         let flowOK = BoardFlowStatus(
             todayBytes: 512_000, windowBytes: 8_400_000, softBytes: 60 * 1024 * 1024,
@@ -572,22 +571,25 @@ final class ScreenTests: XCTestCase {
             BoardStatus(
                 firmwareVersion: "4.1.0", uptimeMs: 3_723_000, hidMode: 1, slotDeviceId: "phone-aaaa1111",
                 blockedCount: 0, cloudProvisioned: provisioned, accessTokenDays: 6, securityTokenDays: 24,
-                flow: flowOK, lastEvent: "unlock · accepted", lastCommand: "lock · ok",
-                caps: 2, boardId: "BOARD-EC3-001", bootId: "boot-screen-7", maintenance: .normal, storageState: .ok,
+                flow: flowOK, lastEvent: nil, lastCommand: "lockSent",
+                caps: 3, boardId: "BOARD-EC3-001", bootId: "boot-screen-7", maintenance: .normal, storageState: .ok,
                 configRev: 12, effectiveRev: 12, cloudRev: 9,
-                effectiveThresholds: BoardThresholds(enterRssi: -65, exitRssi: -71), thresholdSource: .global,
                 activeHidMode: 1, pendingRestart: false,
                 lastCommit: provisioned ? BoardLastCommit(batchId: "2F6C9A10-1111-4A22-9A11-1234567890AB", result: .committed, rev: 9) : nil,
                 vehicleHint: provisioned ? "1234" : nil, targetMatch: provisioned ? match : .unknown,
                 controlReady: provisioned && match == .match,
                 runningProject: "gwmkey_c3", runningBuildId: String(repeating: "b", count: 64),
-                otaState: .VALID, lastOta: nil, pairRemainingMs: 0, calRemainingMs: 0, logSeq: 148
+                otaState: .VALID, lastOta: nil, pairRemainingMs: 0, logSeq: 148,
+                savedConfig: BoardConfig(), effectiveConfig: BoardConfig(), currentDevice: phoneA,
+                initGeneration: 1, initComplete: true, trialState: .active, trialStartedAtMs: now - 86_400_000,
+                pdpOnline: true, lastAction: .lockSent
             )
         }
 
+        @MainActor
         func makeBoardController(
             phase: BoardKeyController.Phase, status: BoardStatus?, serviceAttached: Bool,
-            config: BoardConfig? = BoardConfig.recommended, devices: [BoardBoundDevice] = []
+            devices: [BoardBoundDevice] = []
         ) -> BoardKeyController {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("bk-screen-\(UUID().uuidString)", isDirectory: true)
@@ -597,28 +599,25 @@ final class ScreenTests: XCTestCase {
             addTeardownBlock { try? FileManager.default.removeItem(at: root) }
             let link = SimulatedBoardLink()
             let controller = BoardKeyController(
-                layout: layout, makeLink: { link },
+                layout: layout, makeLink: { link }, clock: { now },
                 externalIdentity: ProjectionIdentity(
                     vin: "VIN12345678901234", ssoId: "sso-screen-1", identityEpoch: "boardkey-screen-epoch"
                 ),
                 controlCredential: "fixture-control-credential"
             )
             controller.phase = phase
+            if let status {
+                controller.record = BoardKeyRecord(adminKeyHex: String(repeating: "a", count: 64), updatedAtMs: now, boardId: status.boardId)
+                controller.record?.phoneId = status.slotDeviceId
+            }
             if serviceAttached {
                 controller.service = BoardKeyService(link: link)
             }
-            if let status {
-                controller.applyStatusSnapshot(status)
-            }
-            controller.status = status
-            if let config {
-                controller.savedConfig = config
-                controller.applySavedConfigToDraft(config)
-            }
-            controller.devices = devices
             controller.sessionContext = BoardSessionContext.make(
                 session: session, controlCredential: "fixture-control-credential"
             )
+            if let status { controller.applyStatusSnapshot(status) }
+            controller.devices = devices
             return controller
         }
 
@@ -626,29 +625,38 @@ final class ScreenTests: XCTestCase {
         let unconnectedCtrl = makeBoardController(phase: .idle, status: nil, serviceAttached: false)
         try await capture(
             NavigationStack { BoardKeySettingsView(controller: unconnectedCtrl) },
-            "boardkey-unconnected", height: 1220
+            "boardkey-unconnected"
         )
+        let firstBinding = makeBoardController(phase: .needsBinding, status: nil, serviceAttached: true)
+        try await capture(NavigationStack { BoardKeyCloudView(controller: firstBinding) }, "boardkey-binding")
 
         // 2. boardkey-ready
         let readyCtrl = makeBoardController(
             phase: .ready, status: modernStatus(), serviceAttached: true, devices: [phoneA, phoneB]
         )
-        readyCtrl.notice = "设备上的车辆与当前选择一致。"
+        XCTAssertTrue(readyCtrl.canEditBoard)
+        XCTAssertFalse(readyCtrl.canSelectDistance(.far, for: .unlock))
+        XCTAssertFalse(readyCtrl.canSelectDistance(.near, for: .lock))
+        XCTAssertTrue(readyCtrl.canSelectDistance(.standard, for: .lock))
         try await capture(
             NavigationStack { BoardKeySettingsView(controller: readyCtrl) },
-            "boardkey-ready", height: 1280
+            "boardkey-ready"
         )
 
-        // 3. boardkey-failed (connection failed with retained snapshot banner & single-slot hint)
+        // Only a matching, timestamped snapshot may be shown after connection failure.
         let failedCtrl = makeBoardController(
             phase: .failed("连接超时"),
             status: modernStatus(), serviceAttached: false, devices: [phoneA]
         )
-        failedCtrl.lastSnapshotAtMs = now - 45_000
-        failedCtrl.errorMessage = "请靠近车载板，并确认其他手机已在系统蓝牙中断开。"
+        failedCtrl.record?.phoneId = phoneA.id
+        failedCtrl.record?.snapshot = BoardHomeSnapshot(status: modernStatus(), receivedAtMs: now - 45_000)
+        failedCtrl.status = nil
+        failedCtrl.errorMessage = "请靠近车载板，确认蓝牙已开启后重试。"
+        XCTAssertEqual(failedCtrl.offlineSnapshot?.receivedAtMs, now - 45_000)
+        XCTAssertFalse(failedCtrl.canSelectDistance(.near, for: .unlock))
         try await capture(
             NavigationStack { BoardKeySettingsView(controller: failedCtrl) },
-            "boardkey-failed", height: 1340
+            "boardkey-failed"
         )
 
         // 4. boardkey-legacy (caps < 2: read-only + migration boundary guide)
@@ -658,54 +666,56 @@ final class ScreenTests: XCTestCase {
             flow: BoardFlowStatus(todayBytes: 10_000, windowBytes: 300_000, softBytes: 60 * 1024 * 1024, hardBytes: 80 * 1024 * 1024, tripped: false),
             lastEvent: nil, lastCommand: nil, caps: 1
         )
-        var legacyConfig = BoardConfig.recommended
-        legacyConfig.unlockWindowMax = 6
-        let legacyCtrl = makeBoardController(
-            phase: .ready, status: legacyStatus, serviceAttached: true,
-            config: legacyConfig, devices: [phoneA]
-        )
+        let legacyCtrl = makeBoardController(phase: .ready, status: legacyStatus, serviceAttached: true)
         try await capture(
             NavigationStack { BoardKeySettingsView(controller: legacyCtrl) },
-            "boardkey-legacy", height: 1420
+            "boardkey-legacy"
         )
 
-        // 5. boardkey-pairing (phones page with BOOT guides, remainingMs countdown, unknown permissions)
+        // Management and phone handover, including unknown permissions.
+        // A root capture tears down its session. Do not reuse that controller in later fixtures.
+        let management = makeBoardController(phase: .ready, status: modernStatus(), serviceAttached: true)
+        try await capture(NavigationStack { BoardKeyManagementView(controller: management) }, "boardkey-management")
         let pairCtrl = makeBoardController(
             phase: .ready, status: modernStatus(), serviceAttached: true,
             devices: [phoneA, phoneB, unknownPermPhone]
         )
-        pairCtrl.pairExpiresAtMs = now + 95_000
-        pairCtrl.pairWindowNote = "请在新手机的系统蓝牙中配对。"
         try await capture(
             NavigationStack { BoardKeyPhonesView(controller: pairCtrl) },
             "boardkey-pairing", height: 1620
         )
+        pairCtrl.pairHandoverStage = .windowOpen(deadlineMs: now + 95_000)
+        pairCtrl.pairWindowNote = BoardKeyCopy.handover
+        pairCtrl.handleLinkDropped()
+        XCTAssertTrue(pairCtrl.pairWindowTrackingActive)
+        XCTAssertFalse(pairCtrl.connected)
+        try await capture(NavigationStack { BoardKeyPhonesView(controller: pairCtrl) }, "boardkey-handover", height: 940)
 
-        // 6. boardkey-calibration (distance/calibration page with explicit confirmed target & medians)
-        let calStatus = modernStatus()
-        var calStatusCopy = calStatus
-        calStatusCopy.maintenance = .calibration
-        calStatusCopy.calRemainingMs = 96_000
-        calStatusCopy.thresholdSource = .calibrated
-        let calCtrl = makeBoardController(
-            phase: .ready, status: calStatusCopy, serviceAttached: true, devices: [phoneA, phoneB]
-        )
-        calCtrl.calibrationDeviceId = phoneA.id
-        calCtrl.calibrationTargetConfirmed = true
-        calCtrl.calModeActive = true
-        calCtrl.calDeadlineMs = now + 96_000
-        calCtrl.calStepMedians = [-58, -67, -78, -72]
-        calCtrl.calSuggestedEnter = -63
-        calCtrl.calSuggestedExit = -73
-        calCtrl.calLiveRssi = -58
-        calCtrl.calPocketNotice = BoardCalibrationMath.pocketNotice(pocket: -72, m1: -58)
-        calCtrl.calNotice = "1 米 手持/桌面：-58 dBm。可继续采样或保存标定结果。"
+        var offStatus = modernStatus()
+        offStatus.currentDevice?.autoEnabled = false
+        let disabledAuto = makeBoardController(phase: .ready, status: offStatus, serviceAttached: true)
+        XCTAssertFalse(disabledAuto.canSelectDistance(.far, for: .unlock))
+        XCTAssertFalse(disabledAuto.canSelectDistance(.near, for: .lock))
+        try await capture(NavigationStack { BoardKeySettingsView(controller: disabledAuto) }, "boardkey-disabled-options")
+        offStatus.savedConfig = BoardConfig(unlockDistance: .near, lockDistance: .far)
+        offStatus.effectiveConfig = offStatus.savedConfig
+        let offCtrl = makeBoardController(phase: .ready, status: offStatus, serviceAttached: true)
         try await capture(
-            NavigationStack { BoardKeyDistanceView(controller: calCtrl) },
-            "boardkey-calibration", height: 1980
+            NavigationStack { BoardKeySettingsView(controller: offCtrl) },
+            "boardkey-distance", height: 1100
+        )
+        var waitingStatus = offStatus
+        waitingStatus.effectiveRev = 11
+        waitingStatus.effectiveConfig = BoardConfig()
+        let waitingCtrl = makeBoardController(phase: .ready, status: waitingStatus, serviceAttached: true)
+        XCTAssertTrue(waitingCtrl.distancePendingActivation)
+        XCTAssertFalse(waitingCtrl.canSelectDistance(.standard, for: .lock))
+        try await capture(
+            NavigationStack { BoardKeySettingsView(controller: waitingCtrl) },
+            "boardkey-applying", height: 1100
         )
 
-        // 7. boardkey-cloud (mismatch target warning, same-tail hint caveat, tripped flow & ackTrip honesty)
+        // Vehicle mismatch despite a matching hint; an unresolved write offers reads only.
         var cloudStatus = modernStatus(provisioned: true, match: .mismatch)
         cloudStatus.vehicleHint = "1234"
         cloudStatus.flow = BoardFlowStatus(
@@ -718,31 +728,71 @@ final class ScreenTests: XCTestCase {
         cloudCtrl.errorMessage = BoardCloudWriteOutcome.targetMismatch("设备上的车辆与当前选择不一致。").summaryText
         try await capture(
             NavigationStack { BoardKeyCloudView(controller: cloudCtrl) },
-            "boardkey-cloud", height: 1780
+            "boardkey-cloud", height: 1090
         )
 
-        // 8. boardkey-diagnostics (self-check items, field 3-step partial progress, ring logs & aliases)
+        let pending = makeBoardController(phase: .ready, status: modernStatus(), serviceAttached: true)
+        pending.record?.pendingCloudOp = BoardPendingCloudOp(
+            batchId: UUID().uuidString, baseRev: 9, kind: .commit, boardId: "BOARD-EC3-001",
+            targetDigest: String(repeating: "e", count: 64), previousProvisioned: true,
+            commitSent: true, createdAtMs: now
+        )
+        XCTAssertFalse(pending.canProvisionCloud)
+        XCTAssertFalse(pending.canClearCloud)
+        try await capture(NavigationStack { BoardKeyCloudView(controller: pending) }, "boardkey-cloud-pending")
+
+        @MainActor
+        func captureNetwork(_ status: BoardStatus, _ name: String) async throws {
+            let network = makeBoardController(phase: .ready, status: status, serviceAttached: true)
+            let link = try XCTUnwrap(network.service?.link as? SimulatedBoardLink)
+            link.setProvisionedState(vin: "VIN12345678901234", account: "sso-screen-1", cloudRev: status.cloudRev)
+            link.updateStatus { fields in
+                fields["boardId"] = status.boardId
+                fields["bootId"] = status.bootId
+                fields["pdpOnline"] = status.pdpOnline
+                fields["trialState"] = status.trialState?.rawValue
+                fields["trialStartedAtMs"] = status.trialStartedAtMs
+                fields["trialWaitingForTime"] = status.trialWaitingForTime
+                fields["flow"] = status.flow.map { flow -> [String: Any] in
+                    ["windowTotal": flow.windowBytes, "soft": flow.softBytes, "hard": flow.hardBytes,
+                     "tripped": flow.tripped, "sinceAck": flow.sinceAckBytes ?? 0, "softExceeded": flow.softExceeded]
+                }
+            }
+            try await capture(NavigationStack { BoardKeyNetworkView(controller: network) }, name, height: 1120)
+        }
+        try await captureNetwork(modernStatus(), "boardkey-trial")
+        var networkStatus = modernStatus()
+        networkStatus.pdpOnline = false
+        try await captureNetwork(networkStatus, "boardkey-trial-offline")
+        let offline = makeBoardController(phase: .ready, status: networkStatus, serviceAttached: true)
+        XCTAssertFalse(offline.autoControlAllowed)
+        XCTAssertEqual(offline.currentPhone?.autoEnabled, true)
+        try await capture(NavigationStack { BoardKeySettingsView(controller: offline) }, "boardkey-network-paused")
+        networkStatus.trialWaitingForTime = true
+        try await captureNetwork(networkStatus, "boardkey-trial-waiting-time")
+        let waitingTime = makeBoardController(phase: .ready, status: networkStatus, serviceAttached: true)
+        XCTAssertFalse(waitingTime.autoControlAllowed)
+        XCTAssertTrue(waitingTime.autoControlSummary.contains("等待同步时间"))
+        XCTAssertFalse(waitingTime.autoControlSummary.contains("检查网络"))
+        XCTAssertTrue(waitingTime.networkStatusSummary.contains("等待同步时间"))
+        networkStatus.trialWaitingForTime = false
+        networkStatus.trialState = .ended
+        try await captureNetwork(networkStatus, "boardkey-trial-ended")
+        networkStatus.trialState = .unverified
+        networkStatus.trialStartedAtMs = 0
+        try await captureNetwork(networkStatus, "boardkey-trial-start")
+        networkStatus.flow = cloudStatus.flow
+        try await captureNetwork(networkStatus, "boardkey-quota")
+        networkStatus.trialState = nil
+        networkStatus.trialStartedAtMs = nil
+        networkStatus.pdpOnline = nil
+        networkStatus.flow = nil
+        XCTAssertFalse(networkStatus.hasCompletePolicy)
+        try await captureNetwork(networkStatus, "boardkey-trial-unknown")
+
+        // 8. Diagnostic logs and aliases.
         let diagCtrl = makeBoardController(
             phase: .ready, status: modernStatus(), serviceAttached: true, devices: [phoneA, phoneB]
-        )
-        var fv = BoardFieldVerification(
-            boardId: "BOARD-EC3-001", bootId: "boot-screen-7", targetDeviceId: phoneA.id,
-            startSeqExclusive: 100, startedAtPhoneMs: now - 60_000
-        )
-        fv.step1Seq = 104
-        fv.step2Seq = 117
-        fv.lastSeenSeq = 117
-        diagCtrl.fieldVerify = fv
-        diagCtrl.fieldTargetDeviceId = phoneA.id
-        diagCtrl.fieldVerifyNotice = fv.progressText
-        diagCtrl.selfCheckReport = BoardSelfCheckReport(
-            items: [
-                BoardSelfCheckItem(id: 0, code: "btAuth", title: "蓝牙连接", level: .pass, detail: "已连接并验证设备"),
-                BoardSelfCheckItem(id: 2, code: "target", title: "凭据与目标核对", level: .pass, detail: "设备上的账号和车辆与 App 一致"),
-                BoardSelfCheckItem(id: 6, code: "modem", title: "4G 网络", level: .warn, detail: "ML307 模组在位 · SIM 就绪 · 漫游驻网"),
-                BoardSelfCheckItem(id: 5, code: "flow", title: "4G 流量限额（估算）", level: .fail, detail: "已达上限，需手动解除限制。"),
-            ],
-            registrationCode: "roaming", simReady: true
         )
         diagCtrl.logPager.applyFirst(BoardLogPage(
             items: [
@@ -757,6 +807,11 @@ final class ScreenTests: XCTestCase {
             NavigationStack { BoardKeyDiagnosticsView(controller: diagCtrl) },
             "boardkey-diagnostics", height: 1900
         )
+        diagCtrl.rssiSamples = [-76, -74, -68, -63, -60].enumerated().map { index, med in
+            BoardRssiSample(atMs: now - Int64(4 - index) * 1000, med: med, simulated: true)
+        }
+        diagCtrl.rssiCurveState = .stopped
+        try await capture(NavigationStack { BoardKeyRssiCurveView(controller: diagCtrl) }, "boardkey-curve")
 
         // 9. boardkey-upgrade (firmware descriptor summary + honest pendingVerification stage, not fake done)
         let upgradeCtrl = makeBoardController(
@@ -772,28 +827,70 @@ final class ScreenTests: XCTestCase {
             sentBytes: 468_000, totalBytes: 468_000
         )
         upgradeCtrl.otaNotice = "请稍后点“核对升级结果”，无需重新上传。"
+        upgradeCtrl.record?.pendingOta = BoardPendingOta(
+            attemptId: UUID().uuidString, boardId: "BOARD-EC3-001", preBootId: "boot-screen-7",
+            beforeBuildId: upgradeCtrl.status?.runningBuildId, targetBuildId: elfHex, targetProject: "gwmkey_c3",
+            targetVersion: "4.2.0-rc1", otaEndSent: true, createdAtMs: now, firstInstall: false
+        )
+        XCTAssertFalse(upgradeCtrl.canUpgradeNow)
         try await capture(
             NavigationStack { BoardKeyUpgradeView(controller: upgradeCtrl) },
             "boardkey-upgrade", height: 1720
         )
+        var old = modernStatus()
+        old.caps = 2
+        old.currentDevice = nil
+        old.savedConfig = nil
+        old.effectiveConfig = nil
+        let migration = makeBoardController(phase: .ready, status: old, serviceAttached: true)
+        migration.firmwareImage = upgradeCtrl.firmwareImage
+        XCTAssertTrue(migration.canUpgradeNow)
+        XCTAssertFalse(migration.canEditBoard)
+        try await capture(NavigationStack { BoardKeyUpgradeView(controller: migration) }, "boardkey-caps2", height: 1440)
+        migration.record?.pendingOta = BoardPendingOta(
+            attemptId: UUID().uuidString, boardId: "BOARD-EC3-001", preBootId: "boot-screen-7",
+            beforeBuildId: old.runningBuildId, targetBuildId: elfHex, targetProject: "gwmkey_c3",
+            targetVersion: "4.2.0-rc1", otaEndSent: true, createdAtMs: now, firstInstall: true
+        )
+        migration.phase = .needsBinding
+        migration.status = nil
+        try await capture(NavigationStack { BoardKeyCloudView(controller: migration) }, "boardkey-rebind", height: 1400)
+        XCTAssertTrue(migration.requiresRePairing)
+        let reset = makeBoardController(phase: .idle, status: modernStatus(), serviceAttached: false)
+        reset.status = nil
+        reset.record?.pendingFactoryReset = true
+        try await capture(NavigationStack { BoardKeyUpgradeView(controller: reset) }, "boardkey-reset-pending")
+
+        let uncertain = makeBoardController(phase: .ready, status: modernStatus(), serviceAttached: true)
+        uncertain.record?.pendingPolicy = BoardPendingPolicy(scope: .distance, before: modernStatus(),
+                                                             deviceId: nil, revision: 12)
+        XCTAssertFalse(uncertain.canEditBoard)
+        try await capture(NavigationStack { BoardKeySettingsView(controller: uncertain) }, "boardkey-unverified", height: 950)
+        var unknownPhone = modernStatus()
+        unknownPhone.currentDevice?.permissionsKnown = false
+        unknownPhone.lastAction = .unknown
+        let unknown = makeBoardController(phase: .ready, status: unknownPhone, serviceAttached: true)
+        XCTAssertNil(unknown.currentPhone)
+        XCTAssertFalse(unknown.canEditBoard)
+        try await capture(NavigationStack { BoardKeySettingsView(controller: unknown) }, "boardkey-phone-unknown")
 
         // 10. boardkey-small-large (320pt narrow width + xxLarge dynamic type)
         let smallLargeCtrl = makeBoardController(
             phase: .ready, status: modernStatus(provisioned: true, match: .mismatch),
             serviceAttached: true, devices: [phoneA]
         )
-        smallLargeCtrl.errorMessage = "车辆目标未核对一致（mismatch），请先核对目标车辆，勿依赖自动解闭锁；尾号仅作提示。"
+        smallLargeCtrl.errorMessage = "车辆目标未核对一致，请先核对车辆，尾号仅作提示。"
         try await capture(
             NavigationStack { BoardKeySettingsView(controller: smallLargeCtrl) }
                 .dynamicTypeSize(.xxLarge),
             "boardkey-small-large", width: 320, height: 1960
         )
 
-        // 11. boardkey-dark (dark mode home with connection, target match and maintenance info)
+        // 11. Dark appearance with read-only maintenance state.
         let darkCtrl = makeBoardController(
             phase: .ready, status: modernStatus(), serviceAttached: true, devices: [phoneA, phoneB]
         )
-        darkCtrl.notice = "已核对写入当前会话凭据，重连后只读核对一致。"
+        darkCtrl.status?.maintenance = .ota
         try await capture(
             NavigationStack { BoardKeySettingsView(controller: darkCtrl) },
             "boardkey-dark", height: 1280, dark: true

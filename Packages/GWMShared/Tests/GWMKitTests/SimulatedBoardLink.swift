@@ -42,16 +42,22 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
     let maxWriteLength: Int
     let boardId = "BOARD-SIM-0001"
     var statusFields: [String: Any] = [:]
-    var configFields: [String: Any]
-    var devicesList: [[String: Any]] = []
+    private static let configKeys: Set<String> = ["unlockDistance", "lockDistance", "configRev"]
+    var configFields: [String: Any] {
+        get { statusFields.filter { Self.configKeys.contains($0.key) } }
+        set { for key in Self.configKeys { statusFields[key] = newValue[key] } }
+    }
+    var devicesList: [[String: Any]] = [] {
+        didSet { syncCurrentDevice() }
+    }
     var logItems: [[String: Any]] = []
-    var modemResult = "AT+CGMM => ML307C\r\n+CPIN: READY\r\n+CEREG: 1"
-    var renewData: [String: Any] = ["ok": true, "accessOk": true, "securityOk": true]
 
     private(set) var commands: [String] = []
     private(set) var parsedParams: [[String: Any]] = []
     private(set) var adminKeys: [String] = []
     private(set) var closedCount = 0
+    private var disconnectConfirmed = true
+    func setDisconnectConfirmed(_ value: Bool) { lock.withLock { disconnectConfirmed = value } }
     private(set) var commitAppliedCount = 0
     private(set) var cloudFrameCount = 0
     private(set) var lastOtaFrames: [Data] = []
@@ -59,17 +65,19 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
     var nonceHex = "000102030405060708090a0b0c0d0e0f"
     var forceRejectAuth = false
     var rawOverrides: [String: String] = [:]
+    private var replyData: [String: Any] = [:]
     var commandError: [String: (String, String)] = [:]
     var frameAckMode: FrameAckMode = .normal
     var dropCommitReceipt = false
     var dropClearReceipt = false
     var statusFailuresBeforeSuccess = 0
+    private var rosterIncomplete = false
+    func setRosterIncomplete(_ value: Bool) { lock.withLock { rosterIncomplete = value } }
     var configSetOmitsData = false
     var pairRemainingMs = 90_000
     var pairExpiresAtMs: Int64 = 1_700_000_090_000
     var ackTripLeavesTripped = false
-    var calFallback: [String: Any] = ["active": true, "rssi": -62, "remainingMs": 90_000]
-    var factoryResetMode: String = "ok" // ok | partial | explicitError | dropReply | keepOldKey
+    var factoryResetMode: String = "ok" // ok | partial | storageFailure | busy | invalid | unsupported | dropBeforeBoard | dropReply | keepOldKey
     var otaBeginMaxChunk = 180
     var otaEndMode: String = "ok" // ok | reject | dropTransport
     var legacyLogsOnly = false
@@ -91,26 +99,24 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
 
     init(maxWriteLength: Int = 244) {
         self.maxWriteLength = maxWriteLength
-        self.configFields = [
-            "enterRssi": -65, "exitRssi": -71, "enterHoldS": 3, "exitHoldS": 5,
-            "coolDownS": 30, "unlockWindowMax": 4, "hidMode": 1,
-            "flowSoft": 60 * 1024 * 1024, "flowHard": 80 * 1024 * 1024,
-        ]
         self.statusFields = [
-            "caps": 2, "boardId": boardId, "bootId": "boot-1", "fwVersion": "1.2.3",
+            "caps": 3, "boardId": boardId, "bootId": "boot-1", "fwVersion": "1.2.3",
+            "initGeneration": 1, "initComplete": true, "trialState": "unverified", "trialStartedAtMs": 0,
+            "pdpOnline": false, "trialWaitingForTime": false, "lastAction": "lockSent",
             "uptimeMs": 123_456, "hidMode": 1, "activeHidMode": 1, "pendingRestart": false,
-            "slotDeviceId": "phone-aaaa1111", "blockedDevices": [String](),
+            "blockedDevices": [String](),
             "cloudProvisioned": false,
             "tokens": ["accessDays": 5, "securityDays": 20],
             "maintenance": "normal", "storageState": "ok",
             "configRev": 3, "effectiveRev": 3, "cloudRev": 4,
-            "effectiveThresholds": ["enterRssi": -65, "exitRssi": -71],
-            "thresholdSource": "global", "lastCommit": NSNull(), "vehicleHint": NSNull(),
+            "unlockDistance": "standard", "lockDistance": "standard",
+            "effectiveUnlockDistance": "standard", "effectiveLockDistance": "standard",
+            "lastCommit": NSNull(), "vehicleHint": NSNull(),
             "targetMatch": "unknown", "controlReady": false,
             "runningProject": "gwmkey_c3",
             "runningBuildId": String(repeating: "a", count: 64),
             "otaState": "VALID", "lastOta": NSNull(),
-            "pairRemainingMs": 0, "calRemainingMs": 0, "logSeq": 0,
+            "pairRemainingMs": 0, "logSeq": 0,
             "flow": [
                 "today": 100, "todayTx": 40, "todayRx": 60, "windowTotal": 2_000,
                 "soft": 60 * 1024 * 1024, "hard": 80 * 1024 * 1024,
@@ -120,17 +126,28 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
         self.devicesList = [
             [
                 "id": "phone-aaaa1111", "label": "测试手机A", "connected": true,
-                "blocked": false, "enabled": true, "allowUnlock": true, "allowLock": true,
-                "lastSeenMs": 1000, "calibrated": false,
+                "blocked": false, "enabled": true, "autoEnabled": true, "deviceRev": 1, "lastSeenMs": 1000,
             ],
             [
                 "id": "phone-bbbb2222", "label": "测试手机B", "connected": false,
-                "blocked": false, "enabled": true, "allowUnlock": true, "allowLock": false,
-                "lastSeenMs": 2000, "calibrated": false,
+                "blocked": false, "enabled": true, "autoEnabled": false, "deviceRev": 1, "lastSeenMs": 2000,
             ],
         ]
+        syncCurrentDevice()
         self.provisionedVin = "VIN12345678901234"
         self.provisionedAccount = "sso-user-1"
+    }
+
+    private var supportsPolicy: Bool { BoardJSON.revision(statusFields["caps"]) == 3 }
+
+    private func syncCurrentDevice() {
+        guard let current = devicesList.first(where: { BoardJSON.strictBool($0["connected"]) == true }) else {
+            statusFields["slotDeviceId"] = NSNull()
+            statusFields["currentDevice"] = NSNull()
+            return
+        }
+        statusFields["slotDeviceId"] = current["id"]
+        statusFields["currentDevice"] = current
     }
 
     // Synchronous inspection and fault injection; never hold the lock across suspension.
@@ -141,6 +158,13 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
     func updateConfig(_ change: (inout [String: Any]) -> Void) { lock.withLock { change(&configFields) } }
     func statusSnapshot() -> [String: Any] { lock.withLock { statusFields } }
     func setDevices(_ devices: [[String: Any]]) { lock.withLock { devicesList = devices } }
+    func updateCurrentDevice(_ change: (inout [String: Any]) -> Void) {
+        lock.withLock {
+            guard let slot = BoardJSON.string(statusFields["slotDeviceId"]),
+                  let index = devicesList.firstIndex(where: { BoardJSON.string($0["id"]) == slot }) else { return }
+            change(&devicesList[index])
+        }
+    }
     func setOnWriteFrame(_ hook: (@Sendable (BoardFrameContext) -> Void)?) { lock.withLock { onWriteFrame = hook } }
 
     func setStatus(_ key: String, _ value: Any?) {
@@ -192,11 +216,29 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
         }
     }
     func setPairRemainingMs(_ value: Int) { lock.withLock { pairRemainingMs = value } }
+
+    /// Simulates the board finishing the handover window, optionally after a new phone saved its bond.
+    func finishHandover(addDeviceId: String? = nil, label: String = "新手机") {
+        lock.withLock {
+            pairRemainingMs = 0
+            statusFields["pairRemainingMs"] = 0
+            if BoardJSON.string(statusFields["maintenance"]) == "pair" {
+                statusFields["maintenance"] = "normal"
+            }
+            guard let addDeviceId,
+                  !devicesList.contains(where: { BoardJSON.string($0["id"]) == addDeviceId }) else { return }
+            devicesList.append([
+                "id": addDeviceId, "label": label, "connected": false, "blocked": false,
+                "enabled": true, "autoEnabled": false, "deviceRev": 1, "lastSeenMs": 3000,
+            ])
+        }
+    }
     func setAckTripLeavesTripped(_ value: Bool) { lock.withLock { ackTripLeavesTripped = value } }
     func setLegacyLogsOnly(_ value: Bool) { lock.withLock { legacyLogsOnly = value } }
     func setOtaEndMode(_ value: String) { lock.withLock { otaEndMode = value } }
     func setFactoryResetMode(_ value: String) { lock.withLock { factoryResetMode = value } }
-    func setCalFallback(_ item: [String: Any]) { lock.withLock { calFallback = item } }
+    /// Inject just the payload, preserving the actual request id, command and a successful envelope.
+    func setReplyData(_ cmd: String, _ data: Any?) { lock.withLock { replyData[cmd] = data } }
     func setCommandError(_ cmd: String, code: String?, message: String? = nil) {
         lock.withLock { if let code { commandError[cmd] = (code, message ?? code) } else { commandError[cmd] = nil } }
     }
@@ -227,6 +269,12 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
             return d[key] != nil
         }
     }
+    func paramKeys(_ cmd: String) -> Set<String> {
+        lock.withLock {
+            let params = paramDictUnlocked(forCommand: cmd, occurrence: -1) ?? [:]
+            return Set(params.keys).subtracting(["_cmd"])
+        }
+    }
 
     // MARK: BoardConnection
 
@@ -238,6 +286,11 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
 
     func close() async {
         lock.withLock { closedCount += 1 }
+    }
+
+    func closeForVerification() async -> Bool {
+        await close()
+        return lock.withLock { disconnectConfirmed }
     }
 
     func otaFramesSnapshot() -> [Data] {
@@ -269,6 +322,13 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
 
     private func statusData(params: [String: Any]) -> [String: Any] {
         var d = statusFields
+        if !supportsPolicy {
+            for key in ["unlockDistance", "lockDistance", "effectiveUnlockDistance", "effectiveLockDistance", "currentDevice",
+                        "initGeneration", "initComplete", "installProof", "trialState", "trialStartedAtMs", "pdpOnline",
+                        "trialWaitingForTime", "lastAction"] {
+                d[key] = nil
+            }
+        }
         let cloudProvisioned = BoardJSON.bool(d["cloudProvisioned"]) ?? false
         if !cloudProvisioned {
             d["targetMatch"] = "unknown"
@@ -283,8 +343,103 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
         return d
     }
 
+    private func setDistances(id: Int, params: [String: Any]) -> Data {
+        let cmd = "config.set"
+        guard supportsPolicy else { return errData(id: id, cmd: cmd, code: "unsupported") }
+        guard params.count == 3, let rev = BoardJSON.revision(params["expectedRev"]),
+              let unlock = BoardJSON.string(params["unlockDistance"]).flatMap(BoardDistance.init(rawValue:)),
+              let lock = BoardJSON.string(params["lockDistance"]).flatMap(BoardDistance.init(rawValue:)),
+              unlock <= lock else { return errData(id: id, cmd: cmd, code: "invalid") }
+        guard rev == BoardJSON.revision(statusFields["configRev"]) else {
+            return errData(id: id, cmd: cmd, code: "busy", message: "距离版本已变化，请刷新。")
+        }
+        if configSetOmitsData { return okData(id: id, cmd: cmd, data: [String: Any]()) }
+        configFields = ["unlockDistance": unlock.rawValue, "lockDistance": lock.rawValue, "configRev": rev + 1]
+        statusFields["effectiveRev"] = rev + 1
+        statusFields["effectiveUnlockDistance"] = unlock.rawValue
+        statusFields["effectiveLockDistance"] = lock.rawValue
+        return okData(id: id, cmd: cmd, data: configFields)
+    }
+
+    private func updateDevice(id: Int, params: [String: Any]) -> Data {
+        let cmd = "devices.update"
+        guard supportsPolicy else { return errData(id: id, cmd: cmd, code: "unsupported") }
+        let changes = ["label", "enabled", "autoEnabled"].filter { params[$0] != nil }
+        guard changes.count == 1, let field = changes.first,
+              let target = BoardJSON.string(params["id"]),
+              let index = devicesList.firstIndex(where: { BoardJSON.string($0["id"]) == target }),
+              let device = BoardJSON.device(devicesList[index]), device.permissionsKnown,
+              let rev = BoardJSON.revision(params["expectedDeviceRev"]), rev > 0,
+              let cloudRev = BoardJSON.revision(params["expectedCloudRev"]) else {
+            return errData(id: id, cmd: cmd, code: "invalid")
+        }
+        if field == "label" {
+            guard params.count == 4, let label = BoardJSON.string(params[field]),
+                  BoardDeviceLabel.validationError(for: label) == nil else { return errData(id: id, cmd: cmd, code: "invalid") }
+        } else {
+            guard let on = BoardJSON.strictBool(params[field]), params.count == (on ? 6 : 4) else {
+                return errData(id: id, cmd: cmd, code: "invalid")
+            }
+            if on {
+                guard BoardJSON.strictBool(statusFields["cloudProvisioned"]) == true,
+                      let vin = BoardJSON.string(params["expectedVin"]), !vin.isEmpty, vin == provisionedVin,
+                      let account = BoardJSON.string(params["expectedAccountId"]), !account.isEmpty, account == provisionedAccount else {
+                    return errData(id: id, cmd: cmd, code: "invalid", message: "无法核对车辆和账号。")
+                }
+            }
+        }
+        guard rev == device.deviceRev, cloudRev == BoardJSON.revision(statusFields["cloudRev"]) else {
+            return errData(id: id, cmd: cmd, code: "busy", message: "手机或车辆配置版本已变化，请刷新。")
+        }
+        var entry = devicesList[index]
+        entry[field] = params[field]
+        if field == "enabled" { entry["autoEnabled"] = false }
+        entry["deviceRev"] = rev + 1
+        devicesList[index] = entry
+        return okData(id: id, cmd: cmd, data: entry)
+    }
+
+    private func disableAllPhones() {
+        for i in devicesList.indices {
+            let rev = BoardJSON.revision(devicesList[i]["deviceRev"]) ?? 0
+            devicesList[i]["autoEnabled"] = false
+            devicesList[i]["deviceRev"] = rev + 1
+        }
+    }
+
+    private func resetBusinessState() {
+        forceRejectAuth = true
+        let nextGeneration = supportsPolicy ? (BoardJSON.revision(statusFields["initGeneration"]) ?? 0) + 1 : 1
+        statusFields["caps"] = 3
+        statusFields["bootId"] = UUID().uuidString
+        statusFields["initGeneration"] = nextGeneration
+        statusFields["initComplete"] = true
+        statusFields["maintenance"] = "normal"
+        statusFields["lastOta"] = nil
+        statusFields["installProof"] = nil
+        statusFields["cloudProvisioned"] = false
+        statusFields["controlReady"] = false
+        statusFields["trialState"] = "unverified"
+        statusFields["trialWaitingForTime"] = false
+        statusFields["trialStartedAtMs"] = 0
+        statusFields["pdpOnline"] = false
+        for field in ["unlockDistance", "lockDistance", "effectiveUnlockDistance", "effectiveLockDistance"] {
+            statusFields[field] = "standard"
+        }
+        // Model the newly paired slot, not the original bond.
+        devicesList = [["id": "new-phone", "label": "新手机", "connected": true, "blocked": false,
+                        "enabled": true, "autoEnabled": false, "deviceRev": 1]]
+    }
+
+    private var afterStatus: (@Sendable () async -> Void)?
+    func setAfterStatus(_ hook: (@Sendable () async -> Void)?) {
+        lock.withLock { afterStatus = hook }
+    }
+
     func perform(_ command: BoardCommand) async throws -> BoardReplyEnvelope {
-        try BoardReplyEnvelope(lock.withLock { try buildReply(command.bytes) })
+        let reply = try BoardReplyEnvelope(lock.withLock { try buildReply(command.bytes) })
+        if command.name == "status.get", let hook = lock.withLock({ afterStatus }) { await hook() }
+        return reply
     }
 
     private func buildReply(_ requestJSON: Data) throws -> Data {
@@ -299,13 +454,16 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
         parsedParams.append(tracked)
         commands.append(cmd)
 
+        guard BoardJSON.revision(obj["version"]) == 1 else { return errData(id: id, cmd: cmd, code: "invalid") }
         if let raw = rawOverrides[cmd] { return Data(raw.utf8) }
         if let (code, message) = commandError[cmd] { return errData(id: id, cmd: cmd, code: code, message: message) }
+        if let data = replyData[cmd] { return okData(id: id, cmd: cmd, data: data) }
 
         switch cmd {
         case "setAdminKey":
             guard let key = BoardJSON.string(params["key"]) else { return errData(id: id, cmd: cmd, code: "invalid") }
             adminKeys.append(key)
+            forceRejectAuth = false
             return okData(id: id, cmd: cmd, data: [String: Any]())
         case "hello":
             return okData(id: id, cmd: cmd, data: ["nonce": nonceHex])
@@ -319,46 +477,45 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
             }
             return okData(id: id, cmd: cmd, data: statusData(params: params))
         case "config.get":
+            guard supportsPolicy else { return errData(id: id, cmd: cmd, code: "unsupported") }
             return okData(id: id, cmd: cmd, data: configFields)
         case "config.set":
-            if configSetOmitsData { return okData(id: id, cmd: cmd, data: [String: Any]()) }
-            for key in ["enterRssi", "exitRssi", "enterHoldS", "exitHoldS", "coolDownS", "unlockWindowMax", "hidMode"] {
-                if let v = BoardJSON.int(params[key]) { configFields[key] = v }
+            return setDistances(id: id, params: params)
+        case "pair.add":
+            guard supportsPolicy, params.isEmpty,
+                  BoardJSON.string(statusFields["maintenance"]) == "normal" else {
+                return errData(id: id, cmd: cmd, code: "busy", message: "交接不可用")
             }
-            if let soft = BoardJSON.int(params["flowSoft"]) { configFields["flowSoft"] = soft }
-            if let hard = BoardJSON.int(params["flowHard"]) { configFields["flowHard"] = hard }
-            let rev = (BoardJSON.int(statusFields["configRev"]) ?? 0) + 1
-            statusFields["configRev"] = rev
-            statusFields["effectiveRev"] = rev
-            statusFields["effectiveThresholds"] = ["enterRssi": configFields["enterRssi"]!, "exitRssi": configFields["exitRssi"]!]
-            return okData(id: id, cmd: cmd, data: configFields)
-        case "pair.open":
             let remain = pairRemainingMs
+            statusFields["maintenance"] = "pair"
             statusFields["pairRemainingMs"] = remain
             return okData(id: id, cmd: cmd, data: ["remainingMs": remain, "expiresAtMs": pairExpiresAtMs])
         case "pair.stop":
+            guard supportsPolicy else { return errData(id: id, cmd: cmd, code: "unsupported") }
             pairRemainingMs = 0
             statusFields["pairRemainingMs"] = 0
+            if BoardJSON.string(statusFields["maintenance"]) == "pair" {
+                statusFields["maintenance"] = "normal"
+            }
             return okData(id: id, cmd: cmd, data: [String: Any]())
         case "devices.list":
-            return okData(id: id, cmd: cmd, data: ["items": devicesList])
+            let list = supportsPolicy ? devicesList : devicesList.map { row in
+                row.filter { $0.key != "autoEnabled" && $0.key != "deviceRev" }
+            }
+            return okData(id: id, cmd: cmd, data: ["items": list, "hasMore": rosterIncomplete])
         case "devices.update":
-            guard let targetID = BoardJSON.string(params["id"]),
-                  let index = devicesList.firstIndex(where: { ($0["id"] as? String) == targetID }) else {
-                return errData(id: id, cmd: cmd, code: "invalid", message: "unknown device")
-            }
-            var entry = devicesList[index]
-            for key in ["label", "enabled", "allowUnlock", "allowLock"] where params[key] != nil {
-                entry[key] = params[key]
-            }
-            devicesList[index] = entry
-            return okData(id: id, cmd: cmd, data: entry)
+            return updateDevice(id: id, params: params)
         case "devices.kick":
             return okData(id: id, cmd: cmd, data: [String: Any]())
         case "devices.forget":
-            if let targetID = BoardJSON.string(params["id"]) {
-                devicesList.removeAll { ($0["id"] as? String) == targetID }
+            guard supportsPolicy, params.count == 3, let target = BoardJSON.string(params["id"]),
+                  let index = devicesList.firstIndex(where: { BoardJSON.string($0["id"]) == target }),
+                  let revision = BoardJSON.revision(params["expectedDeviceRev"]), revision > 0,
+                  revision == BoardJSON.revision(devicesList[index]["deviceRev"]),
+                  BoardJSON.revision(params["expectedCloudRev"]) == BoardJSON.revision(statusFields["cloudRev"]) else {
+                return errData(id: id, cmd: cmd, code: "busy")
             }
+            devicesList.remove(at: index)
             return okData(id: id, cmd: cmd, data: [String: Any]())
         case "cloud.begin":
             guard let batch = BoardJSON.string(params["batchId"]), UUID(uuidString: batch) != nil else {
@@ -403,6 +560,9 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
                 }
                 if let text = String(data: data, encoding: .utf8) { merged[name] = text }
             }
+            if BoardJSON.bool(statusFields["cloudProvisioned"]) != true || merged["vin"] != provisionedVin || merged["ssoId"] != provisionedAccount {
+                disableAllPhones()
+            }
             if let vin = merged["vin"] { provisionedVin = vin }
             if let account = merged["ssoId"] { provisionedAccount = account }
             statusFields["cloudProvisioned"] = true
@@ -421,6 +581,7 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
         case "cloud.clear":
             let batch = BoardJSON.string(params["batchId"]) ?? UUID().uuidString
             let baseRev = BoardJSON.int(params["baseRev"]) ?? (BoardJSON.int(statusFields["cloudRev"]) ?? 0)
+            disableAllPhones()
             provisionedVin = ""
             provisionedAccount = ""
             statusFields["cloudProvisioned"] = false
@@ -433,8 +594,29 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
                 throw BoardKeyError(code: .transport, message: "模拟 cloud.clear 回执丢失")
             }
             return okData(id: id, cmd: cmd, data: ["cleared": true, "batchId": batch, "rev": newRev])
-        case "cloud.renewNow":
-            return okData(id: id, cmd: cmd, data: renewData)
+        case "trial.start":
+            guard supportsPolicy, params.count == 2, BoardJSON.strictBool(params["confirmed"]) == true,
+                  let start = BoardJSON.revision(params["startedAtMs"]), start > 0,
+                  BoardJSON.string(statusFields["trialState"]) == "unverified" else {
+                return errData(id: id, cmd: cmd, code: "invalid")
+            }
+            statusFields["trialState"] = "active"
+            statusFields["trialStartedAtMs"] = start
+            return okData(id: id, cmd: cmd, data: [String: Any]())
+        case "trial.end":
+            guard supportsPolicy, params.isEmpty, BoardJSON.string(statusFields["trialState"]) == "active" else {
+                return errData(id: id, cmd: cmd, code: "invalid")
+            }
+            statusFields["trialState"] = "ended"
+            statusFields["pdpOnline"] = false
+            return okData(id: id, cmd: cmd, data: [String: Any]())
+        case "install.ack":
+            guard supportsPolicy, params.count == 2, BoardJSON.string(params["attemptId"]) == otaAttempt,
+                  BoardJSON.revision(params["initGeneration"]) == BoardJSON.revision(statusFields["initGeneration"]) else {
+                return errData(id: id, cmd: cmd, code: "invalid")
+            }
+            statusFields["installProof"] = nil
+            return okData(id: id, cmd: cmd, data: [String: Any]())
         case "flow.ackTrip":
             var flow = (statusFields["flow"] as? [String: Any]) ?? [:]
             if !ackTripLeavesTripped {
@@ -448,47 +630,41 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
             return okData(id: id, cmd: cmd, data: ["perMs": perMs])
         case "event.subscribe":
             return okData(id: id, cmd: cmd, data: ["enabled": params["enabled"] ?? false])
-        case "modem.status":
-            return okData(id: id, cmd: cmd, data: ["result": modemResult])
-        case "cal.read":
-            return okData(id: id, cmd: cmd, data: calFallback)
-        case "cal.set":
-            guard let targetID = BoardJSON.string(params["id"]),
-                  let index = devicesList.firstIndex(where: { ($0["id"] as? String) == targetID }) else {
-                return errData(id: id, cmd: cmd, code: "invalid")
-            }
-            devicesList[index]["calibrated"] = true
-            devicesList[index]["enterRssi"] = params["enterRssi"]
-            devicesList[index]["exitRssi"] = params["exitRssi"]
-            return okData(id: id, cmd: cmd, data: devicesList[index])
-        case "cal.clear":
-            if let targetID = BoardJSON.string(params["id"]),
-               let index = devicesList.firstIndex(where: { ($0["id"] as? String) == targetID }) {
-                devicesList[index]["calibrated"] = false
-                devicesList[index].removeValue(forKey: "enterRssi")
-                devicesList[index].removeValue(forKey: "exitRssi")
-            }
-            return okData(id: id, cmd: cmd, data: [String: Any]())
-        case "cal.end":
-            statusFields["maintenance"] = "normal"
-            return okData(id: id, cmd: cmd, data: [String: Any]())
         case "log.list":
             return okData(id: id, cmd: cmd, data: buildLogPage(params: params))
         case "factoryReset":
             switch factoryResetMode {
             case "partial":
+                statusFields["storageState"] = "degraded"
+                statusFields["initComplete"] = false
+                statusFields["maintenance"] = "boot"
                 return okData(id: id, cmd: cmd, data: ["ok": false, "bondsCleared": true, "storageOk": false])
-            case "explicitError":
+            case "storageFailure":
+                // Mirrors board_reset_begin failing after a storage write/verify failure:
+                // storage becomes degraded and initialization is no longer complete.
+                statusFields["storageState"] = "degraded"
+                statusFields["initComplete"] = false
+                statusFields["maintenance"] = "normal"
                 return errData(id: id, cmd: cmd, code: "storage", message: "NVS erase failed")
+            case "busy", "invalid", "unsupported":
+                // Rejections that happen before board_reset_begin; board state is unchanged.
+                return errData(id: id, cmd: cmd, code: factoryResetMode, message: "模拟重置开始前拒绝")
+            case "dropBeforeBoard":
+                throw BoardKeyError(code: .transport, message: "模拟恢复出厂请求未送达")
             case "dropReply":
-                forceRejectAuth = true
+                resetBusinessState()
                 throw BoardKeyError(code: .transport, message: "模拟恢复出厂回执丢失")
             case "keepOldKey":
-                return okData(id: id, cmd: cmd, data: ["reboot": true])
+                // Reset already began (generation advanced, storage reset-pending/degraded)
+                // but the board has not rebooted/erased the old RAM admin key yet.
+                let nextGeneration = (BoardJSON.revision(statusFields["initGeneration"]) ?? 0) + 1
+                statusFields["initGeneration"] = nextGeneration
+                statusFields["storageState"] = "degraded"
+                statusFields["initComplete"] = false
+                statusFields["maintenance"] = "reset"
+                return okData(id: id, cmd: cmd, data: ["reboot": true, "ok": true])
             default:
-                forceRejectAuth = true
-                devicesList = []
-                statusFields["cloudProvisioned"] = false
+                resetBusinessState()
                 return okData(id: id, cmd: cmd, data: ["reboot": true, "ok": true])
             }
         case "ota.begin":
@@ -506,6 +682,19 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
                 return errData(id: id, cmd: cmd, code: "otaBadImage", message: "image verify failed")
             case "dropTransport":
                 throw BoardKeyError(code: .transport, message: "模拟 ota.end 后断链")
+            case "firstInstall":
+                resetBusinessState()
+                statusFields["runningBuildId"] = otaTargetBuild
+                statusFields["fwVersion"] = otaVersion
+                statusFields["installProof"] = ["attemptId": otaAttempt, "targetBuildId": otaTargetBuild]
+            case "failed":
+                statusFields["bootId"] = UUID().uuidString
+                statusFields["runningBuildId"] = String(repeating: "a", count: 64)
+                statusFields["fwVersion"] = "1.2.3"
+                statusFields["otaState"] = "VALID"
+                statusFields["maintenance"] = "normal"
+                statusFields["lastOta"] = ["attemptId": otaAttempt, "targetBuildId": otaTargetBuild,
+                                           "result": "failed"]
             case "confirmed", "rolledBack", "pendingVerify":
                 let pending = otaEndMode == "pendingVerify"
                 let rollback = otaEndMode == "rolledBack"

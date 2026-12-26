@@ -12,7 +12,13 @@ def collect(folder: Path, dest: Path) -> None:
              "history", "diagnostics", "vehicle-alert", "vehicle-normal", "vehicle-active-many",
              "control-dark", "checkin-settings",
              "boardkey-unconnected", "boardkey-ready", "boardkey-failed", "boardkey-legacy",
-             "boardkey-pairing", "boardkey-calibration", "boardkey-cloud", "boardkey-diagnostics",
+             "boardkey-management", "boardkey-handover", "boardkey-trial", "boardkey-caps2",
+             "boardkey-rebind", "boardkey-unverified", "boardkey-binding", "boardkey-disabled-options",
+             "boardkey-phone-unknown", "boardkey-cloud-pending", "boardkey-curve", "boardkey-reset-pending",
+             "boardkey-trial-offline", "boardkey-trial-ended", "boardkey-trial-start", "boardkey-trial-unknown",
+             "boardkey-trial-waiting-time",
+             "boardkey-quota", "boardkey-network-paused",
+             "boardkey-pairing", "boardkey-distance", "boardkey-applying", "boardkey-cloud", "boardkey-diagnostics",
              "boardkey-upgrade", "boardkey-small-large", "boardkey-dark"}
     names.update(f"{page}-{scene}" for page in ("vehicle", "control", "widget")
                  for scene in ("first", "unknown", "parked", "failed", "recovered", "partial", "target"))

@@ -65,7 +65,7 @@ final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked 
     private var didNotifyDisconnect = false
     private var closeWaitToken: UUID?
     private var closeWaitPeripheral: UUID?
-    private var closeWaitContinuation: CheckedContinuation<Void, Never>?
+    private var closeWaitContinuation: CheckedContinuation<Bool, Never>?
     private var closeTimeoutWork: DispatchWorkItem?
 
     var onEvent: (@Sendable (BoardEvent) -> Void)?
@@ -210,7 +210,7 @@ final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked 
         connectIssued = false
     }
 
-    private func finishCloseWait(_ token: UUID) {
+    private func finishCloseWait(_ token: UUID, disconnected: Bool = false) {
         guard closeWaitToken == token else { return }
         closeTimeoutWork?.cancel()
         closeTimeoutWork = nil
@@ -218,11 +218,15 @@ final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked 
         closeWaitPeripheral = nil
         let continuation = closeWaitContinuation
         closeWaitContinuation = nil
-        continuation?.resume()
+        continuation?.resume(returning: disconnected)
     }
 
     func close() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        _ = await closeForVerification()
+    }
+
+    func closeForVerification() async -> Bool {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             cbQueue.async {
                 if let previous = self.closeWaitToken {
                     self.finishCloseWait(previous)
@@ -244,7 +248,7 @@ final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked 
                     self.failOpenAndDisconnect(error, cancelPeripheral: true)
                 } else {
                     self.failOpenAndDisconnect(error, cancelPeripheral: true)
-                    continuation.resume()
+                    continuation.resume(returning: target?.state == .disconnected)
                 }
             }
         }
@@ -281,8 +285,7 @@ final class CoreBluetoothBoardConnection: NSObject, BoardConnection, @unchecked 
             return
         }
 
-        // A saved HID identity may be offline while calibration advertises a
-        // temporary identity. Give it a bounded head start, then scan.
+        // A saved HID identity may be offline. Give it a bounded head start, then scan.
         let connected = central.retrieveConnectedPeripherals(withServices: [Self.serviceUUID])
         if let saved = preferredPeripheralIdentifier.flatMap(UUID.init(uuidString:)),
            let candidate = central.retrievePeripherals(withIdentifiers: [saved]).first {
@@ -462,7 +465,7 @@ extension CoreBluetoothBoardConnection: CBCentralManagerDelegate, CBPeripheralDe
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         if let token = closeWaitToken, closeWaitPeripheral == peripheral.identifier {
-            finishCloseWait(token)
+            finishCloseWait(token, disconnected: true)
             return
         }
         // Only handle if we still track this peripheral; intentional close and queue-invalidation clear it first.

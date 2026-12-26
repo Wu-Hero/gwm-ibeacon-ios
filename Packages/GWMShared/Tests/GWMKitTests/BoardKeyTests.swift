@@ -43,43 +43,95 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertNotEqual(generated, BoardKeyAuth.generateAdminKeyHex())
     }
 
-    func testConfigValidationRules() {
-        XCTAssertNil(BoardConfig.recommended.validationError())
-        XCTAssertEqual(BoardConfig.recommended.unlockWindowMax, 4)
-        var bad = BoardConfig.recommended
-        bad.enterRssi = -75
-        bad.exitRssi = -65
-        XCTAssertEqual(bad.validationError(), "进入阈值必须高于离开阈值（滞回）。")
-        bad = BoardConfig.recommended
-        bad.enterRssi = 10
-        XCTAssertNotNil(bad.validationError())
-        bad = BoardConfig.recommended
-        bad.hidMode = 9
-        XCTAssertEqual(bad.validationError(), "HID 类型无效。")
-        bad = BoardConfig.recommended
-        bad.flowHardBytes = bad.flowSoftBytes
-        XCTAssertEqual(bad.validationError(), "流量硬上限必须大于软上限。")
-        bad = BoardConfig.recommended
-        bad.flowHardBytes = 100 * 1024 * 1024 + 1
-        XCTAssertEqual(bad.validationError(), "流量硬上限不能超过 100 MB。")
-        bad = BoardConfig.recommended
-        bad.coolDownS = 601
-        XCTAssertNotNil(bad.validationError())
-        // unlockWindowMax is strictly 1..4; legacy 5..10 drafts migrate to 4 with explicit notice value.
-        bad = BoardConfig.recommended
-        bad.unlockWindowMax = 5
-        XCTAssertNotNil(bad.validationError())
-        bad.unlockWindowMax = 0
-        XCTAssertNotNil(bad.validationError())
-        var legacy = BoardConfig.recommended
-        legacy.unlockWindowMax = 7
-        let migrated = legacy.migratingUnlockWindow()
-        XCTAssertEqual(migrated.config.unlockWindowMax, 4)
-        XCTAssertEqual(migrated.migratedFrom, 7)
-        XCTAssertNil(migrated.config.validationError())
-        let normal = BoardConfig.recommended.migratingUnlockWindow()
-        XCTAssertNil(normal.migratedFrom)
-        XCTAssertEqual(normal.config.unlockWindowMax, 4)
+    func testAllNineDistancePairsAndWireValues() throws {
+        let distances: [BoardDistance] = [.near, .standard, .far]
+        XCTAssertEqual(BoardDistance.allCases, distances)
+        XCTAssertEqual(distances.map(\.rawValue), ["near", "standard", "far"])
+        XCTAssertEqual(distances.map(\.title), ["近", "标准", "远"])
+        XCTAssertEqual(distances.reversed().sorted(), distances)
+        XCTAssertEqual(BoardConfig(), BoardConfig(unlockDistance: .standard, lockDistance: .standard))
+        let allowed = [[true, true, true], [false, true, true], [false, false, true]]
+        for (i, unlock) in distances.enumerated() {
+            for (j, lock) in distances.enumerated() {
+                let config = BoardConfig(unlockDistance: unlock, lockDistance: lock)
+                XCTAssertEqual(config.isValid, allowed[i][j])
+                let reply: [String: Any] = [
+                    "unlockDistance": unlock.rawValue, "lockDistance": lock.rawValue, "configRev": 3,
+                ]
+                XCTAssertEqual(BoardJSON.config(reply), allowed[i][j] ? config : nil)
+            }
+        }
+        let bytes = try JSONEncoder().encode(distances)
+        XCTAssertEqual(try JSONDecoder().decode([BoardDistance].self, from: bytes), distances)
+    }
+
+    func testDistanceRepliesRejectIncompleteLegacyMixedAndMalformedFields() throws {
+        let valid: [String: Any] = ["unlockDistance": "near", "lockDistance": "far", "configRev": 3]
+        XCTAssertNil(BoardJSON.config(["enterRssi": -65, "exitRssi": -71]))
+        for key in valid.keys {
+            var reply = valid
+            reply[key] = nil
+            XCTAssertNil(BoardJSON.config(reply))
+        }
+        for (key, value) in [
+            ("enterRssi", -65), ("expectedRev", 2), ("unlockDistance", "Near"),
+            ("lockDistance", 1), ("lockDistance", NSNull()), ("configRev", -1),
+            ("configRev", true), ("configRev", "3"), ("configRev", 1.5),
+        ] as [(String, Any)] {
+            var reply = valid
+            reply[key] = value
+            XCTAssertNil(BoardJSON.config(reply), "\(key): \(value)")
+        }
+
+        let status = try XCTUnwrap(BoardJSON.status(parseJSON(#"""
+        {"caps":3,"configRev":"3","effectiveRev":false,"cloudRev":-1,"currentDevice":null,
+         "unlockDistance":"far","lockDistance":"near","effectiveLockDistance":"standard"}
+        """#)))
+        XCTAssertNil(status.savedConfig)
+        XCTAssertNil(status.effectiveConfig)
+        XCTAssertNil(status.currentDevice)
+        XCTAssertNil(status.configRev)
+        XCTAssertNil(status.effectiveRev)
+        XCTAssertNil(status.cloudRev)
+    }
+
+    func testDevicePermissionsRequireCompleteStrictSingleSwitchObject() throws {
+        let valid: [String: Any] = [
+            "id": "p1", "label": "手机", "connected": true, "blocked": false,
+            "enabled": true, "autoEnabled": true, "deviceRev": 1,
+        ]
+        XCTAssertEqual(BoardJSON.device(valid)?.permissionsKnown, true)
+        XCTAssertFalse(BoardBoundDevice(id: "p1", label: "手机").permissionsKnown)
+        XCTAssertNil(BoardJSON.device(["label": "手机"]))
+        XCTAssertNil(BoardJSON.device(["id": " "]))
+        for key in valid.keys where key != "id" {
+            var sparse = valid
+            sparse[key] = nil
+            XCTAssertEqual(BoardJSON.device(sparse)?.permissionsKnown, false, "缺少 \(key)")
+        }
+        let old = try XCTUnwrap(BoardJSON.device(parseJSON(#"""
+        {"id":"p1","label":"手机","connected":true,"blocked":false,"enabled":true,"allowUnlock":true,"allowLock":true}
+        """#)))
+        XCTAssertFalse(old.permissionsKnown)
+        XCTAssertFalse(old.autoEnabled)
+        for (key, value) in [
+            ("autoEnabled", 1), ("autoEnabled", "true"), ("autoEnabled", NSNull()),
+            ("enabled", 0), ("blocked", "false"), ("connected", 1), ("label", 2),
+            ("deviceRev", 0), ("deviceRev", -1), ("deviceRev", true), ("deviceRev", "1"),
+            ("deviceRev", 1.5), ("allowUnlock", false), ("allowLock", true), ("calibrated", false),
+        ] as [(String, Any)] {
+            var malformed = valid
+            malformed[key] = value
+            let device = try XCTUnwrap(BoardJSON.device(malformed))
+            XCTAssertFalse(device.permissionsKnown, "\(key): \(value)")
+            XCTAssertTrue(device.permissionSummary.contains("权限未知"))
+        }
+        let mismatch: [String: Any] = ["caps": 3, "slotDeviceId": "other", "currentDevice": valid]
+        let unknown: [String: Any] = ["caps": 99, "slotDeviceId": "p1", "currentDevice": valid,
+                                      "unlockDistance": "near", "lockDistance": "near"]
+        XCTAssertNil(BoardJSON.status(unknown)?.currentDevice)
+        XCTAssertNil(BoardJSON.status(unknown)?.savedConfig)
+        XCTAssertNil(BoardJSON.status(mismatch)?.currentDevice)
     }
 
     func testProvisionUsesShardedFieldProtocol() async throws {
@@ -428,21 +480,22 @@ final class BoardKeyTests: XCTestCase {
 
     func testBoardJSONParsers() throws {
         let statusJSON = #"""
-        {"caps":2,"boardId":"B-1","bootId":"boot-9","fwVersion":"4.0.20","uptimeMs":1234,"hidMode":1,"activeHidMode":2,"pendingRestart":true,
+        {"caps":3,"boardId":"B-1","bootId":"boot-9","fwVersion":"4.0.20","uptimeMs":1234,"hidMode":1,"activeHidMode":2,"pendingRestart":true,
          "slotDeviceId":"ab12","blockedDevices":["x","y"],"cloudProvisioned":true,"tokens":{"accessDays":6,"securityDays":29},
          "maintenance":"normal","storageState":"ok","configRev":5,"effectiveRev":4,"cloudRev":9,
-         "effectiveThresholds":{"enterRssi":-63,"exitRssi":-70},"thresholdSource":"calibrated",
+         "unlockDistance":"near","lockDistance":"far","effectiveUnlockDistance":"standard","effectiveLockDistance":"standard",
+         "currentDevice":{"id":"ab12","label":"我的手机","connected":true,"enabled":true,"blocked":false,"autoEnabled":false,"deviceRev":7},
          "lastCommit":{"batchId":"B-1","result":"committed","rev":9},"vehicleHint":"1234","targetMatch":"match","controlReady":true,
          "runningProject":"gwmkey_c3","runningBuildId":"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
          "otaState":"VALID","lastOta":{"attemptId":"A-1","targetBuildId":"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789","result":"confirmed"},
-         "pairRemainingMs":61000,"calRemainingMs":42000,"logSeq":77,
+         "pairRemainingMs":61000,"logSeq":77,
          "flow":{"today":100,"windowTotal":2000,"soft":62914560,"hard":83886080,"tripped":false,"sinceAck":500,"softExceeded":false},
          "lastEvent":{"type":"unlock","atMs":1,"result":"accepted"},"lastCommand":{"cmd":"lock","result":"busy"}}
         """#
         let status = try XCTUnwrap(BoardJSON.status(try JSONSerialization.jsonObject(with: Data(statusJSON.utf8))))
         XCTAssertTrue(status.isModernBoard)
         XCTAssertEqual(status.firmwareVersion, "4.0.20")
-        XCTAssertEqual(status.caps, 2)
+        XCTAssertEqual(status.caps, 3)
         XCTAssertEqual(status.boardId, "B-1")
         XCTAssertEqual(status.bootId, "boot-9")
         XCTAssertEqual(status.maintenance, .normal)
@@ -450,9 +503,12 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(status.configRev, 5)
         XCTAssertEqual(status.effectiveRev, 4)
         XCTAssertEqual(status.cloudRev, 9)
-        XCTAssertEqual(status.effectiveThresholds?.enterRssi, -63)
-        XCTAssertEqual(status.thresholdSource, .calibrated)
-        XCTAssertEqual(status.activeHidTitle, "鼠标")
+        XCTAssertEqual(status.savedConfig, BoardConfig(unlockDistance: .near, lockDistance: .far))
+        XCTAssertEqual(status.effectiveConfig, BoardConfig())
+        XCTAssertEqual(status.currentDevice, BoardBoundDevice(
+            id: "ab12", label: "我的手机", connected: true, blocked: false, enabled: true,
+            autoEnabled: false, deviceRev: 7, permissionsKnown: true
+        ))
         XCTAssertEqual(status.pendingRestart, true)
         XCTAssertEqual(status.lastCommit?.result, .committed)
         XCTAssertEqual(status.vehicleHint, "1234")
@@ -464,9 +520,7 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(status.otaState, .VALID)
         XCTAssertEqual(status.lastOta?.result, .confirmed)
         XCTAssertEqual(status.pairRemainingMs, 61_000)
-        XCTAssertEqual(status.calRemainingMs, 42_000)
         XCTAssertEqual(status.logSeq, 77)
-        XCTAssertEqual(status.hidTitle, "手柄")
         XCTAssertEqual(status.slotDeviceId, "ab12")
         XCTAssertEqual(status.blockedCount, 2)
         XCTAssertEqual(status.accessTokenDays, 6)
@@ -481,19 +535,22 @@ final class BoardKeyTests: XCTestCase {
         let legacyStatus = BoardJSON.status(parseJSON(#"{"fwVersion":"3.0","uptimeMs":5,"hidMode":0}"#))
         XCTAssertEqual(legacyStatus?.isModernBoard, false)
 
-        let configJSON = #"{"enterRssi":-64,"exitRssi":-72,"enterHoldS":2,"exitHoldS":4,"coolDownS":15,"unlockWindowMax":4,"hidMode":2,"flowSoft":1048576,"flowHard":2097152}"#
-        XCTAssertEqual(BoardJSON.config(try JSONSerialization.jsonObject(with: Data(configJSON.utf8)))?.hidTitle, "鼠标")
+        let configJSON = #"{"unlockDistance":"near","lockDistance":"far","configRev":5}"#
+        XCTAssertEqual(BoardJSON.config(parseJSON(configJSON)), status.savedConfig)
 
         // Missing permission switches must yield permissionsKnown == false (never shown as allowed).
         let partialPerm = BoardJSON.device(parseJSON(#"{"id":"p1","label":"手机","connected":true,"blocked":false}"#))
         XCTAssertEqual(partialPerm?.permissionsKnown, false)
         XCTAssertEqual(partialPerm?.permissionSummary.contains("权限未知"), true)
 
-        let devicesJSON = #"{"items":[{"id":"ab12","label":"我的手机","connected":true,"blocked":false,"enabled":true,"allowUnlock":true,"allowLock":false,"lastSeenMs":99}]}"#
+        let devicesJSON = #"{"items":[{"id":"ab12","label":"我的手机","connected":true,"blocked":false,"enabled":true,"autoEnabled":false,"deviceRev":7,"lastSeenMs":99}]}"#
         let devices = BoardJSON.devices(try JSONSerialization.jsonObject(with: Data(devicesJSON.utf8)))
         XCTAssertEqual(devices?.count, 1)
         XCTAssertEqual(devices?.first?.connected, true)
-        XCTAssertEqual(devices?.first?.allowLock, false)
+        XCTAssertEqual(devices?.first?.permissionsKnown, true)
+        XCTAssertEqual(devices?.first?.autoEnabled, false)
+        XCTAssertEqual(devices?.first?.deviceRev, 7)
+        XCTAssertEqual(devices?.first?.lastSeenMs, 99)
 
         let logsJSON = #"""
         {"items":[{"seq":7,"atMs":9500,"kind":"cloud","result":"unlockSent","bytes":2048,"flowToday":4096,"detail":"VIN12345678901234","deviceId":"dev-raw-id"}],
@@ -636,27 +693,32 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(sentVin, "VIN12345678901234")
         XCTAssertEqual(sentAccount, "sso-user-1")
 
-        let window = try await service.pairOpen(seconds: 999)
+        let window = try await service.pairAdd()
         XCTAssertEqual(window.remainingMs, 45_000)
-        XCTAssertEqual(window.requestedSeconds, 300)
-        let pairSecSent = link.intParam("pair.open", "sec")
-        XCTAssertEqual(pairSecSent, 300)
+        XCTAssertEqual(window.requestedSeconds, 120)
+        XCTAssertEqual(link.commandCount("pair.add"), 1)
+        XCTAssertTrue(link.paramKeys("pair.add").isEmpty)
+        try await service.pairStop()
 
-        var config = BoardConfig.recommended
-        config.enterRssi = -64
-        config.exitRssi = -70
+        let config = BoardConfig(unlockDistance: .near, lockDistance: .far)
         let saved = try await service.setConfig(config, expectedRev: 3)
-        XCTAssertEqual(saved.enterRssi, -64)
-        let sentExpectedRev = link.intParam("config.set", "expectedRev")
-        let sentHidMode = link.intParam("config.set", "hidMode")
-        XCTAssertEqual(sentExpectedRev, 3)
-        XCTAssertEqual(sentHidMode, BoardConfig.recommended.hidMode)
+        XCTAssertEqual(saved, config)
+        XCTAssertEqual(link.intParam("config.set", "expectedRev"), 3)
+        XCTAssertEqual(link.stringParam("config.set", "unlockDistance"), "near")
+        XCTAssertEqual(link.stringParam("config.set", "lockDistance"), "far")
+        XCTAssertEqual(link.paramKeys("config.set"), ["unlockDistance", "lockDistance", "expectedRev"])
+        let readBack = try await service.config()
+        let afterSet = try await service.status()
+        XCTAssertEqual(readBack, saved)
+        XCTAssertEqual(afterSet.savedConfig, saved)
+        XCTAssertEqual(afterSet.effectiveConfig, saved)
+        XCTAssertEqual(afterSet.configRev, 4)
+        XCTAssertEqual(afterSet.effectiveRev, 4)
 
         // config.set reply without valid config must NOT substitute request values.
-        link.setStatus("caps", 2)
         await link.setConfigMissingDataForTest(true)
         do {
-            _ = try await service.setConfig(config, expectedRev: nil)
+            _ = try await service.setConfig(BoardConfig(), expectedRev: 4)
             XCTFail("config.set 缺 data 时必须报错而不是冒充成功")
         } catch let error as BoardKeyError {
             XCTAssertEqual(error.code, .transport)
@@ -665,13 +727,24 @@ final class BoardKeyTests: XCTestCase {
 
         let devices = try await service.devices()
         XCTAssertEqual(devices.count, 2)
-        _ = try await service.updateDevice(BoardDevicePatch(id: "phone-aaaa1111", allowUnlock: false))
-        let allowUnlockSent = link.boolParam("devices.update", "allowUnlock")
-        XCTAssertEqual(allowUnlockSent, false)
+        XCTAssertEqual(status.currentDevice, devices.first)
+        XCTAssertEqual(devices.first?.autoEnabled, true)
+        XCTAssertEqual(devices.last?.autoEnabled, false)
+        let off = try await service.updateDevice(BoardDevicePatch(
+            id: "phone-aaaa1111", expectedDeviceRev: 1, expectedCloudRev: 2, autoEnabled: false
+        ))
+        XCTAssertFalse(off.autoEnabled)
+        XCTAssertEqual(off.deviceRev, 2)
+        XCTAssertEqual(link.boolParam("devices.update", "autoEnabled"), false)
+        XCTAssertEqual(link.intParam("devices.update", "expectedDeviceRev"), 1)
+        XCTAssertEqual(link.intParam("devices.update", "expectedCloudRev"), 2)
+        XCTAssertEqual(link.paramKeys("devices.update"), ["id", "expectedDeviceRev", "expectedCloudRev", "autoEnabled"])
         // Over-31-byte UTF-8 label rejected locally with byte count, never sent.
         let longLabel = String(repeating: "车", count: 11) // 33 bytes
         do {
-            _ = try await service.updateDevice(BoardDevicePatch(id: "phone-aaaa1111", label: longLabel))
+            _ = try await service.updateDevice(BoardDevicePatch(
+                id: "phone-aaaa1111", expectedDeviceRev: 2, expectedCloudRev: 2, label: longLabel
+            ))
             XCTFail("超长名称必须本地拒绝")
         } catch let error as BoardKeyError {
             XCTAssertEqual(error.code, .invalid)
@@ -681,7 +754,8 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(updateSentCount, 1)
 
         try await service.kick(id: "phone-aaaa1111")
-        try await service.forget(id: "phone-bbbb2222")
+        try await service.forget(id: "phone-bbbb2222", expectedDeviceRev: 1, expectedCloudRev: 2)
+        XCTAssertEqual(link.paramKeys("devices.forget"), ["id", "expectedDeviceRev", "expectedCloudRev"])
         link.setFlowTripped(true)
         link.setAckTripLeavesTripped(true)
         let stillTripped = try await service.acknowledgeQuota()
@@ -691,23 +765,16 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(cleared.flow?.tripped, false)
         XCTAssertEqual(cleared.storageState, .ok)
 
-        // Business ok=false with envelope ok=true is not full success.
-        await link.setRenewData(["ok": true, "accessOk": true, "securityOk": false, "securityTokenExpiresAtMs": 456])
-        let partialRenew = try await service.renewNow()
-        XCTAssertFalse(partialRenew.isBusinessSuccess)
-        XCTAssertEqual(partialRenew.securityOk, false)
-        await link.setRenewData(["ok": true, "accessOk": true, "securityOk": true, "accessTokenExpiresAtMs": 123, "securityTokenExpiresAtMs": 456])
-        let expiry = try await service.renewNow()
-        XCTAssertTrue(expiry.isBusinessSuccess)
-        XCTAssertEqual(expiry.accessExpiresAtMs, 123)
-        // Missing business ok throws instead of assuming success.
-        await link.setRenewData(["accessOk": true])
-        do {
-            _ = try await service.renewNow()
-            XCTFail("renewNow 缺业务 ok 必须报错")
-        } catch let error as BoardKeyError {
-            XCTAssertEqual(error.code, .transport)
-        }
+        try await service.startTrial(startedAtMs: 1_700_000_000_000)
+        XCTAssertEqual(link.boolParam("trial.start", "confirmed"), true)
+        XCTAssertEqual(link.intParam("trial.start", "startedAtMs"), 1_700_000_000_000)
+        try await service.endTrial()
+        XCTAssertTrue(link.paramKeys("trial.end").isEmpty)
+        let trial = try await service.status()
+        XCTAssertEqual(trial.trialState, .ended)
+        XCTAssertEqual(trial.trialStartedAtMs, 1_700_000_000_000)
+        XCTAssertEqual(trial.initComplete, true)
+        XCTAssertEqual(trial.initGeneration, 1)
 
         try await service.setProxTrace(perMs: 1000)
         let proxSent = link.intParam("prox.trace", "perMs")
@@ -728,9 +795,7 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(sentBefore, 4)
         XCTAssertEqual(sentLimit, 50)
 
-        var invalid = BoardConfig.recommended
-        invalid.enterRssi = -80
-        invalid.exitRssi = -60
+        let invalid = BoardConfig(unlockDistance: .far, lockDistance: .standard)
         do {
             _ = try await service.setConfig(invalid, expectedRev: 1)
             XCTFail("invalid config must not be sent")
@@ -738,8 +803,181 @@ final class BoardKeyTests: XCTestCase {
             XCTAssertEqual(error.code, .invalid)
         }
         let commands = link.commandList()
-        // Two valid config.set succeeded earlier; the invalid one must not add another.
+        // Both well-formed requests were sent earlier; local validation must block the third.
         XCTAssertEqual(commands.filter { $0 == "config.set" }.count, 2)
+    }
+
+    func testCapsTwoRetainsStatusAndOtaButNotSingleSwitchPermissions() async throws {
+        let link = SimulatedBoardLink()
+        link.setStatus("caps", 2)
+        let service = BoardKeyService(link: link)
+        let status = try await service.status()
+        XCTAssertTrue(status.isModernBoard)
+        XCTAssertEqual(status.cloudRev, 4)
+        XCTAssertEqual(status.otaState, .VALID)
+        XCTAssertNil(status.currentDevice)
+        XCTAssertNil(status.savedConfig)
+        XCTAssertNil(status.effectiveConfig)
+        let devices = try await service.devices()
+        XCTAssertTrue(devices.allSatisfy { !$0.permissionsKnown })
+        await expectBoardError(.unsupported, fromBoard: true) {
+            _ = try await service.setConfig(BoardConfig(), expectedRev: 3)
+        }
+        let image = try BoardFirmwareOta.validate(data: makeSyntheticFirmwareBin()).get()
+        _ = try await service.uploadFirmware(image: image, progress: { _ in })
+        XCTAssertEqual(link.commandCount("ota.end"), 1)
+    }
+
+    func testSingleSwitchChecksBothTargetFieldsAndReadsBackSameDevice() async throws {
+        let link = SimulatedBoardLink()
+        let service = BoardKeyService(link: link)
+        let id = "phone-aaaa1111"
+        // No credentials or target are needed to turn off. Cloud revision zero is a valid base.
+        link.setStatus("cloudRev", 0)
+        let off = try await service.updateDevice(.init(id: id, expectedDeviceRev: 1, expectedCloudRev: 0, autoEnabled: false))
+        XCTAssertFalse(off.autoEnabled)
+        XCTAssertFalse(link.hasParam("devices.update", "expectedVin"))
+        let afterOff = try await service.status()
+        XCTAssertEqual(afterOff.currentDevice, off)
+
+        let vin = "VIN12345678901234"
+        let account = "user-A"
+        link.setProvisionedState(vin: vin, account: account, cloudRev: 8)
+        var on = BoardDevicePatch(id: id, expectedDeviceRev: 2, expectedCloudRev: 8, autoEnabled: true,
+                                  expectedVin: vin, expectedAccountId: account)
+        for (badVin, badAccount) in [("OTHER-VIN-1234", account), (vin, "user-B")] {
+            on.expectedVin = badVin
+            on.expectedAccountId = badAccount
+            await expectBoardError(.invalid, fromBoard: true) { _ = try await service.updateDevice(on) }
+        }
+        let afterMismatch = try await service.status()
+        XCTAssertEqual(afterMismatch.currentDevice, off)
+        on.expectedVin = vin
+        on.expectedAccountId = account
+        let enabled = try await service.updateDevice(on)
+        XCTAssertEqual(link.paramKeys("devices.update"), [
+            "id", "expectedDeviceRev", "expectedCloudRev", "autoEnabled", "expectedVin", "expectedAccountId",
+        ])
+        XCTAssertEqual(link.stringParam("devices.update", "expectedVin"), vin)
+        XCTAssertEqual(link.stringParam("devices.update", "expectedAccountId"), account)
+        XCTAssertTrue(enabled.autoEnabled)
+        XCTAssertEqual(enabled.deviceRev, 3)
+        let renamed = try await service.updateDevice(.init(id: id, expectedDeviceRev: 3, expectedCloudRev: 8, label: "主手机"))
+        XCTAssertEqual(renamed.label, "主手机")
+        XCTAssertTrue(renamed.autoEnabled)
+        XCTAssertEqual(link.paramKeys("devices.update"), ["id", "expectedDeviceRev", "expectedCloudRev", "label"])
+        let disabled = try await service.updateDevice(.init(id: id, expectedDeviceRev: 4, expectedCloudRev: 8, enabled: false))
+        XCTAssertFalse(disabled.enabled)
+        let status = try await service.status()
+        let list = try await service.devices()
+        XCTAssertEqual(status.currentDevice, disabled)
+        XCTAssertEqual(list.first, disabled)
+        XCTAssertEqual(list.last?.deviceRev, 1)
+        XCTAssertEqual(status.cloudRev, 8)
+        link.setDevices([])
+        let empty = try await service.status()
+        XCTAssertNil(empty.currentDevice)
+        XCTAssertNil(empty.slotDeviceId)
+    }
+
+    func testInvalidPatchAndRevisionNeverReachTransport() async {
+        let link = SimulatedBoardLink()
+        let service = BoardKeyService(link: link)
+        let id = "phone-aaaa1111"
+        let invalid: [BoardDevicePatch] = [
+            .init(id: " ", expectedDeviceRev: 1, expectedCloudRev: 4, label: "x"),
+            .init(id: id, expectedDeviceRev: 0, expectedCloudRev: 4, autoEnabled: false),
+            .init(id: id, expectedDeviceRev: 1, expectedCloudRev: -1, enabled: false),
+            .init(id: id, expectedDeviceRev: 1, expectedCloudRev: 4),
+            .init(id: id, expectedDeviceRev: 1, expectedCloudRev: 4, label: "x", enabled: false),
+            .init(id: id, expectedDeviceRev: 1, expectedCloudRev: 4, enabled: false, autoEnabled: false),
+            .init(id: id, expectedDeviceRev: 1, expectedCloudRev: 4, autoEnabled: true),
+            .init(id: id, expectedDeviceRev: 1, expectedCloudRev: 4, enabled: true, expectedAccountId: "u"),
+            .init(id: id, expectedDeviceRev: 1, expectedCloudRev: 4, autoEnabled: true, expectedVin: "v", expectedAccountId: " "),
+        ]
+        for patch in invalid {
+            await expectBoardError(.invalid) { _ = try await service.updateDevice(patch) }
+        }
+        await expectBoardError(.invalid) { _ = try await service.setConfig(BoardConfig(), expectedRev: -1) }
+        XCTAssertTrue(link.commandList().isEmpty)
+    }
+
+    func testRevisionConflictsAndInvalidWireParametersNeverApplyOrRetry() async throws {
+        let link = SimulatedBoardLink()
+        let service = BoardKeyService(link: link)
+        let before = try await service.status()
+        XCTAssertEqual(before.caps, 3)
+        XCTAssertEqual(before.savedConfig, BoardConfig())
+        XCTAssertEqual(before.effectiveConfig, BoardConfig())
+        await expectBoardError(.busy, fromBoard: true) {
+            _ = try await service.setConfig(.init(lockDistance: .far), expectedRev: 2)
+        }
+        for (deviceRev, cloudRev) in [(2, 4), (1, 5)] {
+            await expectBoardError(.busy, fromBoard: true) {
+                _ = try await service.updateDevice(.init(id: "phone-aaaa1111", expectedDeviceRev: deviceRev,
+                                                         expectedCloudRev: cloudRev, autoEnabled: false))
+            }
+        }
+        XCTAssertEqual(link.commandCount("config.set"), 1)
+        XCTAssertEqual(link.commandCount("devices.update"), 2)
+        let badConfigs: [[String: Any]] = [
+            ["enterRssi": -64], ["unlockDistance": "near", "lockDistance": "far", "hidMode": 1],
+            ["unlockDistance": "far", "lockDistance": "near"], ["unlockDistance": "x", "lockDistance": "far"],
+        ]
+        for var params in badConfigs {
+            params["expectedRev"] = 3
+            await expectBoardError(.invalid, fromBoard: true) { _ = try await service.request("config.set", params) }
+        }
+        let badUpdates: [[String: Any]] = [
+            ["allowLock": false], ["allowUnlock": false, "autoEnabled": false], ["enabled": false, "label": "x"],
+            ["autoEnabled": 0], ["autoEnabled": "false"], ["autoEnabled": true], ["label": ""],
+        ]
+        for var params in badUpdates {
+            params["id"] = "phone-aaaa1111"
+            params["expectedDeviceRev"] = 1
+            params["expectedCloudRev"] = 4
+            await expectBoardError(.invalid, fromBoard: true) { _ = try await service.request("devices.update", params) }
+        }
+        let after = try await service.status()
+        XCTAssertEqual(after, before)
+
+        link.updateCurrentDevice { $0["deviceRev"] = 2 }
+        let changed = try await service.status()
+        let devices = try await service.devices()
+        XCTAssertEqual(changed.currentDevice?.deviceRev, 2)
+        XCTAssertEqual(changed.currentDevice, devices.first)
+    }
+
+    func testSuccessfulEnvelopeCannotMaskStalePartialOrWrongReceipts() async {
+        let link = SimulatedBoardLink()
+        let service = BoardKeyService(link: link)
+        let id = "phone-aaaa1111"
+        let patch = BoardDevicePatch(id: id, expectedDeviceRev: 1, expectedCloudRev: 4, autoEnabled: false)
+        for (field, badValue) in [("id", "other"), ("deviceRev", 1), ("autoEnabled", true), ("enabled", NSNull())] as [(String, Any)] {
+            var entry: [String: Any] = ["id": id, "label": "手机", "enabled": true, "connected": true,
+                                        "blocked": false, "deviceRev": 2, "autoEnabled": false]
+            entry[field] = badValue
+            link.setReplyData("devices.update", entry)
+            await expectBoardError(.transport) { _ = try await service.updateDevice(patch) }
+        }
+        link.setReplyData("config.set", ["unlockDistance": "near", "lockDistance": "far", "configRev": 3])
+        await expectBoardError(.transport) {
+            _ = try await service.setConfig(.init(unlockDistance: .near, lockDistance: .far), expectedRev: 3)
+        }
+        link.setReplyData("config.get", ["unlockDistance": "near", "lockDistance": "far"])
+        await expectBoardError(.transport) { _ = try await service.config() }
+    }
+
+    private func expectBoardError(_ code: BoardKeyErrorCode, fromBoard: Bool = false,
+                                  file: StaticString = #filePath, line: UInt = #line,
+                                  operation: () async throws -> Void) async {
+        do {
+            try await operation()
+            XCTFail("Expected \(code)", file: file, line: line)
+        } catch {
+            XCTAssertEqual((error as? BoardKeyError)?.code, code, file: file, line: line)
+            XCTAssertEqual((error as? BoardKeyError)?.isBoardErrorReply, fromBoard, file: file, line: line)
+        }
     }
 
     func testUploadFirmwareStreamsChunksAndVerifies() async throws {
@@ -882,13 +1120,35 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(tracker.anchor?.boardUptimeMs, 5_000)
     }
 
-    func testModemStatusReadsResultField() async throws {
+    func testMalformedPolicyAndTrialMetadataNeverImplyPermission() throws {
         let link = SimulatedBoardLink()
-        await link.setModemResult("AT+CGMM => ML307C\n+CPIN: READY")
-        let service = BoardKeyService(link: link)
-        let out = try await service.modemStatus()
-        XCTAssertTrue(out.contains("ML307C"))
-        XCTAssertTrue(out.contains("+CPIN: READY"))
+        for key in ["initComplete", "initGeneration", "cloudRev", "controlReady", "cloudProvisioned",
+                    "lockDistance", "effectiveRev", "currentDevice", "pdpOnline", "trialState", "trialStartedAtMs"] {
+            var fields = link.statusSnapshot()
+            fields[key] = "1"
+            let parsed = try XCTUnwrap(BoardJSON.status(fields))
+            XCTAssertFalse(parsed.hasCompletePolicy, key)
+        }
+        link.setStatus("lastAction", "malformed")
+        XCTAssertNil(BoardJSON.status(link.statusSnapshot())?.lastAction)
+        link.setStatus("lastAction", "notSent")
+        XCTAssertEqual(BoardJSON.status(link.statusSnapshot())?.lastAction, .notSent)
+    }
+
+    func testTrialWaitingForTimeIsStrictOptionalBoolean() throws {
+        let link = SimulatedBoardLink()
+        var fields = link.statusSnapshot()
+        XCTAssertEqual(BoardJSON.status(fields)?.trialWaitingForTime, false)
+        fields["trialWaitingForTime"] = true
+        XCTAssertEqual(BoardJSON.status(fields)?.trialWaitingForTime, true)
+        for malformed in ["true", "false", 1, 0, NSNull()] as [Any] {
+            fields["trialWaitingForTime"] = malformed
+            XCTAssertNil(BoardJSON.status(fields)?.trialWaitingForTime, "非严格 JSON 布尔不得推断为校时: \(malformed)")
+        }
+        fields.removeValue(forKey: "trialWaitingForTime")
+        let legacy = try XCTUnwrap(BoardJSON.status(fields))
+        XCTAssertNil(legacy.trialWaitingForTime, "旧固件缺失字段必须允许为空，不推断为校时")
+        XCTAssertTrue(legacy.hasCompletePolicy)
     }
 }
 
@@ -948,14 +1208,6 @@ extension SimulatedBoardLink {
 
     func setConfigMissingDataForTest(_ value: Bool) async {
         lock.withLock { configSetOmitsData = value }
-    }
-
-    func setModemResult(_ text: String) async {
-        lock.withLock { modemResult = text }
-    }
-
-    func setRenewData(_ dict: [String: Any]) async {
-        lock.withLock { renewData = dict }
     }
 
     func seedSimpleLogs(count: Int) async {

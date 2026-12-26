@@ -85,6 +85,29 @@ final class BoardKeyTransactionTests: XCTestCase {
 
     // MARK: Commit verification and lost-receipt reconciliation
 
+    func testCloudJournalSaveFailureDoesNotSendOrReportFinished() async throws {
+        let selected = target()
+        for kind in [BoardCloudOperationKind.commit, .clear] {
+            let link = SimulatedBoardLink(), service = BoardKeyService(link: link)
+            let failing = makeHooks(currentTarget: { selected }, saveMetadata: { _ in throw BoardKeyError(code: .busy) })
+            do {
+                if kind == .commit {
+                    _ = try await service.provisionVerified(provision: provision(), target: selected, hooks: failing)
+                } else {
+                    _ = try await service.clearCloudVerified(hooks: failing)
+                }
+                XCTFail("写前持久化失败必须终止")
+            } catch let error as BoardKeyError { XCTAssertEqual(error.code, .busy) }
+            var op = pendingCommitOp(batchId: UUID().uuidString, baseRev: 4, commitSent: true, previousProvisioned: true)
+            op.kind = kind
+            link.setProvisionedState(vin: selected.vin, account: selected.accountId, provisioned: kind == .commit, cloudRev: 5)
+            link.setStatus("lastCommit", ["batchId": op.batchId, "result": kind == .commit ? "committed" : "cleared", "rev": 5])
+            let result = await service.reconcileCloud(metadata: op, hooks: failing)
+            guard case .pendingVerification = result else { return XCTFail("收尾失败不得报成功") }
+            for cmd in ["cloud.begin", "cloud.commit", "cloud.clear"] { XCTAssertEqual(link.commandCount(cmd), 0) }
+        }
+    }
+
     func testCommitLostReceiptReconcilesViaStatusOnlyNeverResends() async throws {
         let link = SimulatedBoardLink()
         link.setStatus("cloudRev", 5)
@@ -336,6 +359,315 @@ final class BoardKeyTransactionTests: XCTestCase {
         XCTAssertTrue(uncertain.summaryText.contains("请勿依赖自动解闭锁"))
     }
 
+    func testExplicitRejectionWithBoardStillOldTargetReturnsOldConfigRetained() {
+        var status = baseModernStatus()
+        status.caps = 3
+        status.cloudRev = 5
+        status.lastCommit = BoardLastCommit(batchId: "batch-old", result: .committed, rev: 5)
+        status.targetMatch = .mismatch
+        status.cloudProvisioned = true
+        status.storageState = .ok
+        status.maintenance = .normal
+        let meta = pendingCommitOp(batchId: "batch-new", baseRev: 5, commitSent: true, previousProvisioned: true)
+
+        let outcome = BoardCloudReconciler.evaluateCommit(
+            status: status, metadata: meta, currentTarget: target(), explicitlyRejected: true
+        )
+        guard case .oldConfigRetained = outcome else {
+            return XCTFail("明确被拒且原配置保留时不得被 targetMismatch 抢先阻断，实际 \(outcome)")
+        }
+        XCTAssertFalse(outcome.isConfirmedSuccess)
+        XCTAssertTrue(outcome.summaryText.contains("原车辆"))
+        XCTAssertTrue(outcome.summaryText.contains("权限"))
+    }
+
+    func testLostReceiptWithOldTargetMismatchRemainsPendingVerification() {
+        var status = baseModernStatus()
+        status.caps = 3
+        status.cloudRev = 5
+        status.lastCommit = BoardLastCommit(batchId: "batch-old", result: .committed, rev: 5)
+        status.targetMatch = .mismatch
+        status.cloudProvisioned = true
+        status.storageState = .ok
+        status.maintenance = .normal
+        let meta = pendingCommitOp(batchId: "batch-new", baseRev: 5, commitSent: true, previousProvisioned: true)
+
+        let outcome = BoardCloudReconciler.evaluateCommit(
+            status: status, metadata: meta, currentTarget: target(), explicitlyRejected: false
+        )
+        guard case .pendingVerification = outcome else {
+            return XCTFail("commitSent=true 且无明确拒绝、回执丢失时必须保持 pendingVerification，实际 \(outcome)")
+        }
+        XCTAssertFalse(outcome.isConfirmedSuccess)
+    }
+
+    func testOldConfigRetainedRequiresCompleteUnchangedEvidenceAndLocalTarget() {
+        var status = baseModernStatus()
+        status.caps = 3
+        status.cloudRev = 5
+        status.lastCommit = BoardLastCommit(batchId: "batch-old", result: .committed, rev: 5)
+        status.targetMatch = .mismatch
+        status.cloudProvisioned = true
+        status.storageState = .ok
+        status.maintenance = .normal
+        let meta = pendingCommitOp(batchId: "batch-new", baseRev: 5, commitSent: true, previousProvisioned: true)
+
+        func assertNotOld(_ outcome: BoardCloudWriteOutcome, _ reason: String) {
+            if case .oldConfigRetained = outcome { XCTFail(reason) }
+            XCTAssertFalse(outcome.isConfirmedSuccess, reason)
+        }
+
+        var active = status
+        active.maintenance = .provision
+        assertNotOld(BoardCloudReconciler.evaluateCommit(
+            status: active, metadata: meta, currentTarget: target(), explicitlyRejected: true
+        ), "维护/活跃写入未定时不得清除待核对")
+
+        var degraded = status
+        degraded.storageState = .degraded
+        assertNotOld(BoardCloudReconciler.evaluateCommit(
+            status: degraded, metadata: meta, currentTarget: target(), explicitlyRejected: true
+        ), "存储异常不得判原配置保留")
+
+        var changedProvision = status
+        changedProvision.cloudProvisioned = false
+        assertNotOld(BoardCloudReconciler.evaluateCommit(
+            status: changedProvision, metadata: meta, currentTarget: target(), explicitlyRejected: true
+        ), "cloudProvisioned 与写前不一致不得判原配置保留")
+
+        var changedRev = status
+        changedRev.cloudRev = 6
+        assertNotOld(BoardCloudReconciler.evaluateCommit(
+            status: changedRev, metadata: meta, currentTarget: target(), explicitlyRejected: true
+        ), "cloudRev 变化不得判原配置保留")
+
+        var sameBatch = status
+        sameBatch.lastCommit = BoardLastCommit(batchId: "batch-new", result: .committed, rev: 5)
+        assertNotOld(BoardCloudReconciler.evaluateCommit(
+            status: sameBatch, metadata: meta, currentTarget: target(), explicitlyRejected: true
+        ), "lastCommit 为本次批次时不得判原配置保留")
+
+        var otherBoard = status
+        otherBoard.boardId = "OTHER-BOARD"
+        assertNotOld(BoardCloudReconciler.evaluateCommit(
+            status: otherBoard, metadata: meta, currentTarget: target(), explicitlyRejected: true
+        ), "跨板不得判原配置保留")
+
+        assertNotOld(BoardCloudReconciler.evaluateCommit(
+            status: status, metadata: meta, currentTarget: target(epoch: "epoch-2"), explicitlyRejected: true
+        ), "本地目标不再匹配写前确认时不得判原配置保留")
+    }
+
+    func testRejectedVehicleSwitchServiceReconcileClearsMetadataWithoutRewriting() async throws {
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: "VINOLD0000000000", account: account, provisioned: true, cloudRev: 6)
+        link.setStatus("lastCommit", ["batchId": "batch-old", "result": "committed", "rev": 6])
+        let service = BoardKeyService(link: link)
+        let meta = pendingCommitOp(batchId: UUID().uuidString, baseRev: 6, commitSent: true, previousProvisioned: true)
+        let selected = target()
+        let history = MetadataHistoryBox()
+
+        let outcome = await service.reconcileCloud(
+            metadata: meta, explicitlyRejected: true,
+            hooks: makeHooks(currentTarget: { selected }, saveMetadata: { meta in history.append(meta) })
+        )
+        guard case .oldConfigRetained = outcome else {
+            return XCTFail("明确拒绝后的只读核对应确认原配置保留，实际 \(outcome)")
+        }
+        XCTAssertEqual(history.items.count, 1)
+        XCTAssertNil(history.items.last ?? nil, "确认原配置保留后必须清除待核对元数据")
+        XCTAssertEqual(link.commandCount("cloud.commit"), 0)
+        XCTAssertEqual(link.commandCount("cloud.begin"), 0)
+        XCTAssertTrue(link.commandList().allSatisfy { $0 == "status.get" })
+    }
+
+    func testLostReceiptMismatchServiceReconcileKeepsMetadataAndNeverResends() async throws {
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: "VINOLD0000000000", account: account, provisioned: true, cloudRev: 6)
+        link.setStatus("lastCommit", ["batchId": "batch-old", "result": "committed", "rev": 6])
+        let service = BoardKeyService(link: link)
+        let meta = pendingCommitOp(batchId: UUID().uuidString, baseRev: 6, commitSent: true, previousProvisioned: true)
+        let selected = target()
+        let history = MetadataHistoryBox()
+
+        let outcome = await service.reconcileCloud(
+            metadata: meta, explicitlyRejected: false,
+            hooks: makeHooks(currentTarget: { selected }, saveMetadata: { meta in history.append(meta) })
+        )
+        guard case .pendingVerification = outcome else {
+            return XCTFail("commitSent=true 且无明确拒绝时必须保持待核对，实际 \(outcome)")
+        }
+        XCTAssertTrue(history.items.isEmpty, "结果未定时不得清除或覆盖待核对元数据")
+        XCTAssertEqual(link.commandCount("cloud.commit"), 0)
+        XCTAssertEqual(link.commandCount("cloud.begin"), 0)
+        XCTAssertTrue(link.commandList().allSatisfy { $0 == "status.get" })
+    }
+
+    // MARK: Factory reset evidence-based reconciliation
+
+    private func resetCapableStatus() -> BoardStatus {
+        var status = baseModernStatus()
+        status.caps = 3
+        status.initGeneration = 4
+        status.initComplete = true
+        status.slotDeviceId = "phone-aaaa1111"
+        status.currentDevice = BoardBoundDevice(
+            id: "phone-aaaa1111", label: "测试手机A", connected: true,
+            blocked: false, enabled: true, autoEnabled: true, deviceRev: 1, permissionsKnown: true
+        )
+        status.savedConfig = BoardConfig()
+        status.effectiveConfig = BoardConfig()
+        status.trialState = .unverified
+        status.trialStartedAtMs = 0
+        status.pdpOnline = false
+        status.flow = BoardFlowStatus(
+            todayBytes: 100, windowBytes: 2_000,
+            softBytes: 60 * 1024 * 1024, hardBytes: 80 * 1024 * 1024, tripped: false
+        )
+        status.cloudStateKnown = true
+        return status
+    }
+
+    private func resetBaseline(from status: BoardStatus) -> BoardPendingResetBaseline {
+        BoardPendingResetBaseline(
+            boardId: status.boardId ?? "", bootId: status.bootId ?? "",
+            initGeneration: status.initGeneration ?? 0,
+            cloudRev: status.cloudRev ?? 0, cloudProvisioned: status.cloudProvisioned,
+            lastCommit: status.lastCommit,
+            configRev: status.configRev ?? 0, effectiveRev: status.effectiveRev ?? 0,
+            savedConfig: status.savedConfig ?? BoardConfig(),
+            effectiveConfig: status.effectiveConfig ?? BoardConfig(),
+            phoneId: status.currentDevice?.id ?? "",
+            autoEnabled: status.currentDevice?.autoEnabled ?? false
+        )
+    }
+
+    private func assertResetPending(
+        _ outcome: BoardResetRecoveryOutcome, _ reason: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        guard case .pendingVerification(let detail) = outcome else {
+            return XCTFail("\(reason)，实际 \(outcome)", file: file, line: line)
+        }
+        XCTAssertFalse(detail.isEmpty, file: file, line: line)
+    }
+
+    func testResetRecoveryOnlyWhenFullUnchangedEvidenceProvesNotStarted() {
+        let status = resetCapableStatus()
+        let baseline = resetBaseline(from: status)
+
+        let outcome = BoardResetReconciler.evaluate(
+            status: status, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: true
+        )
+        guard case .notStarted(let detail) = outcome else {
+            return XCTFail("同板、认证通过且状态完全未变时应退出本次待核对，实际 \(outcome)")
+        }
+        XCTAssertTrue(detail.contains("原车辆配置"))
+        XCTAssertTrue(detail.contains("权限"))
+        XCTAssertTrue(detail.contains("不会自动"))
+
+        // App 登录/目标变化会令 board targetMatch=mismatch，但重置判定只认板端未开始证据。
+        var targetChanged = status
+        targetChanged.targetMatch = .mismatch
+        if case .notStarted = BoardResetReconciler.evaluate(
+            status: targetChanged, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: true
+        ) {} else {
+            XCTFail("本地目标变化不应被当成重置已开始的证据")
+        }
+
+        // Not using the stored admin key, missing baseline, or another board must remain pending.
+        assertResetPending(BoardResetReconciler.evaluate(
+            status: status, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: false
+        ), "未确认原管理密钥认证必须保留待核对")
+        assertResetPending(BoardResetReconciler.evaluate(
+            status: status, baseline: nil, expectedBoardId: boardId, authenticatedWithStoredKey: true
+        ), "缺少重置前基线必须保留待核对")
+        assertResetPending(BoardResetReconciler.evaluate(
+            status: status, baseline: baseline, expectedBoardId: "OTHER-BOARD", authenticatedWithStoredKey: true
+        ), "预期板标识不一致必须保留待核对")
+
+        let mutations: [(String, (inout BoardStatus) -> Void)] = [
+            ("换板", { $0.boardId = "OTHER-BOARD" }),
+            ("启动标识变化", { $0.bootId = "boot-other" }),
+            ("初始化代次变化", { $0.initGeneration = 5 }),
+            ("存储降级", { $0.storageState = .degraded }),
+            ("维护中", { $0.maintenance = .reset }),
+            ("维护中 boot", { $0.maintenance = .boot }),
+            ("未初始化完成", { $0.initComplete = false }),
+            ("cloudRev 变化", { $0.cloudRev = 7 }),
+            ("cloudProvisioned 变化", { $0.cloudProvisioned = false }),
+            ("云端状态未知", { $0.cloudStateKnown = false }),
+            ("lastCommit 变化", { $0.lastCommit = BoardLastCommit(batchId: "other", result: .committed, rev: 6) }),
+            ("configRev 变化", { $0.configRev = 4 }),
+            ("effectiveRev 变化", { $0.effectiveRev = 4 }),
+            ("savedConfig 变化", { $0.savedConfig = BoardConfig(unlockDistance: .near, lockDistance: .standard) }),
+            ("effectiveConfig 变化", { $0.effectiveConfig = BoardConfig(unlockDistance: .near, lockDistance: .standard) }),
+            ("手机标识变化", { $0.currentDevice = BoardBoundDevice(
+                id: "phone-bbbb2222", label: "另一台", connected: true,
+                blocked: false, enabled: true, autoEnabled: true, deviceRev: 1, permissionsKnown: true
+            ) }),
+            ("自动权限变化", { status in
+                guard var device = status.currentDevice else { return }
+                device.autoEnabled = false
+                status.currentDevice = device
+            }),
+        ]
+        for (name, mutate) in mutations {
+            var altered = status
+            mutate(&altered)
+            assertResetPending(BoardResetReconciler.evaluate(
+                status: altered, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: true
+            ), "\(name)时不得确认重置未开始")
+        }
+    }
+
+    func testLegacyPendingResetRecoveryRequiresSnapshotAndSameIdentifiers() {
+        let status = resetCapableStatus()
+        let snapshot = BoardHomeSnapshot(status: status, receivedAtMs: 1)
+        XCTAssertNotNil(snapshot)
+        guard let snapshot else { return }
+        let outcome = BoardResetReconciler.evaluate(
+            status: status, baseline: nil, expectedBoardId: boardId,
+            authenticatedWithStoredKey: true,
+            legacyBootId: status.bootId, legacyGeneration: status.initGeneration,
+            legacySnapshot: snapshot
+        )
+        if case .notStarted = outcome {} else {
+            XCTFail("旧版记录同板同 boot/代次且快照一致时应可恢复，实际 \(outcome)")
+        }
+        assertResetPending(BoardResetReconciler.evaluate(
+            status: status, baseline: nil, expectedBoardId: boardId,
+            authenticatedWithStoredKey: true,
+            legacyBootId: "boot-other", legacyGeneration: status.initGeneration,
+            legacySnapshot: snapshot
+        ), "旧版记录 bootId 不一致不得恢复")
+        assertResetPending(BoardResetReconciler.evaluate(
+            status: status, baseline: nil, expectedBoardId: boardId,
+            authenticatedWithStoredKey: true,
+            legacyBootId: status.bootId, legacyGeneration: 9,
+            legacySnapshot: snapshot
+        ), "旧版记录初始化代次不一致不得恢复")
+        assertResetPending(BoardResetReconciler.evaluate(
+            status: status, baseline: nil, expectedBoardId: boardId,
+            authenticatedWithStoredKey: true,
+            legacyBootId: status.bootId, legacyGeneration: status.initGeneration,
+            legacySnapshot: nil
+        ), "旧版记录缺少已核对快照时不得恢复")
+
+        var changed = status
+        changed.slotDeviceId = "phone-bbbb2222"
+        changed.currentDevice = BoardBoundDevice(
+            id: "phone-bbbb2222", label: "另一台", connected: true,
+            blocked: false, enabled: true, autoEnabled: true, deviceRev: 1, permissionsKnown: true
+        )
+        assertResetPending(BoardResetReconciler.evaluate(
+            status: changed, baseline: nil, expectedBoardId: boardId,
+            authenticatedWithStoredKey: true,
+            legacyBootId: status.bootId, legacyGeneration: status.initGeneration,
+            legacySnapshot: snapshot
+        ), "旧版记录手机权限快照不一致不得恢复")
+    }
+
     private func assertPending(_ outcome: BoardCloudWriteOutcome, file: StaticString = #filePath, line: UInt = #line) {
         if case .pendingVerification = outcome {
             return
@@ -385,28 +717,117 @@ final class BoardKeyTransactionTests: XCTestCase {
             batchId: "clear-1", baseRev: 7, kind: .clear, boardId: boardId,
             targetDigest: target().digest, previousProvisioned: true, commitSent: true, createdAtMs: 1
         )
-        XCTAssertEqual(BoardCloudReconciler.evaluateClear(status: clearStatus, metadata: clearMeta), .cleared(cloudRev: 8))
+        XCTAssertEqual(BoardCloudReconciler.evaluateClear(status: clearStatus, metadata: clearMeta, currentTarget: target()), .cleared(cloudRev: 8))
 
         var stillProvisioned = clearStatus
         stillProvisioned.cloudProvisioned = true
-        if case .pendingVerification = BoardCloudReconciler.evaluateClear(status: stillProvisioned, metadata: clearMeta) {} else {
+        if case .pendingVerification = BoardCloudReconciler.evaluateClear(status: stillProvisioned, metadata: clearMeta, currentTarget: target()) {} else {
             XCTFail("cloudProvisioned 仍为 true 时不得报清除成功")
         }
         var wrongResult = clearStatus
         wrongResult.lastCommit = BoardLastCommit(batchId: "clear-1", result: .committed, rev: 8)
-        if case .pendingVerification = BoardCloudReconciler.evaluateClear(status: wrongResult, metadata: clearMeta) {} else {
+        if case .pendingVerification = BoardCloudReconciler.evaluateClear(status: wrongResult, metadata: clearMeta, currentTarget: target()) {} else {
             XCTFail("lastCommit 非 cleared 时不得报清除成功")
         }
         var degradedClear = clearStatus
         degradedClear.storageState = .degraded
-        if case .pendingVerification = BoardCloudReconciler.evaluateClear(status: degradedClear, metadata: clearMeta) {} else {
+        if case .pendingVerification = BoardCloudReconciler.evaluateClear(status: degradedClear, metadata: clearMeta, currentTarget: target()) {} else {
             XCTFail("storageState=degraded 时不得报清除成功")
         }
     }
 
+
+    func testClearReconcileRequiresCurrentTargetExceptLegacyMarker() async throws {
+        var status = baseModernStatus()
+        status.cloudRev = 8
+        status.cloudProvisioned = false
+        status.cloudStateKnown = true
+        status.lastCommit = BoardLastCommit(batchId: "clear-target", result: .cleared, rev: 8)
+        let selected = target()
+        let metadata = BoardPendingCloudOp(
+            batchId: "clear-target", baseRev: 7, kind: .clear, boardId: boardId,
+            targetDigest: selected.digest, previousProvisioned: true, commitSent: true, createdAtMs: 1
+        )
+
+        XCTAssertEqual(
+            BoardCloudReconciler.evaluateClear(status: status, metadata: metadata, currentTarget: selected),
+            .cleared(cloudRev: 8)
+        )
+        if case .targetMismatch = BoardCloudReconciler.evaluateClear(
+            status: status, metadata: metadata, currentTarget: target(epoch: "epoch-2")
+        ) {} else {
+            XCTFail("清除记录不得复用跨身份 epoch 的当前目标")
+        }
+        if case .targetMismatch = BoardCloudReconciler.evaluateClear(
+            status: status, metadata: metadata, currentTarget: nil
+        ) {} else {
+            XCTFail("正常清除记录缺少当前目标时必须保持待核对")
+        }
+
+        var legacy = metadata
+        legacy.targetDigest = "clear"
+        XCTAssertEqual(
+            BoardCloudReconciler.evaluateClear(status: status, metadata: legacy, currentTarget: nil),
+            .cleared(cloudRev: 8)
+        )
+    }
+
+    func testClearReconcileDoesNotUseStaleLocalTarget() async throws {
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: vin, account: account, provisioned: false, cloudRev: 7)
+        link.setStatus("lastCommit", ["batchId": "clear-stale", "result": "cleared", "rev": 7])
+        let selected = target()
+        let metadata = BoardPendingCloudOp(
+            batchId: "clear-stale", baseRev: 6, kind: .clear, boardId: boardId,
+            targetDigest: selected.digest, previousProvisioned: true, commitSent: true, createdAtMs: 1
+        )
+        let history = MetadataHistoryBox()
+        let outcome = await BoardKeyService(link: link).reconcileCloud(
+            metadata: metadata,
+            hooks: makeHooks(
+                currentTarget: { target(epoch: "epoch-2") },
+                saveMetadata: { item in history.append(item) }
+            )
+        )
+        guard case .targetMismatch = outcome else {
+            return XCTFail("自动 clear 对账必须拒绝跨身份目标，实际 \(outcome)")
+        }
+        XCTAssertTrue(history.items.isEmpty)
+        XCTAssertTrue(link.commandList().isEmpty, "目标不一致时不应读取或重发 clear")
+    }
+
+    func testClearSendThenFinalizeSaveFailureKeepsPendingAndDoesNotReplay() async throws {
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: vin, account: account, provisioned: true, cloudRev: 6)
+        let selected = target()
+        let history = MetadataHistoryBox()
+        let outcome = try await BoardKeyService(link: link).clearCloudVerified(
+            batchId: UUID().uuidString, expectedBoardId: boardId, expectedBaseRev: 6,
+            hooks: makeHooks(currentTarget: { selected }, saveMetadata: { item in
+                history.append(item)
+                if item == nil { throw BoardKeyError(code: .busy) }
+            })
+        )
+        guard case .pendingVerification = outcome else {
+            return XCTFail("cloud.clear 已发送但收尾保存失败必须保持待核对，实际 \(outcome)")
+        }
+        XCTAssertEqual(link.commandCount("cloud.clear"), 1)
+        let metadata = try XCTUnwrap(history.items.compactMap { $0 }.last)
+
+        let second = await BoardKeyService(link: link).reconcileCloud(
+            metadata: metadata,
+            hooks: makeHooks(currentTarget: { selected }, saveMetadata: { _ in
+                throw BoardKeyError(code: .busy)
+            })
+        )
+        if case .pendingVerification = second {} else {
+            XCTFail("收尾仍失败时不得清除待核对记录，实际 \(second)")
+        }
+        XCTAssertEqual(link.commandCount("cloud.clear"), 1, "只读重核不得重发 cloud.clear")
+    }
     func testLegacyBoardAndPreflightAndSessionGuardRefusals() async throws {
-        // caps < 2 (and missing caps) -> zero unreliable writes or clear.
-        for capsValue in [1, NSNull()] as [Any] {
+        // Only caps 3 supports credential changes, even if caps 2 supports OTA.
+        for capsValue in [1, 2, 4, NSNull()] as [Any] {
             let link = SimulatedBoardLink()
             link.setStatus("caps", capsValue)
             let service = BoardKeyService(link: link)
@@ -436,7 +857,8 @@ final class BoardKeyTransactionTests: XCTestCase {
         let cases: [(String, Int, String?, String?)] = [
             ("OTHER-BOARD", 4, "normal", "ok"),
             (boardId, 99, "normal", "ok"),
-            (boardId, 4, "calibration", "ok"),
+
+            (boardId, 4, "boot", "ok"),
             (boardId, 4, "ota", "ok"),
             (boardId, 4, "normal", "degraded"),
         ]
@@ -542,6 +964,34 @@ final class BoardKeyTransactionTests: XCTestCase {
             otaState: otaState,
             lastOta: lastResult.map { BoardLastOta(attemptId: attemptId, targetBuildId: targetBuildId, result: $0) }
         )
+    }
+
+    func testFirstInstallRequiresItsOwnProofAndNewInitializationNotLastOta() {
+        var meta = otaMetadata()
+        meta.firstInstall = true
+        var s = otaStatus()
+        s.caps = 3
+        s.initGeneration = 1
+        s.initComplete = true
+        let success = BoardOtaCheckResult.confirmed(version: "5.0.0")
+        XCTAssertNotEqual(BoardOtaVerifier.evaluate(status: s, metadata: meta), success)
+        s.lastOta = nil
+        s.installProof = BoardInstallProof(attemptId: meta.attemptId, targetBuildId: meta.targetBuildId)
+        XCTAssertEqual(BoardOtaVerifier.evaluate(status: s, metadata: meta), success)
+        let corruptions: [(inout BoardStatus) -> Void] = [
+            { $0.boardId = "other" }, { $0.bootId = meta.preBootId }, { $0.initGeneration = 0 },
+            { $0.initComplete = false }, { $0.storageState = .degraded }, { $0.maintenance = .reset },
+            { $0.runningProject = "other" }, { $0.runningBuildId = meta.beforeBuildId },
+            { $0.otaState = .PENDING_VERIFY }, { $0.caps = 2 },
+            { $0.installProof = BoardInstallProof(attemptId: "old", targetBuildId: meta.targetBuildId) },
+        ]
+        for corrupt in corruptions {
+            var altered = s
+            corrupt(&altered)
+            XCTAssertNotEqual(BoardOtaVerifier.evaluate(status: altered, metadata: meta), success)
+        }
+        meta.firstInstall = false
+        XCTAssertNotEqual(BoardOtaVerifier.evaluate(status: s, metadata: meta), success)
     }
 
     func testOtaVerifierSuccessAndRollbackStrictMatrix() {
@@ -658,6 +1108,71 @@ final class BoardKeyTransactionTests: XCTestCase {
         XCTAssertEqual(BoardOtaVerifier.phase(for: .confirmed(version: "5.0.0")), .done("5.0.0"))
         if case .pendingVerification = BoardOtaVerifier.phase(for: .stillStarting("等待中")) {} else {
             XCTFail("stillStarting 映射为 pendingVerification")
+        }
+    }
+
+    func testOtaFailedTerminalRequiresCompleteOrdinaryProof() {
+        var metadata = otaMetadata()
+        metadata.firstInstall = false
+        metadata.previousGeneration = 7
+        let originalBuild = String(repeating: "a", count: 64)
+        var status = otaStatus(build: originalBuild, lastResult: .failed)
+        status.caps = 3
+        status.initGeneration = 7
+        status.initComplete = true
+
+        let terminal = BoardOtaCheckResult.failed(detail: "本次升级失败，仍运行原固件")
+        XCTAssertEqual(BoardOtaVerifier.evaluate(status: status, metadata: metadata), terminal)
+        XCTAssertEqual(BoardOtaVerifier.phase(for: terminal), .failed("本次升级失败，仍运行原固件"))
+
+        let corruptions: [(String, (inout BoardStatus) -> Void)] = [
+            ("错板", { $0.boardId = "OTHER" }),
+            ("同一启动", { $0.bootId = metadata.preBootId }),
+            ("首次换代协议", { $0.caps = 2 }),
+            ("初始化未完成", { $0.initComplete = false }),
+            ("初始化代次变化", { $0.initGeneration = 8 }),
+            ("原工程不符", { $0.runningProject = "other_project" }),
+            ("目标仍在运行", { $0.runningBuildId = metadata.targetBuildId }),
+            ("镜像状态未知", { $0.otaState = .UNKNOWN }),
+            ("存储异常", { $0.storageState = .degraded }),
+            ("仍在维护", { $0.maintenance = .ota }),
+            ("旧尝试", { $0.lastOta = BoardLastOta(attemptId: "attempt-old", targetBuildId: metadata.targetBuildId, result: .failed) }),
+        ]
+        for (label, corrupt) in corruptions {
+            var altered = status
+            corrupt(&altered)
+            if case .pendingVerification = BoardOtaVerifier.evaluate(status: altered, metadata: metadata) {
+                continue
+            }
+            XCTFail("\(label) 证据不完整时不得解除普通 OTA 冻结")
+        }
+
+        var noEnd = metadata
+        noEnd.otaEndSent = false
+        if case .pendingVerification = BoardOtaVerifier.evaluate(status: status, metadata: noEnd) {} else {
+            XCTFail("未记录 ota.end 提交不得判明确失败")
+        }
+        var noGeneration = metadata
+        noGeneration.previousGeneration = nil
+        if case .pendingVerification = BoardOtaVerifier.evaluate(status: status, metadata: noGeneration) {} else {
+            XCTFail("缺少初始化代次不得判明确失败")
+        }
+        var firstInstall = metadata
+        firstInstall.firstInstall = true
+        if case .pendingVerification = BoardOtaVerifier.evaluate(status: status, metadata: firstInstall) {} else {
+            XCTFail("首次换代不得套用普通 OTA 失败收尾")
+        }
+        var sameBuild = metadata
+        sameBuild.targetBuildId = originalBuild
+        status.lastOta = BoardLastOta(attemptId: sameBuild.attemptId, targetBuildId: originalBuild, result: .failed)
+        if case .pendingVerification = BoardOtaVerifier.evaluate(status: status, metadata: sameBuild) {} else {
+            XCTFail("目标构建与原运行构建相同不得解除冻结")
+        }
+        status.lastOta = BoardLastOta(attemptId: metadata.attemptId, targetBuildId: metadata.targetBuildId, result: .failed)
+        var pending = status
+        pending.otaState = .PENDING_VERIFY
+        if case .stillStarting = BoardOtaVerifier.evaluate(status: pending, metadata: metadata) {} else {
+            XCTFail("PENDING_VERIFY 仍需等待，不得判明确失败")
         }
     }
 

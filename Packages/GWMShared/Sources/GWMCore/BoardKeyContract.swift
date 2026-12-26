@@ -5,85 +5,36 @@ import Security
 
 // MARK: - Contract models (管理 GATT 契约 v1, docs/gatt-contract.md)
 
-public enum BoardHidMode: Int, CaseIterable, Codable, Sendable {
-    case keyboard = 0
-    case gamepad = 1
-    case mouse = 2
+public enum BoardDistance: String, CaseIterable, Codable, Comparable, Sendable, Hashable {
+    case near, standard, far
 
     public var title: String {
         switch self {
-        case .keyboard: return "键盘"
-        case .gamepad: return "手柄"
-        case .mouse: return "鼠标"
+        case .near: return "近"
+        case .standard: return "标准"
+        case .far: return "远"
+        }
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        switch lhs {
+        case .near: return rhs != .near
+        case .standard: return rhs == .far
+        case .far: return false
         }
     }
 }
 
 public struct BoardConfig: Codable, Equatable, Sendable {
-    public var enterRssi: Int
-    public var exitRssi: Int
-    public var enterHoldS: Int
-    public var exitHoldS: Int
-    public var coolDownS: Int
-    public var unlockWindowMax: Int
-    public var hidMode: Int
-    public var flowSoftBytes: Int
-    public var flowHardBytes: Int
+    public var unlockDistance: BoardDistance
+    public var lockDistance: BoardDistance
 
-    public static let flowLimitCeilingBytes = 100 * 1024 * 1024
-    public static let unlockWindowRange = 1 ... 4
-
-    public static let recommended = BoardConfig(
-        enterRssi: -65, exitRssi: -71, enterHoldS: 3, exitHoldS: 5, coolDownS: 30,
-        unlockWindowMax: 4, hidMode: BoardHidMode.gamepad.rawValue,
-        flowSoftBytes: 60 * 1024 * 1024, flowHardBytes: 80 * 1024 * 1024
-    )
-
-    public init(
-        enterRssi: Int, exitRssi: Int, enterHoldS: Int, exitHoldS: Int, coolDownS: Int,
-        unlockWindowMax: Int, hidMode: Int, flowSoftBytes: Int, flowHardBytes: Int
-    ) {
-        self.enterRssi = enterRssi
-        self.exitRssi = exitRssi
-        self.enterHoldS = enterHoldS
-        self.exitHoldS = exitHoldS
-        self.coolDownS = coolDownS
-        self.unlockWindowMax = unlockWindowMax
-        self.hidMode = hidMode
-        self.flowSoftBytes = flowSoftBytes
-        self.flowHardBytes = flowHardBytes
+    public init(unlockDistance: BoardDistance = .standard, lockDistance: BoardDistance = .standard) {
+        self.unlockDistance = unlockDistance
+        self.lockDistance = lockDistance
     }
 
-    public var hidTitle: String { BoardHidMode(rawValue: hidMode)?.title ?? "未知" }
-
-    /// Legacy boards persisted 5..10 while command_gate only supports 1..4.
-    /// Returns the migrated draft and the original value when a migration happened.
-    public func migratingUnlockWindow() -> (config: BoardConfig, migratedFrom: Int?) {
-        guard unlockWindowMax > Self.unlockWindowRange.upperBound else { return (self, nil) }
-        var copy = self
-        copy.unlockWindowMax = Self.unlockWindowRange.upperBound
-        return (copy, unlockWindowMax)
-    }
-
-    /// Returns a user-facing Chinese message when invalid, nil when valid.
-    public func validationError() -> String? {
-        if enterRssi < -120 || enterRssi > 0 { return "进入阈值应在 -120 到 0 dBm 之间。" }
-        if exitRssi < -120 || exitRssi > 0 { return "离开阈值应在 -120 到 0 dBm 之间。" }
-        if enterRssi <= exitRssi { return "进入阈值必须高于离开阈值（滞回）。" }
-        if enterHoldS < 1 || enterHoldS > 60 { return "进入保持时间应在 1 到 60 秒之间。" }
-        if exitHoldS < 1 || exitHoldS > 60 { return "离开保持时间应在 1 到 60 秒之间。" }
-        if coolDownS < 0 || coolDownS > 600 { return "解锁冷却应在 0 到 600 秒之间。" }
-        if !Self.unlockWindowRange.contains(unlockWindowMax) { return "解锁次数上限应在 1 到 4 次之间。" }
-        if BoardHidMode(rawValue: hidMode) == nil { return "HID 类型无效。" }
-        if flowSoftBytes <= 0 || flowHardBytes <= 0 { return "流量上限必须大于 0。" }
-        if flowHardBytes <= flowSoftBytes { return "流量硬上限必须大于软上限。" }
-        if flowHardBytes > Self.flowLimitCeilingBytes { return "流量硬上限不能超过 100 MB。" }
-        return nil
-    }
-
-    public func matchesSavedValues(_ other: BoardConfig) -> Bool {
-        self == other
-    }
+    public var isValid: Bool { unlockDistance <= lockDistance }
 }
 
 public struct BoardFlowStatus: Equatable, Sendable {
@@ -125,7 +76,7 @@ public struct BoardFlowStatus: Equatable, Sendable {
     }
 
     public var stateText: String {
-        if tripped { return "已达上限，需手动解除限制。调高上限或跨日不会自动恢复。" }
+        if tripped { return "已达上限，需手动解除限制。跨日不会自动恢复。" }
         if softExceeded { return "已达到提醒值，仍可使用。" }
         return "正常"
     }
@@ -175,18 +126,14 @@ public struct BoardBoundDevice: Codable, Equatable, Identifiable, Sendable {
     public var connected: Bool
     public var blocked: Bool
     public var enabled: Bool
-    public var allowUnlock: Bool
-    public var allowLock: Bool
-    public var calibrated: Bool
-    public var enterRssi: Int?
-    public var exitRssi: Int?
+    public var autoEnabled: Bool
+    public var deviceRev: Int
     public var permissionsKnown: Bool
 
     public init(
         id: String, label: String, lastSeenMs: Int64? = nil, connected: Bool = false,
-        blocked: Bool = false, enabled: Bool = true, allowUnlock: Bool = true, allowLock: Bool = true,
-        calibrated: Bool = false, enterRssi: Int? = nil, exitRssi: Int? = nil,
-        permissionsKnown: Bool = true
+        blocked: Bool = false, enabled: Bool = true, autoEnabled: Bool = false,
+        deviceRev: Int = 0, permissionsKnown: Bool = false
     ) {
         self.id = id
         self.label = label
@@ -194,46 +141,48 @@ public struct BoardBoundDevice: Codable, Equatable, Identifiable, Sendable {
         self.connected = connected
         self.blocked = blocked
         self.enabled = enabled
-        self.allowUnlock = allowUnlock
-        self.allowLock = allowLock
-        self.calibrated = calibrated
-        self.enterRssi = enterRssi
-        self.exitRssi = exitRssi
-        self.permissionsKnown = permissionsKnown
-    }
-
-    public var calibrationSummary: String {
-        guard calibrated, let enterRssi, let exitRssi else { return "使用通用距离设置" }
-        return "已标定：进入 \(enterRssi) dBm / 离开 \(exitRssi) dBm"
+        self.autoEnabled = autoEnabled
+        self.deviceRev = deviceRev
+        self.permissionsKnown = permissionsKnown && deviceRev > 0
     }
 
     public var stateText: String {
         if connected { return "已连接" }
         if blocked { return "暂时无法连接，请稍后重试" }
-        if !enabled { return "已停用" }
+        if permissionsKnown && !enabled { return "已停用" }
         return lastSeenMs == nil ? "尚未连接" : "已绑定"
     }
 
     public var permissionSummary: String {
         guard permissionsKnown else { return "权限未知，请刷新" }
         if !enabled { return "已停用" }
-        return "解锁\(allowUnlock ? "允许" : "禁止") · 闭锁\(allowLock ? "允许" : "禁止")"
+        return autoEnabled ? "自动解闭锁已开启" : "自动解闭锁已关闭"
     }
 }
 
 public struct BoardDevicePatch: Equatable, Sendable {
     public var id: String
+    public var expectedDeviceRev: Int
+    public var expectedCloudRev: Int
     public var label: String?
     public var enabled: Bool?
-    public var allowUnlock: Bool?
-    public var allowLock: Bool?
+    public var autoEnabled: Bool?
+    public var expectedVin: String?
+    public var expectedAccountId: String?
 
-    public init(id: String, label: String? = nil, enabled: Bool? = nil, allowUnlock: Bool? = nil, allowLock: Bool? = nil) {
+    public init(
+        id: String, expectedDeviceRev: Int, expectedCloudRev: Int,
+        label: String? = nil, enabled: Bool? = nil, autoEnabled: Bool? = nil,
+        expectedVin: String? = nil, expectedAccountId: String? = nil
+    ) {
         self.id = id
+        self.expectedDeviceRev = expectedDeviceRev
+        self.expectedCloudRev = expectedCloudRev
         self.label = label
         self.enabled = enabled
-        self.allowUnlock = allowUnlock
-        self.allowLock = allowLock
+        self.autoEnabled = autoEnabled
+        self.expectedVin = expectedVin
+        self.expectedAccountId = expectedAccountId
     }
 }
 
@@ -264,8 +213,11 @@ public struct BoardLogItem: Equatable, Identifiable, Sendable {
         self.deviceId = deviceId
     }
 
+    /// Restored flash summaries carry no time relative to the current boot.
+    public var isHistory: Bool { kind == "history" }
+
     public var relativeTimeText: String {
-        "T+\(String(format: "%.1f", Double(max(0, atMs)) / 1000.0))s"
+        isHistory ? "历史摘要（本次启动前）" : BoardTimeTracker.relativeText(atMs: atMs)
     }
 
     /// Safe line: relative board time, never 1970, never detail or raw deviceId.
@@ -274,6 +226,7 @@ public struct BoardLogItem: Equatable, Identifiable, Sendable {
     }
 
     public func displayLine(anchor: BoardTimeAnchor?, nowMs: Int64, pageBootId: String? = nil) -> String {
+        if isHistory { return "#\(seq) · \(relativeTimeText) · \(result)" }
         let time = BoardTimeTracker.timeText(atMs: atMs, anchor: anchor, nowMs: nowMs, pageBootId: pageBootId)
         return "#\(seq) · \(time) · \(kind) · \(result)\(bytes > 0 ? " · \(bytes)B" : "")"
     }
@@ -305,42 +258,6 @@ public struct BoardLogPage: Equatable, Sendable {
     }
 }
 
-public struct BoardTokenExpiry: Equatable, Sendable {
-    public let accessExpiresAtMs: Int64?
-    public let securityExpiresAtMs: Int64?
-    public let ok: Bool?
-    public let accessOk: Bool?
-    public let securityOk: Bool?
-
-    public init(
-        accessExpiresAtMs: Int64?, securityExpiresAtMs: Int64?,
-        ok: Bool? = nil, accessOk: Bool? = nil, securityOk: Bool? = nil
-    ) {
-        self.accessExpiresAtMs = accessExpiresAtMs
-        self.securityExpiresAtMs = securityExpiresAtMs
-        self.ok = ok
-        self.accessOk = accessOk
-        self.securityOk = securityOk
-    }
-
-    public var isBusinessSuccess: Bool {
-        ok == true && accessOk == true && securityOk == true
-    }
-
-    public static func expiryText(_ ms: Int64?) -> String {
-        guard let ms, ms > 946_684_800_000 else { return "未提供" }
-        return Date(timeIntervalSince1970: Double(ms) / 1000.0).formatted(date: .numeric, time: .shortened)
-    }
-
-    public var statusSummary: String {
-        if ok == nil { return "未能确认授权续期结果。" }
-        let accessText = accessOk == true ? "成功" : (accessOk == false ? "失败" : "未报告")
-        let securityText = securityOk == true ? "成功" : (securityOk == false ? "失败" : "未报告")
-        let head = isBusinessSuccess ? "续期成功" : (ok == false ? "续期失败" : "部分授权未能确认续期")
-        return "\(head)：登录授权\(accessText)（到期 \(Self.expiryText(accessExpiresAtMs))），车控授权\(securityText)（到期 \(Self.expiryText(securityExpiresAtMs))）。"
-    }
-}
-
 public struct BoardPairWindow: Equatable, Sendable {
     public let remainingMs: Int
     public let expiresAtMs: Int64?
@@ -356,16 +273,16 @@ public struct BoardPairWindow: Equatable, Sendable {
 }
 
 public enum BoardMaintenance: String, Equatable, Sendable {
-    case normal, ota, calibration, reset, provision, boot
+    case normal, ota, reset, provision, boot, pair
 
     public var title: String {
         switch self {
         case .normal: return "正常"
         case .ota: return "固件升级维护"
-        case .calibration: return "标定模式"
         case .reset: return "恢复出厂"
         case .provision: return "配置写入"
         case .boot: return "启动自检"
+        case .pair: return "添加手机交接"
         }
     }
 }
@@ -386,22 +303,11 @@ public enum BoardTargetMatch: String, Equatable, Sendable {
     }
 }
 
-public enum BoardThresholdSource: String, Equatable, Sendable {
-    case global, calibrated
-
-    public var title: String {
-        switch self {
-        case .global: return "全局阈值"
-        case .calibrated: return "本机独立标定优先"
-        }
-    }
-}
-
-public enum BoardLastCommitResult: String, Equatable, Sendable {
+public enum BoardLastCommitResult: String, Codable, Equatable, Sendable {
     case committed, cleared
 }
 
-public struct BoardLastCommit: Equatable, Sendable {
+public struct BoardLastCommit: Codable, Equatable, Sendable {
     public let batchId: String
     public let result: BoardLastCommitResult
     public let rev: Int
@@ -410,16 +316,6 @@ public struct BoardLastCommit: Equatable, Sendable {
         self.batchId = batchId
         self.result = result
         self.rev = rev
-    }
-}
-
-public struct BoardThresholds: Equatable, Sendable {
-    public let enterRssi: Int
-    public let exitRssi: Int
-
-    public init(enterRssi: Int, exitRssi: Int) {
-        self.enterRssi = enterRssi
-        self.exitRssi = exitRssi
     }
 }
 
@@ -443,6 +339,36 @@ public struct BoardLastOta: Equatable, Sendable {
     }
 }
 
+public struct BoardInstallProof: Equatable, Sendable {
+    public let attemptId: String
+    public let targetBuildId: String
+
+    public init(attemptId: String, targetBuildId: String) {
+        self.attemptId = attemptId
+        self.targetBuildId = targetBuildId
+    }
+}
+
+public enum BoardTrialState: String, Sendable {
+    case unverified, active, ended
+}
+
+public enum BoardLastAction: String, Sendable, Codable {
+    case unlockSent, lockSent, unlockFailed, lockFailed, unknown, notSent, cancelled
+
+    public var summary: String {
+        switch self {
+        case .unlockSent: return "解锁请求已发送 · 车门状态未核实"
+        case .lockSent: return "闭锁请求已发送 · 车门状态未核实"
+        case .unlockFailed: return "解锁请求失败，请检查车门"
+        case .lockFailed: return "闭锁请求失败，请检查车门"
+        case .unknown: return "结果未知，请检查车门"
+        case .notSent: return "未发送，请检查车门"
+        case .cancelled: return "已取消，请检查车门"
+        }
+    }
+}
+
 public struct BoardStatus: Equatable, Sendable {
     public var firmwareVersion: String
     public var uptimeMs: Int64
@@ -463,8 +389,6 @@ public struct BoardStatus: Equatable, Sendable {
     public var configRev: Int?
     public var effectiveRev: Int?
     public var cloudRev: Int?
-    public var effectiveThresholds: BoardThresholds?
-    public var thresholdSource: BoardThresholdSource?
     public var activeHidMode: Int?
     public var pendingRestart: Bool?
     public var lastCommit: BoardLastCommit?
@@ -476,8 +400,19 @@ public struct BoardStatus: Equatable, Sendable {
     public var otaState: BoardOtaState?
     public var lastOta: BoardLastOta?
     public var pairRemainingMs: Int?
-    public var calRemainingMs: Int?
     public var logSeq: UInt64?
+    public var savedConfig: BoardConfig?
+    public var effectiveConfig: BoardConfig?
+    public var currentDevice: BoardBoundDevice?
+    public var initGeneration: Int?
+    public var initComplete: Bool?
+    public var installProof: BoardInstallProof?
+    public var trialState: BoardTrialState?
+    public var trialStartedAtMs: Int64?
+    public var pdpOnline: Bool?
+    public var trialWaitingForTime: Bool?
+    public var lastAction: BoardLastAction?
+    public var cloudStateKnown: Bool
 
     public init(
         firmwareVersion: String, uptimeMs: Int64, hidMode: Int, slotDeviceId: String?,
@@ -486,13 +421,17 @@ public struct BoardStatus: Equatable, Sendable {
         caps: Int? = nil, boardId: String? = nil, bootId: String? = nil,
         maintenance: BoardMaintenance? = nil, storageState: BoardStorageState? = nil,
         configRev: Int? = nil, effectiveRev: Int? = nil, cloudRev: Int? = nil,
-        effectiveThresholds: BoardThresholds? = nil, thresholdSource: BoardThresholdSource? = nil,
         activeHidMode: Int? = nil, pendingRestart: Bool? = nil,
         lastCommit: BoardLastCommit? = nil, vehicleHint: String? = nil,
         targetMatch: BoardTargetMatch? = nil, controlReady: Bool? = nil,
         runningProject: String? = nil, runningBuildId: String? = nil,
         otaState: BoardOtaState? = nil, lastOta: BoardLastOta? = nil,
-        pairRemainingMs: Int? = nil, calRemainingMs: Int? = nil, logSeq: UInt64? = nil
+        pairRemainingMs: Int? = nil, logSeq: UInt64? = nil,
+        savedConfig: BoardConfig? = nil, effectiveConfig: BoardConfig? = nil, currentDevice: BoardBoundDevice? = nil,
+        initGeneration: Int? = nil, initComplete: Bool? = nil, installProof: BoardInstallProof? = nil,
+        trialState: BoardTrialState? = nil, trialStartedAtMs: Int64? = nil, pdpOnline: Bool? = nil,
+        trialWaitingForTime: Bool? = nil,
+        lastAction: BoardLastAction? = nil, cloudStateKnown: Bool = true
     ) {
         self.firmwareVersion = firmwareVersion
         self.uptimeMs = uptimeMs
@@ -513,8 +452,6 @@ public struct BoardStatus: Equatable, Sendable {
         self.configRev = configRev
         self.effectiveRev = effectiveRev
         self.cloudRev = cloudRev
-        self.effectiveThresholds = effectiveThresholds
-        self.thresholdSource = thresholdSource
         self.activeHidMode = activeHidMode
         self.pendingRestart = pendingRestart
         self.lastCommit = lastCommit
@@ -526,15 +463,45 @@ public struct BoardStatus: Equatable, Sendable {
         self.otaState = otaState
         self.lastOta = lastOta
         self.pairRemainingMs = pairRemainingMs
-        self.calRemainingMs = calRemainingMs
         self.logSeq = logSeq
+        self.savedConfig = savedConfig
+        self.effectiveConfig = effectiveConfig
+        self.currentDevice = currentDevice
+        self.initGeneration = initGeneration
+        self.initComplete = initComplete
+        self.installProof = installProof
+        self.trialState = trialState
+        self.trialStartedAtMs = trialStartedAtMs
+        self.pdpOnline = pdpOnline
+        self.trialWaitingForTime = trialWaitingForTime
+        self.lastAction = lastAction
+        self.cloudStateKnown = cloudStateKnown
     }
 
-    /// Capability-based gate: only caps >= 2 enables verified transactions.
-    public var isModernBoard: Bool { (caps ?? 0) >= 2 }
+    public var isModernBoard: Bool { caps == 2 || caps == 3 }
 
-    public var hidTitle: String { BoardHidMode(rawValue: hidMode)?.title ?? "未知" }
-    public var activeHidTitle: String { BoardHidMode(rawValue: activeHidMode ?? hidMode)?.title ?? "未知" }
+    public var initialized: Bool { caps == 3 && initComplete == true && (initGeneration ?? 0) > 0 }
+
+    /// Incomplete observations can be displayed but cannot be used as a write baseline.
+    public var hasCompletePolicy: Bool {
+        guard initialized, let boardId, !boardId.isEmpty, let bootId, !bootId.isEmpty,
+              let phone = currentDevice, phone.id == slotDeviceId, !phone.id.isEmpty,
+              phone.connected, phone.permissionsKnown, phone.deviceRev > 0,
+              let savedConfig, savedConfig.isValid, let effectiveConfig, effectiveConfig.isValid,
+              let configRev, configRev > 0, let effectiveRev, effectiveRev > 0, effectiveRev <= configRev,
+              configRev != effectiveRev || savedConfig == effectiveConfig,
+              cloudStateKnown, cloudRev != nil, controlReady != nil, targetMatch != nil,
+              storageState != nil, maintenance != nil, flow != nil, pdpOnline != nil,
+              let trialState, let start = trialStartedAtMs else { return false }
+        return trialState == .unverified ? start == 0 : start > 0
+    }
+
+    /// caps 2 supplies the verified OTA baseline independently of the caps 3 policy.
+    public var hasUpgradeBaseline: Bool {
+        (caps == 2 || hasCompletePolicy) && boardId?.isEmpty == false && bootId?.isEmpty == false
+            && runningProject == "gwmkey_c3" && runningBuildId?.isEmpty == false
+            && otaState == .VALID && storageState == .ok && maintenance == .normal
+    }
 
     public var tokenSummary: String {
         guard cloudProvisioned else { return "未写入云端凭据" }
@@ -597,6 +564,12 @@ public enum BoardJSON {
         return UInt64(raw)
     }
 
+    /// Unlike legacy counters, revisions used for writes cannot be numeric strings or booleans.
+    public static func revision(_ value: Any?) -> Int? {
+        guard value is NSNumber, let number = int(value), number >= 0 else { return nil }
+        return number
+    }
+
     private static func normalizedBuildId(_ value: Any?) -> String? {
         guard let raw = string(value), BoardKeyAuth.isHex(raw, count: 64) else { return nil }
         return raw.lowercased()
@@ -625,9 +598,11 @@ public enum BoardJSON {
                   let batchId = string(c["batchId"]), !batchId.isEmpty,
                   let resultRaw = string(c["result"]),
                   let result = BoardLastCommitResult(rawValue: resultRaw),
-                  let rev = int(c["rev"]) else { return nil }
+                  let rev = revision(c["rev"]) else { return nil }
             return BoardLastCommit(batchId: batchId, result: result, rev: rev)
         }()
+        // A malformed receipt is not evidence that there was no receipt.
+        if let raw = d["lastCommit"], !(raw is NSNull), lastCommit == nil { return nil }
         let lastOta: BoardLastOta? = {
             guard let o = dict(d["lastOta"]),
                   let attemptId = string(o["attemptId"]), !attemptId.isEmpty,
@@ -636,18 +611,26 @@ public enum BoardJSON {
                   let result = BoardLastOtaResult(rawValue: resultRaw) else { return nil }
             return BoardLastOta(attemptId: attemptId, targetBuildId: target, result: result)
         }()
-        let thresholds: BoardThresholds? = {
-            guard let t = dict(d["effectiveThresholds"]),
-                  let enter = int(t["enterRssi"]), let exit = int(t["exitRssi"]) else { return nil }
-            return BoardThresholds(enterRssi: enter, exitRssi: exit)
+        let caps = revision(d["caps"])
+        let supportsDistances = caps == 3
+        let slot = string(d["slotDeviceId"])
+        let current = supportsDistances ? device(d["currentDevice"]) : nil
+        let generation: Int? = supportsDistances ? revision(d["initGeneration"]).flatMap { $0 > 0 ? $0 : nil } : nil
+        let proof: BoardInstallProof? = {
+            guard supportsDistances, let fields = dict(d["installProof"]), fields.count == 2,
+                  let attempt = string(fields["attemptId"]), !attempt.isEmpty,
+                  let target = normalizedBuildId(fields["targetBuildId"]) else { return nil }
+            return BoardInstallProof(attemptId: attempt, targetBuildId: target)
         }()
+        let trial = supportsDistances ? string(d["trialState"]).flatMap(BoardTrialState.init(rawValue:)) : nil
+        let started: Int64? = supportsDistances ? revision(d["trialStartedAtMs"]).map { Int64($0) } : nil
         let maintenance = string(d["maintenance"]).flatMap(BoardMaintenance.init(rawValue:))
         let storageState = string(d["storageState"]).flatMap(BoardStorageState.init(rawValue:))
         return BoardStatus(
             firmwareVersion: string(d["fwVersion"]) ?? "未知",
             uptimeMs: int64(d["uptimeMs"]) ?? 0,
             hidMode: int(d["hidMode"]) ?? 0,
-            slotDeviceId: string(d["slotDeviceId"]) ?? string(d["connectedPhone"]),
+            slotDeviceId: slot ?? string(d["connectedPhone"]),
             blockedCount: array(d["blockedDevices"])?.count ?? int(d["blockedCount"]) ?? 0,
             cloudProvisioned: bool(d["cloudProvisioned"]) ?? false,
             accessTokenDays: int(tokens?["accessDays"]),
@@ -655,16 +638,14 @@ public enum BoardJSON {
             flow: flow,
             lastEvent: joined(dict(d["lastEvent"]), fallback: d["lastEvent"]),
             lastCommand: joined(dict(d["lastCommand"]), fallback: d["lastCommand"]),
-            caps: int(d["caps"]),
+            caps: caps,
             boardId: string(d["boardId"]),
             bootId: string(d["bootId"]),
             maintenance: maintenance,
             storageState: storageState,
-            configRev: int(d["configRev"]),
-            effectiveRev: int(d["effectiveRev"]),
-            cloudRev: int(d["cloudRev"]),
-            effectiveThresholds: thresholds,
-            thresholdSource: string(d["thresholdSource"]).flatMap(BoardThresholdSource.init(rawValue:)),
+            configRev: supportsDistances ? revision(d["configRev"]) : int(d["configRev"]),
+            effectiveRev: supportsDistances ? revision(d["effectiveRev"]) : int(d["effectiveRev"]),
+            cloudRev: supportsDistances ? revision(d["cloudRev"]) : int(d["cloudRev"]),
             activeHidMode: int(d["activeHidMode"]),
             pendingRestart: bool(d["pendingRestart"]),
             lastCommit: lastCommit,
@@ -676,44 +657,48 @@ public enum BoardJSON {
             otaState: string(d["otaState"]).flatMap(BoardOtaState.init(rawValue:)),
             lastOta: lastOta,
             pairRemainingMs: int(d["pairRemainingMs"]),
-            calRemainingMs: int(d["calRemainingMs"]),
-            logSeq: uint64(d["logSeq"])
+            logSeq: uint64(d["logSeq"]),
+            savedConfig: supportsDistances ? distances(d["unlockDistance"], d["lockDistance"]) : nil,
+            effectiveConfig: supportsDistances ? distances(d["effectiveUnlockDistance"], d["effectiveLockDistance"]) : nil,
+            currentDevice: current?.id == slot ? current : nil,
+            initGeneration: generation, initComplete: supportsDistances ? strictBool(d["initComplete"]) : nil,
+            installProof: proof, trialState: trial, trialStartedAtMs: started,
+            pdpOnline: supportsDistances ? strictBool(d["pdpOnline"]) : nil,
+            trialWaitingForTime: supportsDistances ? strictBool(d["trialWaitingForTime"]) : nil,
+            lastAction: supportsDistances ? string(d["lastAction"]).flatMap(BoardLastAction.init(rawValue:)) : nil,
+            cloudStateKnown: strictBool(d["cloudProvisioned"]) != nil
         )
+    }
+
+    private static func distances(_ unlock: Any?, _ lock: Any?) -> BoardConfig? {
+        guard let unlock = string(unlock).flatMap(BoardDistance.init(rawValue:)),
+              let lock = string(lock).flatMap(BoardDistance.init(rawValue:)) else { return nil }
+        let config = BoardConfig(unlockDistance: unlock, lockDistance: lock)
+        return config.isValid ? config : nil
     }
 
     public static func config(_ data: Any?) -> BoardConfig? {
-        guard let d = dict(data) else { return nil }
-        guard let enter = int(d["enterRssi"]), let exit = int(d["exitRssi"]),
-              let enterHold = int(d["enterHoldS"]), let exitHold = int(d["exitHoldS"]),
-              let coolDown = int(d["coolDownS"]), let unlockMax = int(d["unlockWindowMax"]),
-              let hid = int(d["hidMode"]),
-              let soft = int(d["flowSoft"] ?? d["flowSoftBytes"]),
-              let hard = int(d["flowHard"] ?? d["flowHardBytes"]) else { return nil }
-        return BoardConfig(
-            enterRssi: enter, exitRssi: exit, enterHoldS: enterHold, exitHoldS: exitHold,
-            coolDownS: coolDown, unlockWindowMax: unlockMax, hidMode: hid, flowSoftBytes: soft, flowHardBytes: hard
-        )
+        guard let d = dict(data), d.count == 3, revision(d["configRev"]) != nil else { return nil }
+        return distances(d["unlockDistance"], d["lockDistance"])
     }
 
     public static func device(_ value: Any?) -> BoardBoundDevice? {
-        guard let d = dict(value), let id = string(d["id"]), !id.isEmpty else { return nil }
-        let enabled = bool(d["enabled"])
-        let allowUnlock = bool(d["allowUnlock"])
-        let allowLock = bool(d["allowLock"])
-        let permissionsKnown = enabled != nil && allowUnlock != nil && allowLock != nil
+        guard let d = dict(value), let id = string(d["id"]),
+              !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let label = string(d["label"])
+        let connected = strictBool(d["connected"])
+        let blocked = strictBool(d["blocked"])
+        let enabled = strictBool(d["enabled"])
+        let autoEnabled = strictBool(d["autoEnabled"])
+        let deviceRev = revision(d["deviceRev"]) ?? 0
+        // Legacy and mixed records remain readable, never editable or implicitly authorized.
+        let fields: Set<String> = ["id", "label", "lastSeenMs", "connected", "blocked", "enabled", "autoEnabled", "deviceRev"]
+        let known = label != nil && connected != nil && blocked != nil && enabled != nil && autoEnabled != nil
+            && deviceRev > 0 && fields.isSuperset(of: d.keys)
         return BoardBoundDevice(
-            id: id,
-            label: string(d["label"]) ?? String(id.prefix(6)),
-            lastSeenMs: int64(d["lastSeenMs"]),
-            connected: bool(d["connected"]) ?? false,
-            blocked: bool(d["blocked"]) ?? false,
-            enabled: enabled ?? false,
-            allowUnlock: allowUnlock ?? false,
-            allowLock: allowLock ?? false,
-            calibrated: bool(d["calibrated"]) ?? false,
-            enterRssi: int(d["enterRssi"]),
-            exitRssi: int(d["exitRssi"]),
-            permissionsKnown: permissionsKnown
+            id: id, label: label ?? String(id.prefix(6)), lastSeenMs: int64(d["lastSeenMs"]),
+            connected: connected ?? false, blocked: blocked ?? false, enabled: enabled ?? false,
+            autoEnabled: autoEnabled ?? false, deviceRev: deviceRev, permissionsKnown: known
         )
     }
 
@@ -721,7 +706,7 @@ public enum BoardJSON {
         guard let list = array(data) ?? array(dict(data)?["items"]) else { return nil }
         var result: [BoardBoundDevice] = []
         for raw in list {
-            guard let parsed = device(raw) else { return nil }
+            guard let parsed = device(raw), !result.contains(where: { $0.id == parsed.id }) else { return nil }
             result.append(parsed)
         }
         return result
@@ -795,22 +780,6 @@ public enum BoardJSON {
     }
 }
 
-// MARK: - Calibration
-
-public struct BoardCalSample: Equatable, Sendable {
-    public let active: Bool
-    public let rssi: Int?
-    public let remainingMs: Int?
-    public let atMs: Int64?
-
-    public init(active: Bool, rssi: Int? = nil, remainingMs: Int? = nil, atMs: Int64? = nil) {
-        self.active = active
-        self.rssi = rssi
-        self.remainingMs = remainingMs
-        self.atMs = atMs
-    }
-}
-
 // MARK: - Errors
 
 public enum BoardKeyErrorCode: String, Sendable, Equatable {
@@ -842,7 +811,7 @@ public struct BoardKeyError: Error, Equatable, Sendable, LocalizedError {
         case .cloudOffline: return "板子当前无法连接云端（4G 无网或请求失败）。"
         case .storage: return "板子存储读写失败。"
         case .unsupported: return "当前固件不支持该操作（旧固件仅支持只读查看与迁移指引）。"
-        case .quotaExceeded: return "估算 4G 流量已达硬上限，板子已停发云指令（调高上限不会自动解除）。"
+        case .quotaExceeded: return "估算 4G 流量已达硬上限。请核对运营商余量后，在“网络与流量”解除停用。"
         case .otaInProgress: return "固件更新进行中，请稍候。"
         case .otaBadImage: return "固件校验失败，板子保持原固件。"
         case .transport: return "与板子的蓝牙通信失败，请靠近后重试。"
@@ -1002,7 +971,7 @@ public enum BoardLogCategory: String, CaseIterable, Sendable {
 public extension BoardLogItem {
     var displayCategory: BoardLogCategory {
         switch kind {
-        case "cloud": return .cloud
+        case "cloud", "history": return .cloud
         case "mgmt", "ota", "cfg": return .management
         case "prox", "ble": return .proximity
         default: return .other

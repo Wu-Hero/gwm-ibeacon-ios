@@ -4,23 +4,17 @@ import SwiftUI
 import UIKit
 
 enum BoardKeyCopy {
-    static func bootBindingGuide(status: BoardStatus?) -> String {
-        guard let status else { return "新固件短按 BOOT 打开配对，长按 3 秒进入标定。旧固件短按可能进入标定，再按一次退出后配对。" }
-        return status.isModernBoard
-            ? "短按 BOOT 后有 120 秒可配对或重新绑定。上电后 5 分钟内可绑定管理，但不会自动打开配对。"
-            : "旧固件按 BOOT 可能同时进入标定，请先再按一次退出，再到系统蓝牙配对。"
-    }
+    static let firstPairSteps = "短按车载板 BOOT，在 120 秒内到系统蓝牙配对 GWM-Key C3，再回到这里连接并绑定管理。"
+    static let rePair = "请核对同一块实物。必要时先在系统蓝牙中忽略旧设备，再短按 BOOT 重新配对，回到「连接与车辆」连接并重新绑定管理。核验前保留本机旧记录，不要重复上传或重置。"
+    static let resetPending = "出厂重置待核验：不会自动再次发送重置。请连接原板核对；若板端已重启或原管理密钥失效，请短按 BOOT 重新配对并绑定管理。"
+    static let handover = "交接暂停自动动作，原手机会让出连接。请在 120 秒内用新手机到系统蓝牙配对 GWM-Key C3。成功后新手机让位，原管理员有最多 30 秒优先回连核对。新手机默认关闭自动解闭锁，需另行授权。退出前请核对实际车门状态。"
+    static let eraseScope = "清除板端车辆凭据和暂存、管理密钥、手机名单和蓝牙配对、流量账本和停用记录、历史升级记录、旧设置、日志及备份。保留板子身份、固件和启动信息，不清除 App 账号，不重置运营商账单。自动解闭锁默认关闭，两个距离恢复标准。"
+    static let migrationGuide = "首次换代会一次性清空板端业务数据。必须先隔离真实车控，升级、回滚和重新核验期间保持隔离。"
+    static let distanceRule = "闭锁距离可与解锁距离相同，但不能更近。调远时先调闭锁，调近时先调解锁。"
 
-    static func bootCalibrationGuide(status: BoardStatus?) -> String {
-        guard let status else { return "新固件长按 BOOT 3 秒后松手进入标定，旧固件短按进入。再按一次即可退出。" }
-        return status.isModernBoard
-            ? "长按 BOOT 3 秒后松手，钥匙会暂时断开。重新连接后，用这台手机标定。180 秒后自动退出，也可再按一次 BOOT 提前结束。"
-            : "旧固件按 BOOT 进入标定，再按一次退出。此版本仅可查看。"
+    static func dateText(_ milliseconds: Int64) -> String {
+        Date(timeIntervalSince1970: Double(milliseconds) / 1_000).formatted(date: .abbreviated, time: .standard)
     }
-
-    static let singleSlotGuide = "一次只能连接一台手机。添加新手机前，请先在原手机的系统蓝牙中断开，并避免自动回连。仅退出 App 不会断开系统蓝牙。"
-    static let firstPairSteps = "首次使用：短按 BOOT → 在系统蓝牙中配对 GWM-Key C3 → 回到此页连接 → 绑定管理。"
-    static let migrationGuide = "旧固件仅可查看。请勿先清除车辆配置或恢复出厂。首次升级前，请在不连接真实车辆的环境中核对原配置，备好可恢复的固件。"
 }
 
 struct BoardSummaryRow: View {
@@ -39,9 +33,63 @@ struct BoardSummaryRow: View {
     }
 }
 
+/// The navigation destination owns this state across pushes and cancelled back swipes.
+/// Releasing the destination (including a pop-to-root from a child) ends only the App session.
+private final class BoardKeyLifetime {
+    let controller: BoardKeyController
+
+    init(_ controller: BoardKeyController) {
+        self.controller = controller
+    }
+
+    deinit {
+        Task { @MainActor [controller] in controller.rootNavigationEvent(leftRoot: true) }
+    }
+}
+
+/// SwiftUI may retain destination state during a transition. Do not release on a child
+/// push or on a cancelled swipe; the lifetime above also covers removal from a deeper page.
+private struct BoardKeyExitProbe: UIViewControllerRepresentable {
+    let controller: BoardKeyController
+
+    func makeUIViewController(context: Context) -> Probe {
+        let probe = Probe()
+        probe.view.backgroundColor = .clear
+        return probe
+    }
+
+    func updateUIViewController(_ probe: Probe, context: Context) {
+        probe.controller = controller
+    }
+
+    final class Probe: UIViewController {
+        weak var controller: BoardKeyController?
+        private var leaving = false
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            leaving = false
+            var ancestor = parent
+            while let current = ancestor {
+                if current.isMovingFromParent || current.isBeingDismissed {
+                    leaving = true
+                    break
+                }
+                ancestor = current.parent
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            if leaving { controller?.rootNavigationEvent(leftRoot: true) }
+        }
+    }
+}
+
 @MainActor
 struct BoardKeySettingsView: View {
     @State private var controller: BoardKeyController
+    @State private var lifetime: BoardKeyLifetime?
     private let externalIdentity: ProjectionIdentity?
 
     init(controller: BoardKeyController? = nil, identity: ProjectionIdentity? = nil) {
@@ -57,26 +105,36 @@ struct BoardKeySettingsView: View {
     }
 
     var body: some View {
+        let snapshot = controller.offlineSnapshot
+        let last = controller.connected ? controller.liveActionSummary : snapshot?.lastAction?.summary
         List {
-            statusSection
-            if controller.status != nil && controller.status?.isModernBoard != true {
-                legacyBannerSection
+            Section {
+                summary(snapshot)
+                automatic(snapshot)
+                distanceRow(.unlock, snapshot: snapshot)
+                distanceRow(.lock, snapshot: snapshot)
+            } footer: {
+                Text("开关仅对本机生效，距离供整块板共用。\(BoardKeyCopy.distanceRule)")
             }
-            if let maintenance = controller.status?.maintenance, maintenance != .normal {
-                maintenanceBannerSection(maintenance)
+            Section {
+                if let last {
+                    BoardSummaryRow(title: "上次", value: last)
+                }
+                NavigationLink {
+                    BoardKeyManagementView(controller: controller)
+                } label: {
+                    Label("设备管理", systemImage: "gearshape")
+                }
+                .accessibilityIdentifier("boardkey.entry.management")
             }
-            routesSection
         }
-        .navigationTitle("蓝牙钥匙（车载板）")
+        .navigationTitle("蓝牙钥匙")
         .navigationBarTitleDisplayMode(.inline)
         .background {
-            RootLifecycleProbe {
-                controller.rootNavigationEvent(leftRoot: true)
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+            BoardKeyExitProbe(controller: controller).allowsHitTesting(false).accessibilityHidden(true)
         }
         .onAppear {
+            if lifetime == nil { lifetime = BoardKeyLifetime(controller) }
             controller.rootAppeared()
         }
         .onChange(of: externalIdentity) { _, newValue in
@@ -84,218 +142,160 @@ struct BoardKeySettingsView: View {
         }
     }
 
-    private var statusSection: some View {
-        Section("车载板") {
-            BoardSummaryRow(title: "连接状态", value: controller.phase.title)
-            BoardSummaryRow(title: "当前手机", value: controller.currentPhoneSummary)
-            BoardSummaryRow(title: "对应车辆", value: controller.vehicleTargetSummary)
-            BoardSummaryRow(title: "自动解闭锁", value: controller.autoControlSummary)
-            BoardSummaryRow(title: "下一步", value: controller.nextStepText)
+    private var saving: Bool {
+        controller.activeOperation == .config || controller.activeOperation == .device
+    }
 
-            VStack(alignment: .leading, spacing: 10) {
-                Button("连接板子") {
-                    Task {
-                        await controller.connect()
-                    }
-                }
-                .disabled(controller.isUiBusy || controller.phase == .ready || controller.phase == .needsBinding)
-                .accessibilityIdentifier("boardkey.connect")
+    private var showLivePolicy: Bool {
+        controller.connected && !controller.policyNeedsVerification
+            && !controller.requiresRePairing && controller.record?.pendingCloudOp == nil
+    }
 
-                Button("断开管理连接") {
-                    Task {
-                        await controller.disconnect()
-                    }
-                }
-                .disabled(controller.phase == .idle || (controller.isUiBusy && controller.phase != .connecting))
-                .accessibilityIdentifier("boardkey.disconnect")
-                Button("刷新状态") {
-                    Task {
-                        await controller.refresh()
-                    }
-                }
-                .disabled(!controller.connected || controller.isUiBusy)
-            }
-            .buttonStyle(.bordered)
+    private var unknownValue: String {
+        controller.connected || controller.phase == .needsBinding || controller.policyNeedsVerification || controller.requiresRePairing ? "待核对" : "未连接"
+    }
 
-            if controller.phase == .needsBinding {
-                VStack(alignment: .leading, spacing: 8) {
-                    Button("绑定这块板子") {
-                        Task {
-                            await controller.bindNewBoard()
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(controller.isUiBusy)
-                    Text(BoardKeyCopy.bootBindingGuide(status: controller.status))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if controller.bindingSavePending {
-                Button("重试保存绑定信息") {
-                    Task {
-                        await controller.retrySaveBinding()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(controller.isUiBusy)
-                .accessibilityIdentifier("boardkey.retrySaveBinding")
-            }
-
-            if let snapshot = controller.snapshotBannerText {
-                Text(snapshot).font(.footnote).foregroundStyle(.orange)
-            }
-            if controller.record?.pendingCloudOp != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button("核对上次写入结果") {
-                        Task {
-                            await controller.reconcilePendingCloud()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!controller.connected || controller.isUiBusy)
-                    Text("只查询结果，不会重新写入。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if let error = controller.errorMessage {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let notice = controller.notice {
-                Text(notice)
-                    .font(.footnote)
+    private func summary(_ snapshot: BoardHomeSnapshot?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if controller.connected {
+                Text("已连接 · \(controller.currentPhoneSummary)")
+                Text(controller.status?.cloudStateKnown == true ? controller.vehicleTargetSummary : "车辆待核对")
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var legacyBannerSection: some View {
-        Section("旧固件使用说明") {
-            Text(BoardKeyCopy.migrationGuide)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func maintenanceBannerSection(_ maintenance: BoardMaintenance) -> some View {
-        Section("维护状态") {
-            Text("设备正在进行\(maintenance.title)，自动控制已暂停。请等待维护结束。")
-                .font(.footnote)
-                .foregroundStyle(.orange)
-        }
-    }
-
-    private var routesSection: some View {
-        Section("钥匙设置") {
-            routeLink("手机与配对", "添加手机，管理解锁和闭锁权限", "iphone") {
-                BoardKeyPhonesView(controller: controller)
-            }
-                .accessibilityIdentifier("boardkey.entry.phones")
-            routeLink("距离与标定", "设置感应距离，为不同手机单独标定", "ruler") {
-                BoardKeyDistanceView(controller: controller)
-            }
-                .accessibilityIdentifier("boardkey.entry.distance")
-            routeLink("云服务与流量", "核对车辆、更新授权、查看流量", "cloud") {
-                BoardKeyCloudView(controller: controller)
-            }
-                .accessibilityIdentifier("boardkey.entry.cloud")
-            routeLink("诊断与现场验证", "检查连接和信号，查看操作记录", "stethoscope") {
-                BoardKeyDiagnosticsView(controller: controller)
-            }
-                .accessibilityIdentifier("boardkey.entry.diagnostics")
-            routeLink("升级与维护", "更新固件或恢复出厂设置", "wrench.and.screwdriver") {
-                BoardKeyUpgradeView(controller: controller)
-            }
-                .accessibilityIdentifier("boardkey.entry.upgrade")
-        }
-    }
-
-    private func routeLink<Destination: View>(
-        _ title: String, _ subtitle: String, _ symbol: String,
-        @ViewBuilder destination: () -> Destination
-    ) -> some View {
-        NavigationLink {
-            destination()
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: symbol)
-                    .font(.body)
-                    .foregroundStyle(.orange)
-                    .frame(width: 28, alignment: .center)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.body.weight(.medium))
-                    Text(subtitle)
-                        .font(.caption)
+            } else {
+                Text(controller.phase.title)
+                if let snapshot {
+                    Text("仅供查看 · 本机上次确认于 \(BoardKeyCopy.dateText(snapshot.receivedAtMs))")
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if snapshot.awaitingActivation { Text("上次已保存距离，尚未确认生效。") }
                 }
             }
-            .frame(minHeight: 44)
+            if saving {
+                Text("正在保存并核对，请稍候…")
+            } else if controller.pairWindowTrackingActive {
+                Text(controller.pairPendingReadback
+                    ? "配对窗口已关闭，待回连核对新增手机；请到手机管理查看并核对车门。"
+                    : "交接待核对，请到手机管理查看并核对车门。")
+            } else if let pairNote = controller.pairWindowNote {
+                Text(pairNote)
+            } else if controller.unverifiedDeviceID != nil {
+                Text("手机权限待核对，请到手机管理重新读取。")
+            } else if controller.requiresRePairing {
+                Text(controller.nextStepText)
+            } else if controller.connected && !controller.hasPolicyProtocol {
+                Text("当前固件仅可查看，升级能力请到设备管理 › 固件与重置核对。")
+            } else if controller.policyNeedsVerification || controller.distancePendingActivation {
+                Text(controller.policyNeedsVerification ? "设置结果待核对，不会自动重发。" : "距离已保存，等待生效。")
+                if !controller.policyNeedsVerification, let effective = controller.status?.effectiveConfig {
+                    Text("当前生效：解锁\(effective.unlockDistance.title) · 闭锁\(effective.lockDistance.title)")
+                }
+                Text("请到设备管理 › 连接与车辆重新核对。")
+            } else {
+                Text(controller.nextStepText)
+            }
+            if let error = controller.errorMessage, error != controller.phase.title {
+                Text(error).foregroundStyle(.red)
+            }
+        }
+        .font(.subheadline)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func automatic(_ snapshot: BoardHomeSnapshot?) -> some View {
+        if let phone = controller.currentPhone, controller.unverifiedDeviceID != phone.id,
+           showLivePolicy || (phone.autoEnabled && controller.canChangeAutomatic(phone)) {
+            Toggle("自动解闭锁", isOn: Binding(
+                get: { phone.autoEnabled },
+                set: { enabled in Task { [controller] in await controller.setAutomatic(enabled) } }
+            ))
+            .disabled(!controller.canChangeAutomatic(phone))
+            .accessibilityHint("仅控制本机的靠近解锁和离开闭锁")
+            .accessibilityIdentifier("boardkey.home.autoEnabled")
+        } else {
+            LabeledContent("自动解闭锁", value: snapshot.map { $0.autoEnabled ? "开" : "关" } ?? unknownValue)
+                .accessibilityIdentifier("boardkey.home.autoReadOnly")
+        }
+    }
+
+    private func distanceRow(_ direction: BoardKeyController.DistanceDirection, snapshot: BoardHomeSnapshot?) -> some View {
+        let saved = showLivePolicy ? controller.confirmedDistances : snapshot?.distances
+        let selected = direction == .unlock ? saved?.unlockDistance : saved?.lockDistance
+        return VStack(alignment: .leading, spacing: 6) {
+            if let selected, snapshot != nil {
+                LabeledContent(direction.title, value: selected.title)
+            } else if let selected, let saved {
+                Text(direction.title)
+                HStack(spacing: 6) {
+                    ForEach(BoardDistance.allCases, id: \.self) { distance in
+                        let allowed = controller.canSelectDistance(distance, for: direction)
+                        let invalid = !direction.selecting(distance, in: saved).isValid
+                        let chosen = distance == selected
+                        Button {
+                            Task { [controller] in await controller.selectDistance(distance, for: direction) }
+                        } label: {
+                            Text(distance.title)
+                                .fontWeight(chosen ? .bold : .regular)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .overlay(alignment: .bottom) {
+                                    if chosen { Capsule().frame(height: 3) }
+                                }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!allowed)
+                        .accessibilityLabel("\(direction.title)，\(distance.title)")
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
+                        .accessibilityHint(invalid ? BoardKeyCopy.distanceRule : (allowed ? "同时适用于所有手机" : "当前只读"))
+                        .accessibilityIdentifier("boardkey.home.distance.\(direction.rawValue).\(distance.rawValue)")
+                    }
+                }
+            } else {
+                LabeledContent(direction.title, value: unknownValue)
+            }
         }
     }
 }
 
-/// Detects true root removal from navigation stack via ancestor isMovingFromParent (push leaves isMovingFromParent false).
-struct RootLifecycleProbe: UIViewControllerRepresentable {
-    let onExit: @MainActor () -> Void
+struct BoardKeyManagementView: View {
+    let controller: BoardKeyController
 
-    func makeUIViewController(context: Context) -> ProbeViewController {
-        ProbeViewController(onExit: onExit)
-    }
-
-    func updateUIViewController(_ uiViewController: ProbeViewController, context: Context) {
-        uiViewController.onExit = onExit
-    }
-
-    final class ProbeViewController: UIViewController {
-        var onExit: @MainActor () -> Void
-        private let exitOnDeinit: @Sendable () -> Void
-
-        init(onExit: @escaping @MainActor () -> Void) {
-            self.onExit = onExit
-            self.exitOnDeinit = {
-                Task { @MainActor in
-                    onExit()
-                }
+    var body: some View {
+        List {
+            NavigationLink {
+                BoardKeyCloudView(controller: controller)
+            } label: {
+                Label("连接与车辆", systemImage: "car")
             }
-            super.init(nibName: nil, bundle: nil)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        override func viewDidLoad() {
-            super.viewDidLoad()
-            view.backgroundColor = .clear
-            view.isUserInteractionEnabled = false
-            view.isAccessibilityElement = false
-        }
-
-        override func viewWillDisappear(_ animated: Bool) {
-            super.viewWillDisappear(animated)
-            var current: UIViewController? = parent
-            while let controller = current {
-                if controller.isMovingFromParent || controller.isBeingDismissed {
-                    onExit()
-                    return
-                }
-                current = controller.parent
+            .accessibilityIdentifier("boardkey.entry.cloud")
+            NavigationLink {
+                BoardKeyPhonesView(controller: controller)
+            } label: {
+                Label("手机管理", systemImage: "iphone")
             }
+            .disabled(!controller.hasPolicyProtocol && !controller.pairWindowTrackingActive)
+            .accessibilityIdentifier("boardkey.entry.phones")
+            NavigationLink {
+                BoardKeyNetworkView(controller: controller)
+            } label: {
+                Label("网络与流量", systemImage: "antenna.radiowaves.left.and.right")
+            }
+            .disabled(!controller.hasPolicyProtocol)
+            .accessibilityIdentifier("boardkey.entry.network")
+            NavigationLink {
+                BoardKeyDiagnosticsView(controller: controller)
+            } label: {
+                Label("诊断", systemImage: "stethoscope")
+            }
+            .disabled(!controller.hasPolicyProtocol)
+            .accessibilityIdentifier("boardkey.entry.diagnostics")
+            NavigationLink {
+                BoardKeyUpgradeView(controller: controller)
+            } label: {
+                Label("固件与重置", systemImage: "wrench.and.screwdriver")
+            }
+            .accessibilityIdentifier("boardkey.entry.upgrade")
         }
-
-        deinit {
-            exitOnDeinit()
-        }
+        .navigationTitle("设备管理")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

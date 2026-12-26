@@ -14,165 +14,6 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
         )
     }
 
-    private func makeRound(start: UInt64 = 10) -> BoardFieldVerification {
-        BoardFieldVerification(
-            boardId: "B-1", bootId: "boot-1", targetDeviceId: "phone-A",
-            startSeqExclusive: start, startedAtPhoneMs: 1_700_000_000_000
-        )
-    }
-
-    // MARK: D1 Field three-step ordered same-board/boot/phone verification
-
-    func testFieldVerificationIgnoresHistoryAndOtherPhonesAndKeepsOrder() {
-        var round = makeRound(start: 10)
-
-        // Pre-start history (seq <= startSeqExclusive) must never light up green checks.
-        round.ingest(
-            items: [
-                logItem(8, kind: "prox", result: "inside", deviceId: "phone-A"),
-                logItem(9, kind: "cloud", result: "lockSent", deviceId: "phone-A"),
-                logItem(10, kind: "cloud", result: "unlockSent", deviceId: "phone-A"),
-            ],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertFalse(round.step1Done)
-        XCTAssertFalse(round.step2Done)
-        XCTAssertFalse(round.step3Done)
-
-        // Contiguous seqs 11..20:
-        // - cross-phone events (11, 13, 15) never advance target steps but DO count for seq continuity.
-        // - seq 14 unlockSent arrives before target lockSent -> cannot jump straight to step 3.
-        // - seq 16 cloud/accepted is not lockSent; seq 17 lockSent is step 2; seq 18 lockSent repeat doesn't count as step 3.
-        round.ingest(
-            items: [
-                logItem(11, kind: "ble", result: "ready", deviceId: "phone-B"),
-                logItem(12, kind: "ble", result: "ready", deviceId: "phone-A"),
-                logItem(13, kind: "cloud", result: "lockSent", deviceId: "phone-B"),
-                logItem(14, kind: "cloud", result: "unlockSent", deviceId: "phone-A"),
-                logItem(15, kind: "prox", result: "inside", deviceId: nil),
-                logItem(16, kind: "cloud", result: "accepted", deviceId: "phone-A"),
-                logItem(17, kind: "cloud", result: "lockSent", deviceId: "phone-A"),
-                logItem(18, kind: "cloud", result: "lockSent", deviceId: "phone-A"),
-            ],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertEqual(round.step1Seq, 12)
-        XCTAssertEqual(round.step2Seq, 17)
-        XCTAssertTrue(round.step1Done)
-        XCTAssertTrue(round.step2Done)
-        XCTAssertFalse(round.step3Done, "重复的 lockSent 或乱序 unlockSent 不能完成第 3 步")
-
-        round.ingest(
-            items: [logItem(19, kind: "cloud", result: "unlockSent", deviceId: "phone-A")],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertTrue(round.step3Done)
-        XCTAssertEqual(round.step3Seq, 19)
-        XCTAssertTrue(round.progressText.contains("3/3"))
-
-        // Reboot after completion immediately clears all computed green checks.
-        round.ingest(
-            items: [logItem(20, kind: "sys", result: "boot", deviceId: nil)],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-2"
-        )
-        XCTAssertNotNil(round.interruptedReason)
-        XCTAssertFalse(round.step1Done)
-        XCTAssertFalse(round.step2Done)
-        XCTAssertFalse(round.step3Done)
-        XCTAssertTrue(round.progressText.contains("中断"))
-    }
-
-    func testFieldVerificationStep1VariantAndAllInterruptionCauses() {
-        // Step 1 also accepts prox/inside; ble/connected is NOT enough.
-        var proxRound = makeRound()
-        proxRound.ingest(
-            items: [
-                logItem(11, kind: "ble", result: "connected", deviceId: "phone-A"),
-                logItem(12, kind: "prox", result: "inside", deviceId: "phone-A"),
-            ],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertEqual(proxRound.step1Seq, 12)
-        XCTAssertTrue(proxRound.step1Done)
-
-        // Step 2 cannot be satisfied before step 1 even if lockSent is for target phone.
-        var noStep1 = makeRound()
-        noStep1.ingest(
-            items: [
-                logItem(11, kind: "cloud", result: "lockSent", deviceId: "phone-A"),
-                logItem(12, kind: "cloud", result: "unlockSent", deviceId: "phone-A"),
-            ],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertFalse(noStep1.step1Done)
-        XCTAssertFalse(noStep1.step2Done)
-        XCTAssertFalse(noStep1.step3Done)
-
-        // Step 3 and board switch clears green checks.
-        var switchBoard = proxRound
-        switchBoard.ingest(
-            items: [
-                logItem(13, kind: "cloud", result: "lockSent", deviceId: "phone-A"),
-                logItem(14, kind: "cloud", result: "unlockSent", deviceId: "phone-A"),
-            ],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertTrue(switchBoard.step3Done)
-        switchBoard.ingest(
-            items: [], pageGap: false, pageBootId: "boot-1", currentBoardId: "B-OTHER", currentBootId: "boot-1"
-        )
-        XCTAssertFalse(switchBoard.step3Done)
-        XCTAssertFalse(switchBoard.step1Done)
-
-        // Gap flag from page -> interrupt.
-        var gapRound = proxRound
-        gapRound.ingest(
-            items: [logItem(13, kind: "cloud", result: "lockSent", deviceId: "phone-A")],
-            pageGap: true, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertNotNil(gapRound.interruptedReason)
-        XCTAssertFalse(gapRound.step1Done)
-
-        // Missing coverage between lastSeenSeq and first fetched seq -> interrupt.
-        var holeRound = proxRound // lastSeenSeq == 12
-        holeRound.ingest(
-            items: [logItem(16, kind: "cloud", result: "lockSent", deviceId: "phone-A")],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertNotNil(holeRound.interruptedReason)
-        XCTAssertFalse(holeRound.step2Done)
-
-        // Internal hole inside batch -> interrupt.
-        var innerHole = makeRound()
-        innerHole.ingest(
-            items: [
-                logItem(11, kind: "ble", result: "ready", deviceId: "phone-A"),
-                logItem(13, kind: "cloud", result: "lockSent", deviceId: "phone-A"),
-            ],
-            pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertNotNil(innerHole.interruptedReason)
-
-        // Page bootId missing or mismatched while round locks a bootId -> interrupt.
-        var pageBootNil = makeRound()
-        pageBootNil.ingest(
-            items: [logItem(11, kind: "ble", result: "ready", deviceId: "phone-A")],
-            pageGap: false, pageBootId: nil, currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertNotNil(pageBootNil.interruptedReason)
-
-        // Empty items do not advance cursor or falsely fail; explicit target interrupt API works.
-        var explicitInterrupt = makeRound()
-        explicitInterrupt.ingest(
-            items: [], pageGap: false, pageBootId: "boot-1", currentBoardId: "B-1", currentBootId: "boot-1"
-        )
-        XCTAssertNil(explicitInterrupt.interruptedReason)
-        XCTAssertEqual(explicitInterrupt.lastSeenSeq, 10)
-        explicitInterrupt.interrupt("用户更换了目标手机")
-        XCTAssertNotNil(explicitInterrupt.interruptedReason)
-        XCTAssertTrue(BoardFieldVerification.evidenceNotice.contains("不等于车门"))
-    }
-
     // MARK: D2 RSSI curve health state machine
 
     func testRssiCurveWaitingLiveSimulatedStalledTransitions() {
@@ -225,109 +66,6 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
             state: .stopped, lastSampleAtPhoneMs: 100_000, nowMs: 100_500, samples: []
         )
         XCTAssertFalse(stopped.isHealthy)
-    }
-
-    // MARK: D3 CEREG parser & read-only self-check
-
-    func testCEREGStrictHomeRoamingAndMalformedTimeoutParsing() {
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 1"), .home)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 0,1"), .home)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 5"), .roaming)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 0,5"), .roaming)
-        XCTAssertEqual(BoardModemParser.parseCEREG("AT+CEREG? => OK\r\n+CEREG: 2,5,\"019A\",\"00AB\",7\r\nOK"), .roaming)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 2,3"), .notRegistered(3))
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 0,0"), .notRegistered(0))
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 2"), .notRegistered(2))
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 4"), .unknown)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: abc"), .unknown)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: -1"), .unknown)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 99"), .unknown)
-        XCTAssertEqual(BoardModemParser.parseCEREG("plain output without CEREG"), .unknown)
-        XCTAssertEqual(BoardModemParser.parseCEREG("AT+CEREG? => TIMEOUT"), .atTimeout)
-        XCTAssertEqual(BoardModemParser.parseCEREG("查询模组超时"), .atTimeout)
-
-        // Last CEREG line wins (firmware may echo unsolicited CEREG before query result).
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 1\r\n+CEREG: 0,5"), .roaming)
-        XCTAssertEqual(BoardModemParser.parseCEREG("+CEREG: 5\r\n+CEREG: 1"), .home)
-
-        XCTAssertTrue(BoardModemParser.isSIMReady("AT+CPIN? => +CPIN: READY\r\nOK"))
-        XCTAssertTrue(BoardModemParser.isSIMReady("+CPIN:READY"))
-        XCTAssertFalse(BoardModemParser.isSIMReady("+CPIN: SIM PIN"))
-        XCTAssertTrue(BoardModemParser.hasModemModel("AT+CGMM => ml307c"))
-        XCTAssertFalse(BoardModemParser.hasModemModel("AT+CGMM => unknown"))
-    }
-
-    func testSelfCheckSendsOnlyReadOnlyWhitelistCommandsAndHandlesTimeout() async throws {
-        let link = SimulatedBoardLink()
-        link.setProvisionedState(vin: "VIN12345678901234", account: "sso-user-1", provisioned: true, cloudRev: 3)
-        link.setStatus("controlReady", true)
-        await link.setModemResult("AT+CGMM => ML307C\r\n+CPIN: READY\r\n+CEREG: 0,5\r\nOK")
-        link.setLogItems([BoardLogItem(seq: 1, atMs: 100, kind: "sys", result: "boot")])
-        let service = BoardKeyService(link: link)
-
-        let output = await service.runReadOnlySelfCheck(
-            expectedVin: "VIN12345678901234", expectedAccountId: "sso-user-1",
-            targetDeviceId: "phone-aaaa1111"
-        )
-        let commands = link.commandList()
-        let allowed: Set<String> = ["status.get", "config.get", "devices.list", "log.list", "modem.status"]
-        XCTAssertFalse(commands.isEmpty)
-        XCTAssertTrue(commands.allSatisfy { allowed.contains($0) }, "自检只允许只读白名单命令，实际: \(commands)")
-        XCTAssertFalse(commands.contains { $0.hasPrefix("cloud.") }, "自检严禁发送任何 cloud.*（含续期与写凭据）")
-        XCTAssertFalse(commands.contains("prox.trace"))
-        XCTAssertFalse(commands.contains("config.set"))
-        XCTAssertFalse(commands.contains("flow.ackTrip"))
-
-        XCTAssertEqual(output.report.items.count, 8)
-        XCTAssertEqual(output.report.registrationCode, "roaming")
-        XCTAssertEqual(output.report.simReady, true)
-        let modemItem = output.report.items.first(where: { $0.code == "modem" })
-        XCTAssertEqual(modemItem?.level, .warn, "漫游驻网 stat=5 应识别为漫游需注意而非报未注册")
-        XCTAssertTrue(modemItem?.detail.contains("漫游驻网") == true)
-        XCTAssertEqual(output.report.allPassed, false)
-        XCTAssertEqual(output.report.items.filter { $0.level == .pass }.count >= 4, true)
-
-        // stat=1 home + SIM ready + ML307 model -> modem item passes.
-        let linkHome = SimulatedBoardLink()
-        linkHome.setProvisionedState(vin: "VIN12345678901234", account: "sso-user-1", provisioned: true)
-        await linkHome.setModemResult("ML307C +CPIN: READY +CEREG: 1")
-        let homeOut = await BoardKeyService(link: linkHome).runReadOnlySelfCheck(expectedVin: "VIN12345678901234", expectedAccountId: "sso-user-1", targetDeviceId: "phone-aaaa1111")
-        XCTAssertEqual(homeOut.report.registrationCode, "home")
-        XCTAssertEqual(homeOut.report.items.first(where: { $0.code == "modem" })?.level, .pass)
-        XCTAssertTrue(homeOut.report.allPassed)
-
-        // CEREG missing + AT timeout text in modem.status -> fail with atTimeout, never report registered.
-        let linkTimeout = SimulatedBoardLink()
-        await linkTimeout.setModemResult("AT+CEREG? => timeout (模组查询超时)")
-        let timeoutOut = await BoardKeyService(link: linkTimeout).runReadOnlySelfCheck()
-        let timeoutItem = timeoutOut.report.items.first(where: { $0.code == "modem" })
-        XCTAssertEqual(timeoutItem?.level, .fail)
-        XCTAssertEqual(timeoutOut.report.registrationCode, "atTimeout")
-        XCTAssertTrue(timeoutItem?.title != nil)
-        XCTAssertTrue(timeoutOut.report.registrationCode != "home" && timeoutOut.report.registrationCode != "roaming")
-
-        // modem.status RPC timeout error -> fail item mentions AT 超时 and registrationCode atTimeout.
-        let linkRpcTimeout = SimulatedBoardLink()
-        linkRpcTimeout.setCommandError("modem.status", code: "timeout", message: "timeout")
-        let rpcOut = await BoardKeyService(link: linkRpcTimeout).runReadOnlySelfCheck()
-        XCTAssertEqual(rpcOut.report.registrationCode, "atTimeout")
-        XCTAssertEqual(rpcOut.report.items.first(where: { $0.code == "modem" })?.level, .fail)
-
-        // Incomplete permission fields on focus device -> warn (not pass) and never claims allowed.
-        let sparseDevices: [[String: Any]] = [
-            ["id": "phone-aaaa1111", "label": "手机", "connected": true, "blocked": false],
-        ]
-        await linkHome.setDevicesListForTest(sparseDevices)
-        let sparseOut = await BoardKeyService(link: linkHome).runReadOnlySelfCheck(targetDeviceId: "phone-aaaa1111")
-        let deviceItem = sparseOut.report.items.first(where: { $0.code == "devices" })
-        XCTAssertEqual(deviceItem?.level, .warn)
-        XCTAssertFalse(deviceItem?.passed == true)
-
-        // status storageState=degraded -> fail item.
-        let linkStorage = SimulatedBoardLink()
-        linkStorage.setStatus("storageState", "degraded")
-        let storageOut = await BoardKeyService(link: linkStorage).runReadOnlySelfCheck()
-        XCTAssertEqual(storageOut.report.items.first(where: { $0.code == "status" })?.level, .fail)
     }
 
     // MARK: D4 Fixed time anchor: never 1970, wrap/stale/reboot safe, non-drifting
@@ -521,44 +259,28 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
         let secretLabel = "SENTINEL-LABEL-张先生私人手机"
         let secretDetail = "SENTINEL-DETAIL-LOCK-PIN-1234"
         let secretHint = "SENTINEL-HINT-尾号"
-        let secretInterrupt = "SENTINEL-INTERRUPT-自由文本含手机号13800000000"
 
         let status = BoardStatus(
             firmwareVersion: secretVin, uptimeMs: 65_000, hidMode: 1, slotDeviceId: sentinelA,
             blockedCount: 0, cloudProvisioned: true, accessTokenDays: 4, securityTokenDays: 20,
             flow: BoardFlowStatus(todayBytes: 100, windowBytes: 200, softBytes: 1000, hardBytes: 2000, tripped: false, sinceAckBytes: 150, softExceeded: false),
             lastEvent: secretDetail, lastCommand: secretToken,
-            caps: 2, boardId: "SENTINEL-BOARD-ID-RAW", bootId: "SENTINEL-BOOT-ID-RAW", maintenance: .normal, storageState: .ok,
+            caps: 3, boardId: "SENTINEL-BOARD-ID-RAW", bootId: "SENTINEL-BOOT-ID-RAW", maintenance: .normal, storageState: .ok,
             configRev: 2, effectiveRev: 2, cloudRev: 3,
             lastCommit: BoardLastCommit(batchId: "SENTINEL-BATCH-ID-RAW", result: .committed, rev: 3),
             vehicleHint: secretHint, targetMatch: .match, controlReady: true,
             runningProject: "gwmkey_c3", runningBuildId: String(repeating: "b", count: 64),
             otaState: .VALID,
-            lastOta: BoardLastOta(attemptId: "SENTINEL-OTA-ATTEMPT-RAW", targetBuildId: String(repeating: "b", count: 64), result: .confirmed)
+            lastOta: BoardLastOta(attemptId: "SENTINEL-OTA-ATTEMPT-RAW", targetBuildId: String(repeating: "b", count: 64), result: .confirmed),
+            savedConfig: BoardConfig(unlockDistance: .near, lockDistance: .far), effectiveConfig: BoardConfig(),
+            currentDevice: BoardBoundDevice(id: sentinelA, label: secretLabel, connected: true, deviceRev: 4, permissionsKnown: true),
+            trialState: .active, pdpOnline: true, trialWaitingForTime: true, lastAction: .lockSent
         )
 
         let devices = [
-            BoardBoundDevice(id: sentinelA, label: secretLabel, lastSeenMs: 123, connected: true, permissionsKnown: true),
+            BoardBoundDevice(id: sentinelA, label: secretLabel, lastSeenMs: 123, connected: true, autoEnabled: true, deviceRev: 4, permissionsKnown: true),
             BoardBoundDevice(id: sentinelB, label: "SENTINEL-LABEL-B", lastSeenMs: 456, connected: false, permissionsKnown: false),
         ]
-
-        var round = BoardFieldVerification(boardId: "SENTINEL-BOARD-ID-RAW", bootId: "SENTINEL-BOOT-ID-RAW", targetDeviceId: sentinelA, startSeqExclusive: 1, startedAtPhoneMs: 100)
-        round.ingest(
-            items: [
-                logItem(2, kind: "ble", result: "ready", deviceId: sentinelA),
-                logItem(3, kind: "cloud", result: "lockSent", deviceId: sentinelA),
-            ],
-            pageGap: false, pageBootId: "SENTINEL-BOOT-ID-RAW", currentBoardId: "SENTINEL-BOARD-ID-RAW", currentBootId: "SENTINEL-BOOT-ID-RAW"
-        )
-        round.interrupt(secretInterrupt)
-
-        let check = BoardSelfCheckReport(
-            items: [
-                BoardSelfCheckItem(id: 0, code: "btAuth", title: secretLabel, level: .pass, detail: secretDetail),
-                BoardSelfCheckItem(id: 6, code: "modem", title: "4G", level: .fail, detail: secretToken),
-            ],
-            registrationCode: "atTimeout", simReady: false
-        )
 
         let logs = [
             logItem(2, kind: "ble", result: "ready", deviceId: sentinelA, atMs: 2_000, detail: secretDetail),
@@ -569,15 +291,14 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
 
         let input = BoardDiagnosticExportInput(
             appVersion: secretVin, status: status, devices: devices,
-            fieldVerify: round, samples: [BoardRssiSample(atMs: 1_000, med: -61)],
-            curveHealthy: true, selfCheck: check, logs: logs
+            samples: [BoardRssiSample(atMs: 1_000, med: -61)], curveHealthy: true, logs: logs
         )
         let json = BoardDiagnosticExport.makeJSON(input: input)
 
         // Every sentinel string must be absent from the serialized export.
         let forbidden = [
             sentinelA, sentinelB, secretVin, secretToken, secretLabel, secretDetail, secretHint,
-            secretInterrupt, "SENTINEL", "RAW", "PRIVATE", "13800000000",
+            "SENTINEL", "RAW", "PRIVATE", "13800000000",
             "vehicleHint", "lastCommit", "lastOta", "boardId", "bootId", "slotDeviceId",
         ]
         for needle in forbidden {
@@ -586,13 +307,19 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
 
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         // Keys whitelist check at top level and nested levels.
-        let allowedTopKeys: Set<String> = ["schemaVersion", "appVersion", "status", "flowEstimate", "devices", "round", "samples", "selfCheck", "logs"]
+        let allowedTopKeys: Set<String> = ["schemaVersion", "appVersion", "status", "flowEstimate", "devices", "samples", "logs"]
         XCTAssertTrue(Set(object.keys).isSubset(of: allowedTopKeys))
         XCTAssertEqual(object["appVersion"] as? String, "unknown")
 
         let statusObj = try XCTUnwrap(object["status"] as? [String: Any])
         XCTAssertEqual(statusObj["firmwareVersion"] as? String, "unknown")
         XCTAssertEqual(statusObj["targetMatch"] as? String, "match")
+        XCTAssertEqual(statusObj["unlockDistance"] as? String, "near")
+        XCTAssertEqual(statusObj["lockDistance"] as? String, "far")
+        XCTAssertEqual(statusObj["effectiveUnlockDistance"] as? String, "standard")
+        XCTAssertEqual(statusObj["effectiveLockDistance"] as? String, "standard")
+        XCTAssertNil(statusObj["currentDevice"])
+        XCTAssertEqual(BoardJSON.int(BoardJSON.dict(object["samples"])?["medianRssi"]), -61)
 
         let devicesObj = try XCTUnwrap(object["devices"] as? [String: Any])
         let deviceRows = try XCTUnwrap(devicesObj["items"] as? [[String: Any]])
@@ -601,7 +328,10 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
         let alias2 = try XCTUnwrap(deviceRows.last?["alias"] as? String)
         XCTAssertNotEqual(alias1, alias2)
         XCTAssertTrue(alias1.hasPrefix("P"))
-        XCTAssertNil(deviceRows[1]["enabled"], "权限未知的设备不导出假定的 enabled/allow 开关")
+        XCTAssertEqual(Set(deviceRows[0].keys), ["alias", "connected", "enabled", "autoEnabled"])
+        XCTAssertEqual(BoardJSON.strictBool(deviceRows[0]["autoEnabled"]), true)
+        XCTAssertNil(deviceRows[1]["enabled"])
+        XCTAssertNil(deviceRows[1]["autoEnabled"], "权限未知的设备不导出假定的开关")
 
         // Logs reference deviceAlias only; unknown kind/result mapped to "other"; detail omitted.
         let logRows = try XCTUnwrap(object["logs"] as? [[String: Any]])
@@ -617,45 +347,35 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
             let allowedKeys: Set<String> = ["seq", "tPlusSeconds", "kind", "result", "bytes", "deviceAlias"]
             XCTAssertTrue(Set(row.keys).isSubset(of: allowedKeys))
         }
-
-        // Round exports step booleans (cleared by interruption!) and alias, never raw targetDeviceId.
-        let roundObj = try XCTUnwrap(object["round"] as? [String: Any])
-        XCTAssertEqual(roundObj["targetAlias"] as? String, alias1)
-        XCTAssertEqual(roundObj["step1"] as? Bool, false, "中断后导出的 step 绿勾与 computed stepDone 一致为 false")
-        XCTAssertEqual(roundObj["interrupted"] as? Bool, true)
-        XCTAssertEqual(roundObj["cloudAcceptedOnly"] as? Bool, true)
-
-        // Self-check rows contain only code + level (title and detail never exported).
-        let selfCheckObj = try XCTUnwrap(object["selfCheck"] as? [String: Any])
-        let checkRows = try XCTUnwrap(selfCheckObj["items"] as? [[String: Any]])
-        for row in checkRows {
-            XCTAssertEqual(Set(row.keys), ["code", "level"])
-        }
+        XCTAssertEqual(statusObj["lastAction"] as? String, "lockSent")
+        XCTAssertEqual(statusObj["trialState"] as? String, "active")
+        XCTAssertEqual(statusObj["pdpOnline"] as? Bool, true)
+        XCTAssertEqual(statusObj["trialWaitingForTime"] as? Bool, true)
     }
 
-    // MARK: D7 Calibration math, flow sinceAck JSON & label byte limits
+    func testOnlyStructuredAnonymousTimingIsExported() throws {
+        let items = [
+            logItem(1, kind: "prox", result: "departure", detail: "disconnect +5010"),
+            logItem(2, kind: "net", result: "wait", detail: "7 L +15 spacing"),
+            logItem(3, kind: "net", result: "submitted", detail: "7 L +314 uart"),
+            logItem(4, kind: "net", result: "finished", detail: "7 L +517 SENTINEL"),
+            logItem(5, kind: "net", result: "intent", detail: "13800000000 U +0 ready"),
+        ]
+        let input = BoardDiagnosticExportInput(appVersion: "1.0", status: nil, devices: [], samples: [],
+                                               curveHealthy: false, logs: items)
+        let rows = try XCTUnwrap(BoardDiagnosticExport.makeJSONObject(input: input)["logs"] as? [[String: Any]])
+        XCTAssertEqual(rows[0]["evidenceMs"] as? Int, 5010)
+        XCTAssertEqual(rows[1]["reason"] as? String, "spacing")
+        XCTAssertEqual(rows[2]["elapsedMs"] as? Int, 314)
+        XCTAssertEqual(rows[2]["round"] as? Int, 7)
+        XCTAssertNil(rows[3]["reason"])
+        XCTAssertNil(rows[4]["round"])
+        XCTAssertFalse(BoardDiagnosticExport.makeJSON(input: input).contains("SENTINEL"))
+    }
 
-    func testCalibrationMathAndLabelByteBoundariesAndFlowSinceAck() {
-        XCTAssertNil(BoardCalibrationMath.median([]))
-        XCTAssertEqual(BoardCalibrationMath.median([3, 1, 2]), 2)
-        XCTAssertEqual(BoardCalibrationMath.median([4, 1, 2, 3]), 2)
+    // MARK: D7 Flow sinceAck JSON & label byte limits
 
-        let normal = BoardCalibrationMath.suggestion(m1: -55, m3: -67, m5: -79)
-        XCTAssertEqual(normal.enter, -61)
-        XCTAssertEqual(normal.exit, -73)
-        XCTAssertNil(BoardCalibrationMath.anomalyWarning(m1: -55, m3: -67, m5: -79))
-
-        let narrow = BoardCalibrationMath.suggestion(m1: -60, m3: -62, m5: -64)
-        XCTAssertGreaterThanOrEqual(narrow.enter - narrow.exit, 6, "建议阈值必须保持至少 6dB 滞回")
-
-        XCTAssertNotNil(BoardCalibrationMath.anomalyWarning(m1: -80, m3: -65, m5: -60), "5m 信号强于 1m 为反常次序")
-        XCTAssertNotNil(BoardCalibrationMath.anomalyWarning(m1: -50, m3: -45, m5: -60), "3m 明显强于 1m 为反常次序")
-        XCTAssertNil(BoardCalibrationMath.anomalyWarning(m1: nil, m3: -67, m5: -79))
-
-        XCTAssertTrue(BoardCalibrationMath.pocketNotice(pocket: -50, m1: -60)?.contains("可选验证异常") == true)
-        XCTAssertTrue(BoardCalibrationMath.pocketNotice(pocket: -72, m1: -60)?.contains("口袋/遮挡可选验证已完成") == true)
-        XCTAssertNil(BoardCalibrationMath.pocketNotice(pocket: nil, m1: -60))
-
+    func testLabelByteBoundariesAndFlowSinceAck() {
         // 31-byte UTF-8 boundary (Chinese = 3B, emoji = 4B, ASCII = 1B).
         let tenChinese = String(repeating: "车", count: 10) // 30 bytes
         let elevenChinese = String(repeating: "车", count: 11) // 33 bytes
@@ -693,10 +413,5 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
         XCTAssertEqual(status?.flow?.sinceAckBytes, 12_345)
         XCTAssertEqual(status?.flow?.softExceeded, true, "缺 softExceeded 字段时按 window>=soft 推导提示")
         XCTAssertEqual(status?.flow?.cycleBytes, 12_345)
-    }
-}
-private extension SimulatedBoardLink {
-    func setDevicesListForTest(_ list: [[String: Any]]) async {
-        lock.withLock { devicesList = list }
     }
 }
