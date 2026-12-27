@@ -2533,7 +2533,7 @@ final class BoardKeyControllerTests: XCTestCase {
         link.setStatus("maintenance", "normal")
         link.setFlowTripped(true)
         await c.refresh()
-        XCTAssertEqual(c.autoControlSummary, "已达流量上限，自动控制暂停")
+        XCTAssertEqual(c.autoControlSummary, "流量保护已暂停自动解闭锁，请立即确认车门。核对运营商余量后再解除。")
         XCTAssertFalse(c.autoControlAllowed)
         link.setFlowTripped(false)
         await c.refresh()
