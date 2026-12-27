@@ -569,7 +569,7 @@ final class ScreenTests: XCTestCase {
 
         func modernStatus(provisioned: Bool = true, match: BoardTargetMatch? = .match) -> BoardStatus {
             BoardStatus(
-                firmwareVersion: "4.1.0", uptimeMs: 3_723_000, hidMode: 1, slotDeviceId: "phone-aaaa1111",
+                firmwareVersion: "2.0.3", uptimeMs: 3_723_000, hidMode: 1, slotDeviceId: "phone-aaaa1111",
                 blockedCount: 0, cloudProvisioned: provisioned, accessTokenDays: 6, securityTokenDays: 24,
                 flow: flowOK, lastEvent: nil, lastCommand: "lockSent",
                 caps: 3, boardId: "BOARD-EC3-001", bootId: "boot-screen-7", maintenance: .normal, storageState: .ok,
@@ -581,7 +581,7 @@ final class ScreenTests: XCTestCase {
                 runningProject: "gwmkey_c3", runningBuildId: String(repeating: "b", count: 64),
                 otaState: .VALID, lastOta: nil, pairRemainingMs: 0, logSeq: 148,
                 savedConfig: BoardConfig(), effectiveConfig: BoardConfig(), currentDevice: phoneA,
-                initGeneration: 1, initComplete: true, trialState: .active, trialStartedAtMs: now - 86_400_000,
+                initGeneration: 1, initComplete: true, networkMode: .resident,
                 pdpOnline: true, lastAction: .lockSent
             )
         }
@@ -635,6 +635,7 @@ final class ScreenTests: XCTestCase {
             phase: .ready, status: modernStatus(), serviceAttached: true, devices: [phoneA, phoneB]
         )
         XCTAssertTrue(readyCtrl.canEditBoard)
+        XCTAssertEqual(readyCtrl.nextStepText, "靠近解锁，离开闭锁")
         XCTAssertFalse(readyCtrl.canSelectDistance(.far, for: .unlock))
         XCTAssertFalse(readyCtrl.canSelectDistance(.near, for: .lock))
         XCTAssertTrue(readyCtrl.canSelectDistance(.standard, for: .lock))
@@ -642,6 +643,17 @@ final class ScreenTests: XCTestCase {
             NavigationStack { BoardKeySettingsView(controller: readyCtrl) },
             "boardkey-ready"
         )
+
+        var partialAuthorization = modernStatus()
+        partialAuthorization.accessTokenDays = nil
+        partialAuthorization.securityTokenDays = 0
+        let check = makeBoardController(phase: .ready, status: partialAuthorization, serviceAttached: true)
+        XCTAssertEqual(check.nextStepText, "自动功能已开启，板端授权待核对")
+        XCTAssertTrue(check.canEditBoard)
+        try await capture(NavigationStack { BoardKeySettingsView(controller: check) }, "boardkey-auth-check")
+        let details = makeBoardController(phase: .ready, status: partialAuthorization, serviceAttached: true)
+        XCTAssertEqual(details.status?.tokenSummary, "登录授权有效期未知 · 车控授权剩余不足一天")
+        try await capture(NavigationStack { BoardKeyCloudView(controller: details) }, "boardkey-auth-details", height: 1190)
 
         // Only a matching, timestamped snapshot may be shown after connection failure.
         let failedCtrl = makeBoardController(
@@ -728,7 +740,7 @@ final class ScreenTests: XCTestCase {
         cloudCtrl.errorMessage = BoardCloudWriteOutcome.targetMismatch("设备上的车辆与当前选择不一致。").summaryText
         try await capture(
             NavigationStack { BoardKeyCloudView(controller: cloudCtrl) },
-            "boardkey-cloud", height: 1090
+            "boardkey-cloud", height: 1190
         )
 
         let pending = makeBoardController(phase: .ready, status: modernStatus(), serviceAttached: true)
@@ -750,9 +762,7 @@ final class ScreenTests: XCTestCase {
                 fields["boardId"] = status.boardId
                 fields["bootId"] = status.bootId
                 fields["pdpOnline"] = status.pdpOnline
-                fields["trialState"] = status.trialState?.rawValue
-                fields["trialStartedAtMs"] = status.trialStartedAtMs
-                fields["trialWaitingForTime"] = status.trialWaitingForTime
+                fields["networkMode"] = status.networkMode?.rawValue
                 fields["flow"] = status.flow.map { flow -> [String: Any] in
                     ["windowTotal": flow.windowBytes, "soft": flow.softBytes, "hard": flow.hardBytes,
                      "tripped": flow.tripped, "sinceAck": flow.sinceAckBytes ?? 0, "softExceeded": flow.softExceeded]
@@ -760,35 +770,24 @@ final class ScreenTests: XCTestCase {
             }
             try await capture(NavigationStack { BoardKeyNetworkView(controller: network) }, name, height: 1120)
         }
-        try await captureNetwork(modernStatus(), "boardkey-trial")
+        try await captureNetwork(modernStatus(), "boardkey-network-resident")
         var networkStatus = modernStatus()
         networkStatus.pdpOnline = false
-        try await captureNetwork(networkStatus, "boardkey-trial-offline")
+        try await captureNetwork(networkStatus, "boardkey-network-offline")
         let offline = makeBoardController(phase: .ready, status: networkStatus, serviceAttached: true)
         XCTAssertFalse(offline.autoControlAllowed)
         XCTAssertEqual(offline.currentPhone?.autoEnabled, true)
         try await capture(NavigationStack { BoardKeySettingsView(controller: offline) }, "boardkey-network-paused")
-        networkStatus.trialWaitingForTime = true
-        try await captureNetwork(networkStatus, "boardkey-trial-waiting-time")
-        let waitingTime = makeBoardController(phase: .ready, status: networkStatus, serviceAttached: true)
-        XCTAssertFalse(waitingTime.autoControlAllowed)
-        XCTAssertTrue(waitingTime.autoControlSummary.contains("等待同步时间"))
-        XCTAssertFalse(waitingTime.autoControlSummary.contains("检查网络"))
-        XCTAssertTrue(waitingTime.networkStatusSummary.contains("等待同步时间"))
-        networkStatus.trialWaitingForTime = false
-        networkStatus.trialState = .ended
-        try await captureNetwork(networkStatus, "boardkey-trial-ended")
-        networkStatus.trialState = .unverified
-        networkStatus.trialStartedAtMs = 0
-        try await captureNetwork(networkStatus, "boardkey-trial-start")
         networkStatus.flow = cloudStatus.flow
         try await captureNetwork(networkStatus, "boardkey-quota")
-        networkStatus.trialState = nil
-        networkStatus.trialStartedAtMs = nil
+        networkStatus = modernStatus()
+        networkStatus.networkMode = nil
+        XCTAssertTrue(networkStatus.hasCompletePolicy)
+        try await captureNetwork(networkStatus, "boardkey-network-legacy")
         networkStatus.pdpOnline = nil
         networkStatus.flow = nil
         XCTAssertFalse(networkStatus.hasCompletePolicy)
-        try await captureNetwork(networkStatus, "boardkey-trial-unknown")
+        try await captureNetwork(networkStatus, "boardkey-network-unknown")
 
         // 8. Diagnostic logs and aliases.
         let diagCtrl = makeBoardController(

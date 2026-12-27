@@ -274,7 +274,7 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
             lastOta: BoardLastOta(attemptId: "SENTINEL-OTA-ATTEMPT-RAW", targetBuildId: String(repeating: "b", count: 64), result: .confirmed),
             savedConfig: BoardConfig(unlockDistance: .near, lockDistance: .far), effectiveConfig: BoardConfig(),
             currentDevice: BoardBoundDevice(id: sentinelA, label: secretLabel, connected: true, deviceRev: 4, permissionsKnown: true),
-            trialState: .active, pdpOnline: true, trialWaitingForTime: true, lastAction: .lockSent
+            networkMode: .resident, pdpOnline: true, lastAction: .lockSent
         )
 
         let devices = [
@@ -348,9 +348,8 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
             XCTAssertTrue(Set(row.keys).isSubset(of: allowedKeys))
         }
         XCTAssertEqual(statusObj["lastAction"] as? String, "lockSent")
-        XCTAssertEqual(statusObj["trialState"] as? String, "active")
+        XCTAssertEqual(statusObj["networkMode"] as? String, "resident")
         XCTAssertEqual(statusObj["pdpOnline"] as? Bool, true)
-        XCTAssertEqual(statusObj["trialWaitingForTime"] as? Bool, true)
     }
 
     func testOnlyStructuredAnonymousTimingIsExported() throws {
@@ -375,7 +374,7 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
 
     func testBoardWaitAndReceiptReasonsStayStructured() throws {
         let waits = ["signal", "linkLost", "nearLost", "sampleAge", "gapPending"]
-        let failures = ["noStatus", "readReply", "renewUnknown", "noCode", "httpStatus"]
+        let failures = ["noStatus", "readReply", "renewUnknown", "noCode", "httpStatus", "authExpired"]
         let reasons = waits + failures
         let logs = reasons.enumerated().map { index, reason in
             logItem(UInt64(index + 1), kind: "net", result: waits.contains(reason) ? "wait" : "finished",
@@ -390,6 +389,27 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
             XCTAssertEqual(row["elapsedMs"] as? Int, 300)
             XCTAssertNil(row["detail"])
         }
+    }
+
+    func testConnectionAndRenewalLogsOnlyExportExactFailureReasons() throws {
+        let results = ["authInitFail", "authTimeout", "bondDeleteFail", "clockCheck", "clockJump", "clockSynced",
+                       "clockWait", "authReady", "accessFail", "securityFail", "accessFail"]
+        let reasons = ["renewUnknown", "notSent", "rejected"]
+        var logs = results.enumerated().map { index, result in
+            logItem(UInt64(index), kind: index < 3 ? "ble" : "net", result: result,
+                    detail: index < 8 ? "SENTINEL" : reasons[index - 8])
+        }
+        logs += [logItem(11, kind: "net", result: "accessFail", detail: "notSent "),
+                 logItem(12, kind: "net", result: "securityFail", detail: "rejected SENTINEL"),
+                 logItem(13, kind: "net", result: "accessFail", detail: "2 U +1 rejected"),
+                 logItem(14, kind: "ble", result: "securityFail", detail: "renewUnknown")]
+        let input = BoardDiagnosticExportInput(appVersion: "1.0", status: nil, devices: [], samples: [],
+                                               curveHealthy: false, logs: logs)
+        let rows = try XCTUnwrap(BoardDiagnosticExport.makeJSONObject(input: input)["logs"] as? [[String: Any]])
+        XCTAssertEqual(rows.prefix(results.count).compactMap { $0["result"] as? String }, results)
+        XCTAssertEqual(rows.compactMap { $0["reason"] as? String }, reasons)
+        XCTAssertTrue(rows.allSatisfy { $0["detail"] == nil && $0["round"] == nil })
+        XCTAssertFalse(BoardDiagnosticExport.makeJSON(input: input).contains("SENTINEL"))
     }
 
     // MARK: D7 Flow sinceAck JSON & label byte limits

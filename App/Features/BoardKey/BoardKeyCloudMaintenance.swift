@@ -443,7 +443,7 @@ extension BoardKeyController {
             guard s.hasCompletePolicy, let generation = s.initGeneration,
                   s.currentDevice?.autoEnabled == false, !s.cloudProvisioned,
                   s.savedConfig == BoardConfig(), s.effectiveConfig == BoardConfig(),
-                  s.trialState == .unverified, next.boardId == board else {
+                  next.boardId == board else {
                 throw BoardKeyError(code: .invalid, message: "未能核对同板初始化结果，旧绑定和待核对记录已保留。")
             }
             if reset {

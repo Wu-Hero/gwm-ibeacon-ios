@@ -103,6 +103,12 @@ func simulatedAction(_ service: VehicleService, identity: ProjectionIdentity) as
 - `service.parkingInfo(for:)` 在读取前后核验当前身份。车辆页与相册合并同一车辆的在途查询，成功缓存 180 秒，自动查询失败后等待 60 秒。图片仅在打开相册后下载，不附带账号网关凭证。图片和历史记录按账号与车辆隔离。
 - `runtime.history(for:)` 以操作 ID 合并可归属的记录。`runtime.diagnostics(for:)` 分别汇总传输层请求和车况业务结果，区分 App 查车、组件例行补查和车控确认，记录请求时间、采样年龄、是否重复及失败原因。复用请求不重复计数。导出只含白名单字段，排除原报文、身份信息、位置、车位号和操作标识。切车后拒绝旧页面的查询。
 
+## 车载蓝牙钥匙
+
+- 新固件的 4G 模式固定为常驻。仅当 `status.get` 明确返回 `networkMode: "resident"` 时标为常驻；缺失或无法识别时提示升级，不影响管理和凭据同步。在线状态以 `pdpOnline` 为准，流量估算、硬上限及人工核对解除仍由 `flow` 和 `flow.ackTrip` 提供。
+- 车载板在每次通过验证的蓝牙连接时检查登录授权和车控授权，分别达到阈值才续期，不依赖 App 打开，也不在发送自动解闭锁指令时续期。`cloud.renewNow` 是固件保留的手动能力，App 不主动调用，也不以续期结果作为连接管理的前提。此约定只针对车载板，不改变 App 和小组件的独立会话。
+- 距离设置只写入解锁距离、闭锁距离和预期配置版本。自动解闭锁开关按手机独立保存。
+
 ## 验证
 
 在 Mac 的仓库根目录运行 `swift test --package-path Packages/GWMShared`。入口测试在 Xcode 的 `GwmIbeacon` 方案中选 iOS 26 模拟器执行。CI 通过 `tools/verify_tests.py` 核对源码声明和逐项通过记录。独立服务实例共享隔离目录的测试覆盖迁移、竞态、延迟回查、时间预算和重复投递。真实扩展挂起、认证和进程隔离见[真机清单](../../README.md)。

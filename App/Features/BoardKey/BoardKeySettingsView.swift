@@ -157,6 +157,9 @@ struct BoardKeySettingsView: View {
 
     private func summary(_ snapshot: BoardHomeSnapshot?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let warning = controller.flowProtectionWarning {
+                Text(warning).foregroundStyle(.red)
+            }
             if controller.connected {
                 Text("已连接 · \(controller.currentPhoneSummary)")
                 Text(controller.status?.cloudStateKnown == true ? controller.vehicleTargetSummary : "车辆待核对")

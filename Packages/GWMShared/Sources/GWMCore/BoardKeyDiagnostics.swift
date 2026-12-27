@@ -240,10 +240,22 @@ public struct BoardDiagnosticExportInput: Sendable {
     public var samples: [BoardRssiSample]
     public var curveHealthy: Bool
     public var logs: [BoardLogItem]
+    public var capturedAtMs: Int64?
+    public var statusReadAtMs: Int64?
+    public var pagerHasMore: Bool
+    public var pagerGap: Bool
+    public var pagerBootId: String?
+    public var pagerOldestSeq: UInt64?
+    public var pagerSnapshotSeq: UInt64?
+    public var devicesLoaded: Bool
 
     public init(
         appVersion: String, status: BoardStatus?, devices: [BoardBoundDevice],
-        samples: [BoardRssiSample], curveHealthy: Bool, logs: [BoardLogItem]
+        samples: [BoardRssiSample], curveHealthy: Bool, logs: [BoardLogItem],
+        capturedAtMs: Int64? = nil, statusReadAtMs: Int64? = nil,
+        pagerHasMore: Bool = true, pagerGap: Bool = false, pagerBootId: String? = nil,
+        pagerOldestSeq: UInt64? = nil, pagerSnapshotSeq: UInt64? = nil,
+        devicesLoaded: Bool = false
     ) {
         self.appVersion = appVersion
         self.status = status
@@ -251,6 +263,14 @@ public struct BoardDiagnosticExportInput: Sendable {
         self.samples = samples
         self.curveHealthy = curveHealthy
         self.logs = logs
+        self.capturedAtMs = capturedAtMs
+        self.statusReadAtMs = statusReadAtMs
+        self.pagerHasMore = pagerHasMore
+        self.pagerGap = pagerGap
+        self.pagerBootId = pagerBootId
+        self.pagerOldestSeq = pagerOldestSeq
+        self.pagerSnapshotSeq = pagerSnapshotSeq
+        self.devicesLoaded = devicesLoaded
     }
 }
 
@@ -265,6 +285,9 @@ public enum BoardDiagnosticExport {
         "approach", "departure", "intent", "attempt", "wait", "submitted", "backoff", "finished", "suppressed",
         "rolledBack", "pending", "failed", "connected", "disconnected", "bonded", "unbinded", "blocked", "kick",
         "notSent", "cancelled", "pairAdd", "forget", "ok", "error",
+        "authInitFail", "authTimeout", "bondDeleteFail", "clockCheck", "clockJump", "clockSynced", "clockWait",
+        "authReady", "accessFail", "securityFail",
+        "renewed", "renewFail", "aborted", "tripped", "authRecover",
     ]
 
     private static func medianRssi(_ samples: [BoardRssiSample]) -> Int? {
@@ -306,22 +329,52 @@ public enum BoardDiagnosticExport {
     private static let timingReasons: Set<String> = [
         "serial", "ready", "start", "retry", "spacing", "uart", "uncertain", "expired", "stale",
         "superseded", "notReady", "notPresent", "notSent", "cancelled", "accepted", "rejected", "unknown",
-        "signal", "linkLost", "nearLost", "sampleAge", "gapPending",
-        "noStatus", "readReply", "renewUnknown", "noCode", "httpStatus",
+        "signal", "linkLost", "nearLost", "sampleAge", "gapPending", "held",
+        "handover", "merged", "maintenance", "skip", "already",
+        "noStatus", "readReply", "renewUnknown", "noCode", "httpStatus", "authExpired",
+    ]
+    private static let resetReasons: Set<String> = [
+        "init", "gap", "invalid", "ready", "apply", "leave", "owner", "submit", "unknown",
     ]
 
-    /// Parse only the board's bounded timing tuple. Never export a raw detail string.
-    private static func addTiming(_ item: BoardLogItem, to row: inout [String: Any]) {
-        guard let detail = item.detail, detail.utf8.count < 40 else { return }
+    private enum RenewalFailure: String { case renewUnknown, notSent, rejected }
+
+    /// Export only fixed reasons and bounded timing tuples, never raw details.
+    private static func addStructuredDetail(_ item: BoardLogItem, to row: inout [String: Any]) {
+        guard let detail = item.detail, detail.utf8.count < 112 else { return }
+        if item.kind == "net", item.result == "accessFail" || item.result == "securityFail" {
+            if let reason = RenewalFailure(rawValue: detail) { row["reason"] = reason.rawValue }
+            return
+        }
         let parts = detail.split(separator: " ")
         func milliseconds(_ field: Substring) -> Int? {
             guard field.first == "+", let n = Int(field.dropFirst()), (0...300_000).contains(n) else { return nil }
             return n
         }
         if item.kind == "prox", item.result == "approach" || item.result == "departure",
-           parts.count == 2, parts[0] == "signal" || parts[0] == "disconnect", let ms = milliseconds(parts[1]) {
+           parts.count >= 2, parts[0] == "signal" || parts[0] == "disconnect", let ms = milliseconds(parts[1]) {
             row["reason"] = String(parts[0])
             row["evidenceMs"] = ms
+            for part in parts.dropFirst(2) {
+                let pair = part.split(separator: "=", maxSplits: 1)
+                guard pair.count == 2 else { continue }
+                let key = String(pair[0]), value = String(pair[1])
+                if key == "w", resetReasons.contains(value) { row["windowReset"] = value }
+                else if key == "n", let n = Int(value), (0...30).contains(n) { row["samples"] = n }
+                else if key == "r", let r = Int(value), (-120...127).contains(r) { row["lastRssi"] = r }
+                else if key == "med", let m = Int(value), (-120...127).contains(m) { row["medianRssi"] = m }
+                else if key == "sum", let sum = Int(value), (-3900...3900).contains(sum) { row["windowSum"] = sum }
+            }
+        } else if item.kind == "prox", item.result == "suppressed", parts.count == 2,
+                  parts[0] == "flow" || parts[0] == "control" || parts[0] == "gate" {
+            row["reason"] = String(parts[0])
+            row["direction"] = parts[1] == "unlock" ? "unlock" : "lock"
+        } else if item.kind == "flow", item.result == "tripped",
+                  ["unlock", "lock", "renewal", "other"].contains(String(detail)) {
+            row["reason"] = String(detail)
+        } else if item.kind == "ble", item.result == "released" || item.result == "disconnected",
+                  ["natural", "security", "handleGone", "explicit", "revoked", "maintenance", "unattributed"].contains(String(detail)) {
+            row["reason"] = String(detail)
         } else if item.kind == "net", allowedResults.contains(item.result), parts.count == 4,
                   let round = UInt32(parts[0]), round > 0, parts[1] == "U" || parts[1] == "L",
                   let ms = milliseconds(parts[2]), timingReasons.contains(String(parts[3])) {
@@ -349,6 +402,23 @@ public enum BoardDiagnosticExport {
             "schemaVersion": 1,
             "appVersion": safeVersion(input.appVersion),
         ]
+        var meta: [String: Any] = [
+            "logsLoaded": input.logs.count,
+            "hasMore": input.pagerHasMore,
+            "gap": input.pagerGap,
+            "devicesLoaded": input.devicesLoaded,
+            "devicesUnreadMeansUnknown": !input.devicesLoaded,
+        ]
+        if let captured = input.capturedAtMs { meta["capturedAtMs"] = captured }
+        if let read = input.statusReadAtMs {
+            meta["statusReadAtMs"] = read
+            if let captured = input.capturedAtMs { meta["statusAgeMs"] = max(0, captured - read) }
+        }
+        if let boot = input.pagerBootId, BoardKeyAuth.isHex(boot, count: 16) { meta["bootId"] = boot.lowercased() }
+        if let seq = input.pagerOldestSeq { meta["oldestSeq"] = seq }
+        if let seq = input.pagerSnapshotSeq { meta["snapshotSeq"] = seq }
+        meta["completeCoverage"] = !input.pagerHasMore && !input.pagerGap && input.pagerBootId != nil
+        root["exportInfo"] = meta
 
         if let s = input.status {
             var statusDict: [String: Any] = [
@@ -377,9 +447,8 @@ public enum BoardDiagnosticExport {
             if let build = s.runningBuildId, BoardKeyAuth.isHex(build, count: 64) { statusDict["runningBuildId"] = build.lowercased() }
             if let otaState = s.otaState { statusDict["otaState"] = otaState.rawValue }
             if let action = s.lastAction { statusDict["lastAction"] = action.rawValue }
-            if let trial = s.trialState { statusDict["trialState"] = trial.rawValue }
+            if let mode = s.networkMode { statusDict["networkMode"] = mode.rawValue }
             if let online = s.pdpOnline { statusDict["pdpOnline"] = online }
-            if let waiting = s.trialWaitingForTime { statusDict["trialWaitingForTime"] = waiting }
             root["status"] = statusDict
             if let flow = s.flow {
                 root["flowEstimate"] = [
@@ -432,7 +501,7 @@ public enum BoardDiagnosticExport {
                 row["tPlusSeconds"] = (Double(max(0, item.atMs)) / 1000.0 * 10).rounded() / 10
             }
             if let deviceAlias = alias(for: item.deviceId) { row["deviceAlias"] = deviceAlias }
-            addTiming(item, to: &row)
+            addStructuredDetail(item, to: &row)
             logRows.append(row)
         }
         root["logs"] = logRows

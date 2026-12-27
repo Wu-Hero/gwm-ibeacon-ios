@@ -391,8 +391,9 @@ public struct BoardInstallProof: Equatable, Sendable {
     }
 }
 
-public enum BoardTrialState: String, Sendable {
-    case unverified, active, ended
+/// Only explicit firmware reports identify the mode. PDP connectivity is independent.
+public enum BoardNetworkMode: String, Sendable {
+    case resident
 }
 
 public enum BoardLastAction: String, Sendable, Codable {
@@ -449,10 +450,8 @@ public struct BoardStatus: Equatable, Sendable {
     public var initGeneration: Int?
     public var initComplete: Bool?
     public var installProof: BoardInstallProof?
-    public var trialState: BoardTrialState?
-    public var trialStartedAtMs: Int64?
+    public var networkMode: BoardNetworkMode?
     public var pdpOnline: Bool?
-    public var trialWaitingForTime: Bool?
     public var lastAction: BoardLastAction?
     public var cloudStateKnown: Bool
 
@@ -471,8 +470,7 @@ public struct BoardStatus: Equatable, Sendable {
         pairRemainingMs: Int? = nil, logSeq: UInt64? = nil,
         savedConfig: BoardConfig? = nil, effectiveConfig: BoardConfig? = nil, currentDevice: BoardBoundDevice? = nil,
         initGeneration: Int? = nil, initComplete: Bool? = nil, installProof: BoardInstallProof? = nil,
-        trialState: BoardTrialState? = nil, trialStartedAtMs: Int64? = nil, pdpOnline: Bool? = nil,
-        trialWaitingForTime: Bool? = nil,
+        networkMode: BoardNetworkMode? = nil, pdpOnline: Bool? = nil,
         lastAction: BoardLastAction? = nil, cloudStateKnown: Bool = true
     ) {
         self.firmwareVersion = firmwareVersion
@@ -512,10 +510,8 @@ public struct BoardStatus: Equatable, Sendable {
         self.initGeneration = initGeneration
         self.initComplete = initComplete
         self.installProof = installProof
-        self.trialState = trialState
-        self.trialStartedAtMs = trialStartedAtMs
+        self.networkMode = networkMode
         self.pdpOnline = pdpOnline
-        self.trialWaitingForTime = trialWaitingForTime
         self.lastAction = lastAction
         self.cloudStateKnown = cloudStateKnown
     }
@@ -533,9 +529,8 @@ public struct BoardStatus: Equatable, Sendable {
               let configRev, configRev > 0, let effectiveRev, effectiveRev > 0, effectiveRev <= configRev,
               configRev != effectiveRev || savedConfig == effectiveConfig,
               cloudStateKnown, cloudRev != nil, controlReady != nil, targetMatch != nil,
-              storageState != nil, maintenance != nil, flow != nil, pdpOnline != nil,
-              let trialState, let start = trialStartedAtMs else { return false }
-        return trialState == .unverified ? start == 0 : start > 0
+              storageState != nil, maintenance != nil, flow != nil, pdpOnline != nil else { return false }
+        return true
     }
 
     /// caps 2 supplies the verified OTA baseline independently of the caps 3 policy.
@@ -545,11 +540,19 @@ public struct BoardStatus: Equatable, Sendable {
             && otaState == .VALID && storageState == .ok && maintenance == .normal
     }
 
+    /// Evidence from this status response only. Zero means valid for less than a day.
+    public var hasCurrentAuthorizations: Bool {
+        guard let accessTokenDays, let securityTokenDays else { return false }
+        return accessTokenDays >= 0 && securityTokenDays >= 0
+    }
+
     public var tokenSummary: String {
         guard cloudProvisioned else { return "未写入云端凭据" }
-        let access = accessTokenDays.map { "登录授权剩余 \($0) 天" } ?? "登录授权有效期未知"
-        let security = securityTokenDays.map { "车控授权剩余 \($0) 天" } ?? "车控授权有效期未知"
-        return "\(access) · \(security)"
+        func summary(_ title: String, _ days: Int?) -> String {
+            guard let days, days >= 0 else { return "\(title)有效期未知" }
+            return days == 0 ? "\(title)剩余不足一天" : "\(title)剩余 \(days) 天"
+        }
+        return summary("登录授权", accessTokenDays) + " · " + summary("车控授权", securityTokenDays)
     }
 }
 
@@ -612,6 +615,13 @@ public enum BoardJSON {
         return number
     }
 
+    private static func tokenDays(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, !isBooleanNumber(number),
+              "cCsSiIlLqQ".contains(String(cString: number.objCType)),
+              let days = Int(number.stringValue), days >= 0 else { return nil }
+        return days
+    }
+
     private static func normalizedBuildId(_ value: Any?) -> String? {
         guard let raw = string(value), BoardKeyAuth.isHex(raw, count: 64) else { return nil }
         return raw.lowercased()
@@ -664,8 +674,6 @@ public enum BoardJSON {
                   let target = normalizedBuildId(fields["targetBuildId"]) else { return nil }
             return BoardInstallProof(attemptId: attempt, targetBuildId: target)
         }()
-        let trial = supportsDistances ? string(d["trialState"]).flatMap(BoardTrialState.init(rawValue:)) : nil
-        let started: Int64? = supportsDistances ? revision(d["trialStartedAtMs"]).map { Int64($0) } : nil
         let maintenance = string(d["maintenance"]).flatMap(BoardMaintenance.init(rawValue:))
         let storageState = string(d["storageState"]).flatMap(BoardStorageState.init(rawValue:))
         return BoardStatus(
@@ -675,8 +683,8 @@ public enum BoardJSON {
             slotDeviceId: slot ?? string(d["connectedPhone"]),
             blockedCount: array(d["blockedDevices"])?.count ?? int(d["blockedCount"]) ?? 0,
             cloudProvisioned: bool(d["cloudProvisioned"]) ?? false,
-            accessTokenDays: int(tokens?["accessDays"]),
-            securityTokenDays: int(tokens?["securityDays"]),
+            accessTokenDays: tokenDays(tokens?["accessDays"]),
+            securityTokenDays: tokenDays(tokens?["securityDays"]),
             flow: flow,
             lastEvent: joined(dict(d["lastEvent"]), fallback: d["lastEvent"]),
             lastCommand: joined(dict(d["lastCommand"]), fallback: d["lastCommand"]),
@@ -704,9 +712,9 @@ public enum BoardJSON {
             effectiveConfig: supportsDistances ? distances(d["effectiveUnlockDistance"], d["effectiveLockDistance"]) : nil,
             currentDevice: current?.id == slot ? current : nil,
             initGeneration: generation, initComplete: supportsDistances ? strictBool(d["initComplete"]) : nil,
-            installProof: proof, trialState: trial, trialStartedAtMs: started,
+            installProof: proof,
+            networkMode: supportsDistances ? string(d["networkMode"]).flatMap(BoardNetworkMode.init(rawValue:)) : nil,
             pdpOnline: supportsDistances ? strictBool(d["pdpOnline"]) : nil,
-            trialWaitingForTime: supportsDistances ? strictBool(d["trialWaitingForTime"]) : nil,
             lastAction: supportsDistances ? string(d["lastAction"]).flatMap(BoardLastAction.init(rawValue:)) : nil,
             cloudStateKnown: strictBool(d["cloudProvisioned"]) != nil
         )

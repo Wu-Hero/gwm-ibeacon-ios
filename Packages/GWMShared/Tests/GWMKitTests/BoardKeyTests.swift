@@ -606,6 +606,15 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertFalse(text.contains("sso-secret-account"))
         XCTAssertTrue(text.contains(target.digest))
 
+        // A retired local fence must not strand an existing binding or drop other pending operations.
+        var oldRecord = try XCTUnwrap(JSONSerialization.jsonObject(with: fileData) as? [String: Any])
+        oldRecord["pendingPolicy"] = ["scope": "trial"]
+        try JSONSerialization.data(withJSONObject: oldRecord).write(to: root.appendingPathComponent(BoardKeyStore.fileName))
+        XCTAssertEqual(try store.load(), record)
+        oldRecord["pendingPolicy"] = ["scope": "quota"]
+        let corrupt = try JSONSerialization.data(withJSONObject: oldRecord)
+        XCTAssertThrowsError(try JSONDecoder().decode(BoardKeyRecord.self, from: corrupt))
+
         // Atomic update transforms read-modify-write.
         try store.update { r in r.pendingCloudOp?.commitSent = false; r.updatedAtMs = 99 }
         record.pendingCloudOp?.commitSent = false
@@ -680,7 +689,7 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(adminKeys, [String(repeating: "a", count: 64)])
 
         let status = try await service.status()
-        XCTAssertEqual(status.firmwareVersion, "1.2.3")
+        XCTAssertEqual(status.firmwareVersion, "2.0.3")
         // Ordinary status query must not carry target parameters.
         let ordinaryHasVin = link.hasParam("status.get", "expectedVin")
         let ordinaryHasAccount = link.hasParam("status.get", "expectedAccountId")
@@ -764,17 +773,10 @@ final class BoardKeyTests: XCTestCase {
         let cleared = try await service.acknowledgeQuota()
         XCTAssertEqual(cleared.flow?.tripped, false)
         XCTAssertEqual(cleared.storageState, .ok)
-
-        try await service.startTrial(startedAtMs: 1_700_000_000_000)
-        XCTAssertEqual(link.boolParam("trial.start", "confirmed"), true)
-        XCTAssertEqual(link.intParam("trial.start", "startedAtMs"), 1_700_000_000_000)
-        try await service.endTrial()
-        XCTAssertTrue(link.paramKeys("trial.end").isEmpty)
-        let trial = try await service.status()
-        XCTAssertEqual(trial.trialState, .ended)
-        XCTAssertEqual(trial.trialStartedAtMs, 1_700_000_000_000)
-        XCTAssertEqual(trial.initComplete, true)
-        XCTAssertEqual(trial.initGeneration, 1)
+        XCTAssertEqual(cleared.networkMode, .resident)
+        XCTAssertEqual(cleared.pdpOnline, false)
+        XCTAssertEqual(cleared.initComplete, true)
+        XCTAssertEqual(cleared.initGeneration, 1)
 
         try await service.setProxTrace(perMs: 1000)
         let proxSent = link.intParam("prox.trace", "perMs")
@@ -1120,10 +1122,30 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(tracker.anchor?.boardUptimeMs, 5_000)
     }
 
-    func testMalformedPolicyAndTrialMetadataNeverImplyPermission() throws {
+    func testTokenDaysRequireNonnegativeJSONIntegersButAreNotWritePrerequisites() throws {
+        var fields = SimulatedBoardLink().statusSnapshot()
+        for key in ["accessDays", "securityDays"] {
+            for invalid in [-1, true, false, "1", 1.5, 1.0, NSNull(), [1]] as [Any] {
+                var tokens: [String: Any] = ["accessDays": 0, "securityDays": 0]
+                tokens[key] = invalid
+                fields["tokens"] = tokens
+                let read = try XCTUnwrap(BoardJSON.status(fields))
+                XCTAssertTrue(read.hasCompletePolicy)
+                XCTAssertEqual(read.accessTokenDays, key == "accessDays" ? nil : 0)
+                XCTAssertEqual(read.securityTokenDays, key == "securityDays" ? nil : 0)
+            }
+        }
+        fields.removeValue(forKey: "tokens")
+        let read = try XCTUnwrap(BoardJSON.status(fields))
+        XCTAssertNil(read.accessTokenDays)
+        XCTAssertNil(read.securityTokenDays)
+        XCTAssertTrue(read.hasCompletePolicy)
+    }
+
+    func testMalformedPolicyNeverImpliesPermission() throws {
         let link = SimulatedBoardLink()
         for key in ["initComplete", "initGeneration", "cloudRev", "controlReady", "cloudProvisioned",
-                    "lockDistance", "effectiveRev", "currentDevice", "pdpOnline", "trialState", "trialStartedAtMs"] {
+                    "lockDistance", "effectiveRev", "currentDevice", "pdpOnline"] {
             var fields = link.statusSnapshot()
             fields[key] = "1"
             let parsed = try XCTUnwrap(BoardJSON.status(fields))
@@ -1135,20 +1157,29 @@ final class BoardKeyTests: XCTestCase {
         XCTAssertEqual(BoardJSON.status(link.statusSnapshot())?.lastAction, .notSent)
     }
 
-    func testTrialWaitingForTimeIsStrictOptionalBoolean() throws {
-        let link = SimulatedBoardLink()
-        var fields = link.statusSnapshot()
-        XCTAssertEqual(BoardJSON.status(fields)?.trialWaitingForTime, false)
-        fields["trialWaitingForTime"] = true
-        XCTAssertEqual(BoardJSON.status(fields)?.trialWaitingForTime, true)
+    func testNetworkModeRequiresExplicitReportAndDoesNotImplyConnectivity() throws {
+        var fields = SimulatedBoardLink().statusSnapshot()
+        let resident = try XCTUnwrap(BoardJSON.status(fields))
+        XCTAssertEqual(resident.networkMode, .resident)
+        XCTAssertEqual(resident.pdpOnline, false)
+        XCTAssertTrue(resident.hasCompletePolicy)
         for malformed in ["true", "false", 1, 0, NSNull()] as [Any] {
-            fields["trialWaitingForTime"] = malformed
-            XCTAssertNil(BoardJSON.status(fields)?.trialWaitingForTime, "非严格 JSON 布尔不得推断为校时: \(malformed)")
+            fields["pdpOnline"] = malformed
+            let status = try XCTUnwrap(BoardJSON.status(fields))
+            XCTAssertNil(status.pdpOnline)
+            XCTAssertFalse(status.hasCompletePolicy)
         }
-        fields.removeValue(forKey: "trialWaitingForTime")
+        fields["pdpOnline"] = true
+        fields.removeValue(forKey: "networkMode")
         let legacy = try XCTUnwrap(BoardJSON.status(fields))
-        XCTAssertNil(legacy.trialWaitingForTime, "旧固件缺失字段必须允许为空，不推断为校时")
+        XCTAssertNil(legacy.networkMode)
+        XCTAssertEqual(legacy.pdpOnline, true)
         XCTAssertTrue(legacy.hasCompletePolicy)
+        XCTAssertTrue(legacy.hasUpgradeBaseline)
+        for unsupported in ["Resident", "resident ", "other", true, 1, NSNull()] as [Any] {
+            fields["networkMode"] = unsupported
+            XCTAssertEqual(BoardJSON.status(fields), legacy)
+        }
     }
 }
 

@@ -15,7 +15,7 @@ public struct BoardInstallAck: Codable, Equatable, Sendable {
 
 /// A readback fence, never a replayable command. Older bindings have no fence.
 public struct BoardPendingPolicy: Codable, Equatable, Sendable {
-    public enum Scope: String, Codable, Sendable { case distance, phone, roster, forget, trial, quota }
+    public enum Scope: String, Codable, Sendable { case distance, phone, roster, forget, quota }
     public let id: UUID
     public let scope: Scope
     public let boardId: String
@@ -49,7 +49,6 @@ public struct BoardPendingPolicy: Codable, Equatable, Sendable {
             let observed = scope == .phone ? read.currentDevice?.deviceRev : read.configRev
             guard let revision, let observed else { return false }
             return revision > 0 && observed >= revision
-        case .trial: return read.trialState != nil && read.trialStartedAtMs != nil
         case .quota: return read.flow != nil
         case .roster, .forget:
             guard let list, let deviceId, let revision, revision > 0,
@@ -104,6 +103,8 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         case pendingResetBaseline
     }
 
+    private struct PolicyHeader: Decodable { let scope: String }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         adminKeyHex = try container.decode(String.self, forKey: .adminKeyHex)
@@ -111,7 +112,10 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? "车载蓝牙钥匙"
         updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         boardId = try container.decodeIfPresent(String.self, forKey: .boardId)
-        pendingPolicy = try container.decodeIfPresent(BoardPendingPolicy.self, forKey: .pendingPolicy)
+        // Drop only the retired local fence. Unknown or corrupt active fences must still fail decoding.
+        if try container.decodeIfPresent(PolicyHeader.self, forKey: .pendingPolicy)?.scope != "trial" {
+            pendingPolicy = try container.decodeIfPresent(BoardPendingPolicy.self, forKey: .pendingPolicy)
+        }
         pendingCloudOp = try container.decodeIfPresent(BoardPendingCloudOp.self, forKey: .pendingCloudOp)
         pendingOta = try container.decodeIfPresent(BoardPendingOta.self, forKey: .pendingOta)
         pendingFactoryReset = try container.decodeIfPresent(Bool.self, forKey: .pendingFactoryReset) ?? false
@@ -703,20 +707,11 @@ public struct BoardKeyService: Sendable {
         return outcome
     }
 
-    // MARK: Trial, flow, events and diagnostics
+    // MARK: Flow, events and diagnostics
 
     private func expectEmpty(_ name: String, _ params: [String: Any]) async throws {
         let result = try await request(name, params)
         guard BoardJSON.dict(result)?.isEmpty == true else { throw BoardKeyError(code: .transport) }
-    }
-
-    public func startTrial(startedAtMs: Int64) async throws {
-        guard startedAtMs > 0 else { throw BoardKeyError(code: .invalid) }
-        try await expectEmpty("trial.start", ["confirmed": true, "startedAtMs": startedAtMs])
-    }
-
-    public func endTrial() async throws {
-        try await expectEmpty("trial.end", [:])
     }
 
     public func acknowledgeInstall(attemptId: String, initGeneration: Int) async throws {

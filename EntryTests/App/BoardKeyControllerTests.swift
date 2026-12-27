@@ -170,11 +170,12 @@ final class BoardKeyControllerTests: XCTestCase {
         let layout = try makeLayout()
         let link = SimulatedBoardLink()
         let controller = try makeController(layout: layout, link: link)
+        link.setFlowTripped(true)
         await controller.connect()
         XCTAssertTrue(controller.connected)
 
         for op in [
-            BoardKeyController.Operation.refresh, .trial, .config, .provision, .clearCloud,
+            BoardKeyController.Operation.refresh, .ackQuota, .config, .provision, .clearCloud,
             .ota, .device, .pair, .reset,
         ] {
             controller.activeOperation = op
@@ -182,7 +183,7 @@ final class BoardKeyControllerTests: XCTestCase {
             let commandsBefore = link.commandList().count
 
             await controller.refresh()
-            await controller.startTrial(confirmed: true)
+            await controller.acknowledgeQuota()
             await controller.selectDistance(.near, for: .unlock)
             await controller.setAutomatic(false)
             await controller.addPhone()
@@ -357,21 +358,25 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertEqual(checked, 30)
     }
 
-    func testTrialNeedsHumanConfirmationAndCannotRestartAfterEnd() async throws {
+    func testProvisionedBoardCanBeManagedAndSyncedWithoutForcedRenewal() async throws {
         let link = SimulatedBoardLink()
         link.setProvisionedState(vin: sessionVin, account: sessionAccount)
+        link.setStatus("tokens", ["accessDays": 0, "securityDays": 0])
+        link.setStatus("controlReady", false)
+        link.setCommandError("cloud.renewNow", code: "cloudOffline")
         let c = try makeController(layout: makeLayout(), link: link)
         await c.connect()
-        await c.startTrial(confirmed: false)
-        XCTAssertEqual(link.commandCount("trial.start"), 0)
-        await c.startTrial(confirmed: true)
-        XCTAssertEqual(c.status?.trialState, .active)
-        XCTAssertEqual(c.status?.trialStartedAtMs, c.nowMs)
-        await c.endTrial()
-        XCTAssertEqual(c.status?.trialState, .ended)
-        await c.startTrial(confirmed: true)
-        XCTAssertEqual(link.commandCount("trial.start"), 1)
-        XCTAssertEqual(c.currentPhone?.autoEnabled, true)
+        XCTAssertEqual(c.phase, .ready)
+        XCTAssertTrue(c.canEditBoard)
+        XCTAssertTrue(c.canProvisionCloud)
+        XCTAssertFalse(c.autoControlAllowed)
+        await c.provisionCloud()
+        XCTAssertEqual(c.lastCloudOutcome?.isConfirmedSuccess, true)
+        XCTAssertEqual(link.commandCount("cloud.commit"), 1)
+        await c.disconnect()
+        await c.connect()
+        XCTAssertTrue(c.connected)
+        XCTAssertEqual(link.commandCount("cloud.renewNow"), 0)
     }
 
     func testForgetUsesBothRevisionsAndNeverReusesAnOldRow() async throws {
@@ -413,12 +418,9 @@ final class BoardKeyControllerTests: XCTestCase {
     }
 
     func testPolicyJournalSurvivesRelaunchAndOnlyFreshEvidenceCanSettleIt() async throws {
-        for command in ["config.set", "devices.update", "trial.start", "trial.end", "flow.ackTrip"] {
+        for command in ["config.set", "devices.update", "flow.ackTrip"] {
             let layout = try makeLayout(), link = SimulatedBoardLink()
             link.setProvisionedState(vin: sessionVin, account: sessionAccount)
-            if command == "trial.end" {
-                link.updateStatus { $0["trialState"] = "active"; $0["trialStartedAtMs"] = 1_700_000_000_000 }
-            }
             if command == "flow.ackTrip" { link.setFlowTripped(true) }
             let app = try makeController(layout: layout, link: link)
             await app.connect()
@@ -428,8 +430,6 @@ final class BoardKeyControllerTests: XCTestCase {
             switch command {
             case "config.set": await app.selectDistance(.near, for: .unlock)
             case "devices.update": await app.setAutomatic(false)
-            case "trial.start": await app.startTrial(confirmed: true)
-            case "trial.end": await app.endTrial()
             default: await app.acknowledgeQuota()
             }
             XCTAssertEqual(link.commandCount(command), 1)
@@ -610,6 +610,7 @@ final class BoardKeyControllerTests: XCTestCase {
     func testIncompleteAndMismatchedSnapshotsNeverBecomeEditable() async throws {
         let link = SimulatedBoardLink()
         link.setProvisionedState(vin: sessionVin, account: sessionAccount, cloudRev: 4)
+        link.setStatus("pdpOnline", true)
         let c = try makeController(layout: makeLayout(), link: link)
         await c.connect()
         let initial = try XCTUnwrap(c.status)
@@ -887,13 +888,14 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertNil(try BoardKeyStore(layout: layout).load()?.pendingCloudOp)
     }
 
-    func testLegacyBoardBlocksCloudClearTrialResetAndProvisionInController() async throws {
+    func testLegacyBoardBlocksCloudClearQuotaResetAndProvisionInController() async throws {
         let layout = try makeLayout()
         let link = SimulatedBoardLink()
         link.updateStatus {
             $0["caps"] = 1
             $0["cloudProvisioned"] = true
         }
+        link.setFlowTripped(true)
         let controller = try makeController(layout: layout, link: link)
         await controller.connect()
         XCTAssertEqual(controller.phase, .ready)
@@ -901,11 +903,11 @@ final class BoardKeyControllerTests: XCTestCase {
 
         await controller.provisionCloud()
         await controller.clearCloud()
-        await controller.startTrial(confirmed: true)
+        await controller.acknowledgeQuota()
         await controller.factoryReset()
         XCTAssertEqual(link.commandCount("cloud.begin"), 0)
         XCTAssertEqual(link.commandCount("cloud.clear"), 0)
-        XCTAssertEqual(link.commandCount("trial.start"), 0)
+        XCTAssertEqual(link.commandCount("flow.ackTrip"), 0)
         XCTAssertEqual(link.commandCount("factoryReset"), 0)
         XCTAssertFalse(controller.canProvisionCloud)
         XCTAssertFalse(controller.canClearCloud)
@@ -1653,7 +1655,7 @@ final class BoardKeyControllerTests: XCTestCase {
         await app.connect()
         let baseline = link.commandList().count
         let busy = UUID(), visit = UUID()
-        app.activeOperation = .trial
+        app.activeOperation = .ackQuota
         app.notice = "原操作提示"
         await app.enterNetworkPage(busy)
         XCTAssertFalse(app.networkPageCurrent)
@@ -1664,20 +1666,23 @@ final class BoardKeyControllerTests: XCTestCase {
         await app.enterNetworkPage(visit)
         await app.enterNetworkPage(visit)
         XCTAssertTrue(app.networkPageCurrent)
+        XCTAssertEqual(app.networkModeSummary, "常驻")
         XCTAssertEqual(app.networkStatusSummary, "数据连接在线")
         XCTAssertEqual(link.commandList().count, baseline + 1)
         link.setStatusFailures(1)
         await app.refreshNetworkPage(visit)
         XCTAssertFalse(app.networkPageCurrent)
+        XCTAssertNil(app.networkModeSummary)
         XCTAssertFalse(app.networkStatusSummary.contains("在线"))
         link.setStatus("pdpOnline", nil)
         await app.refreshNetworkPage(visit)
         XCTAssertFalse(app.networkPageCurrent)
-        link.updateStatus { $0["pdpOnline"] = false; $0["trialState"] = "active"; $0["trialStartedAtMs"] = 1_700_000_000_000 }
+        link.setStatus("pdpOnline", false)
         link.setFlowTripped(true)
         await app.refreshNetworkPage(visit)
         XCTAssertTrue(app.networkPageCurrent)
-        XCTAssertEqual(app.activeTrialState, .active)
+        XCTAssertEqual(app.networkModeSummary, "常驻")
+        XCTAssertEqual(app.networkStatusSummary, "数据连接离线 · 已触发流量保护")
         XCTAssertTrue(app.status?.flow?.tripped == true)
         XCTAssertEqual(app.status?.pdpOnline, false)
         link.setFlowTripped(false)
@@ -1697,26 +1702,45 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertEqual(link.commandList().count, baseline + 6)
     }
 
-    func testTrialReadFailureOnlyReconcilesWithStatus() async throws {
+    func testQuotaReadFailureOnlyReconcilesWithNetworkStatus() async throws {
         let link = SimulatedBoardLink()
         link.setProvisionedState(vin: sessionVin, account: sessionAccount)
+        link.setFlowTripped(true)
         let c = try makeController(layout: makeLayout(), link: link)
         await c.connect()
         link.setStatusFailures(1)
-        await c.startTrial(confirmed: true)
+        await c.acknowledgeQuota()
         XCTAssertTrue(c.policyNeedsVerification)
         XCTAssertNil(c.notice)
-        await c.startTrial(confirmed: true)
-        XCTAssertEqual(link.commandCount("trial.start"), 1)
-        await c.refresh()
-        XCTAssertEqual(c.status?.trialState, .active)
+        await c.acknowledgeQuota()
+        XCTAssertEqual(link.commandCount("flow.ackTrip"), 1)
+        let before = link.commandList().count
+        await c.enterNetworkPage(UUID())
+        XCTAssertEqual(Array(link.commandList().dropFirst(before)), ["status.get"])
+        XCTAssertEqual(c.status?.flow?.tripped, false)
         XCTAssertFalse(c.policyNeedsVerification)
-        link.setFlowTripped(true)
-        await c.refresh()
-        await c.endTrial()
-        XCTAssertEqual(c.status?.trialState, .ended)
-        XCTAssertEqual(c.status?.flow?.tripped, true)
-        XCTAssertEqual(link.commandCount("flow.ackTrip"), 0)
+        XCTAssertTrue(c.networkPageCurrent)
+    }
+
+    func testMissingNetworkModeShowsActualConnectivityAndAllowsManagement() async throws {
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: sessionVin, account: sessionAccount)
+        link.updateStatus { $0["networkMode"] = nil }
+        let c = try makeController(layout: makeLayout(), link: link)
+        await c.connect()
+        let visit = UUID()
+        await c.enterNetworkPage(visit)
+        XCTAssertEqual(c.networkModeSummary, "未报告联网模式，请升级固件")
+        XCTAssertEqual(c.networkStatusSummary, "数据连接离线，请检查信号和套餐")
+        XCTAssertTrue(c.canEditBoard)
+        XCTAssertTrue(c.canProvisionCloud)
+        XCTAssertTrue(c.canFactoryReset)
+        link.setStatus("pdpOnline", true)
+        await c.refreshNetworkPage(visit)
+        XCTAssertEqual(c.networkModeSummary, "未报告联网模式，请升级固件")
+        XCTAssertEqual(c.networkStatusSummary, "数据连接在线")
+        XCTAssertEqual(c.status?.flow?.windowBytes, 2_000)
+        XCTAssertEqual(link.commandCount("cloud.renewNow"), 0)
     }
 
     func testControllerAcknowledgeQuotaRequiresReadbackTrippedFalse() async throws {
@@ -1937,7 +1961,7 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertNil(offline.lastAction)
     }
 
-    func testSameTargetRenewalAndOrdinaryReconnectKeepValidAction() async throws {
+    func testSameTargetProvisionAndOrdinaryReconnectKeepValidAction() async throws {
         let layout = try makeLayout()
         let link = SimulatedBoardLink()
         link.setProvisionedState(vin: sessionVin, account: sessionAccount, provisioned: true, cloudRev: 4)
@@ -1949,7 +1973,7 @@ final class BoardKeyControllerTests: XCTestCase {
 
         await c.provisionCloud()
         guard case .committed(let rev, _)? = c.lastCloudOutcome else {
-            return XCTFail("同目标续期提交应确认成功，实际: \(String(describing: c.lastCloudOutcome))")
+            return XCTFail("同目标配置提交应确认成功，实际: \(String(describing: c.lastCloudOutcome))")
         }
         XCTAssertEqual(rev, 5)
         XCTAssertEqual(c.lastEventText, "当前车辆闭锁请求已受理")
@@ -2238,7 +2262,7 @@ final class BoardKeyControllerTests: XCTestCase {
         let reconnectCommands = Array(link.commandList().dropFirst(beforeReconnect))
         XCTAssertTrue(reconnectCommands.contains("devices.list"))
         for forbidden in ["devices.update", "pair.stop", "setAdminKey", "cloud.commit", "cloud.clear",
-                          "config.set", "trial.start", "trial.end", "prox.trace"] {
+                          "config.set", "cloud.renewNow", "prox.trace"] {
             XCTAssertFalse(reconnectCommands.contains(forbidden), "回连核对不得发出 \(forbidden)")
         }
         XCTAssertEqual(link.adminKeyList(), adminBefore, "添加手机不得更换管理密钥")
@@ -2422,55 +2446,76 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertNil(c.pairWindowNote)
     }
 
-    // MARK: P2-03 trial waiting for time
+    func testAutomaticControlFromProductionFirmwareReadbacks() async throws {
+        let link = SimulatedBoardLink()
+        let c = try makeController(layout: makeLayout(), link: link)
+        for (id, payload) in SimulatedBoardLink.firmwareStatuses {
+            let fields = try JSONSerialization.jsonObject(with: Data(payload.utf8))
+            link.setReplyData("status.get", fields)
+            if id == 46 { await c.connect() } else { await c.refresh() }
+            let available = [46, 60, 85].contains(id)
+            XCTAssertEqual(c.autoControlAllowed, available, "replay \(id)")
+            XCTAssertEqual(c.nextStepText, available ? "靠近解锁，离开闭锁" : "自动功能已开启，板端授权待核对")
+            XCTAssertEqual(c.currentPhone?.autoEnabled, true)
+            XCTAssertTrue(c.canEditBoard && c.canSelectDistance(.near, for: .unlock))
+            XCTAssertFalse(c.distancePendingActivation)
+        }
+        for cmd in ["cloud.renewNow", "cloud.commit", "config.set", "devices.update", "flow.ackTrip"] {
+            XCTAssertEqual(link.commandCount(cmd), 0)
+        }
+    }
 
-    func testTrialWaitingForTimeSummaryGateAndLegacyCompatibility() async throws {
+    func testOnlyCurrentDualAuthorizationCanAdvertiseAutomaticControl() async throws {
+        let layout = try makeLayout()
+        let link = SimulatedBoardLink()
+        link.setProvisionedState(vin: sessionVin, account: sessionAccount, provisioned: true, cloudRev: 4)
+        link.setStatus("pdpOnline", true)
+        let c = try makeController(layout: layout, link: link)
+        await c.connect()
+        XCTAssertTrue(c.autoControlAllowed)
+        for tokens: [String: Any] in [["accessDays": 0], ["securityDays": 0], [:],
+                                     ["accessDays": true, "securityDays": 5], ["securityDays": "1", "accessDays": 0]] {
+            link.setStatus("tokens", tokens)
+            await c.refresh()
+            XCTAssertFalse(c.autoControlAllowed)
+            XCTAssertEqual(c.autoControlSummary, "自动功能已开启，板端授权待核对")
+            XCTAssertTrue(c.canEditBoard)
+            XCTAssertEqual(c.currentPhone?.autoEnabled, true)
+            XCTAssertNotNil(c.confirmedDistances)
+        }
+        link.setStatus("tokens", ["accessDays": 0, "securityDays": 0])
+        await c.refresh()
+        XCTAssertTrue(c.autoControlAllowed)
+        c.handleLinkDropped()
+        XCTAssertFalse(c.autoControlAllowed)
+        link.setStatus("tokens", nil)
+        await c.connect()
+        XCTAssertFalse(c.autoControlAllowed)
+        XCTAssertEqual(c.autoControlSummary, "自动功能已开启，板端授权待核对")
+    }
+
+    func testResidentModeSeparatesPDPConnectivityFromPermissionsAndQuota() async throws {
         let layout = try makeLayout()
         let link = SimulatedBoardLink()
         link.setProvisionedState(vin: sessionVin, account: sessionAccount, provisioned: true, cloudRev: 4)
         let c = try makeController(layout: layout, link: link)
         await c.connect()
-        let start: Int64 = 1_700_000_000_000 - 86_400_000
-        link.setStatus("trialState", "active")
-        link.setStatus("trialStartedAtMs", start)
-        link.setStatus("pdpOnline", false)
-        link.setStatus("trialWaitingForTime", true)
-        await c.refresh()
-        XCTAssertEqual(c.status?.trialState, .active)
-        XCTAssertEqual(c.status?.trialWaitingForTime, true)
+        XCTAssertEqual(c.status?.networkMode, .resident)
         XCTAssertFalse(c.autoControlAllowed)
-        XCTAssertEqual(c.autoControlSummary, "等待同步时间，常驻连接暂未启动。")
-        XCTAssertEqual(c.networkStatusSummary, "等待同步时间，常驻连接暂未启动")
-
-        link.setStatus("trialWaitingForTime", false)
-        await c.refresh()
-        XCTAssertEqual(c.status?.trialWaitingForTime, false)
-        XCTAssertFalse(c.autoControlAllowed)
-        XCTAssertEqual(c.autoControlSummary, "常驻网络暂时离线，请检查网络与流量。")
+        XCTAssertEqual(c.currentPhone?.autoEnabled, true)
+        XCTAssertEqual(c.autoControlSummary, "4G 当前离线，请检查信号和套餐。")
         XCTAssertEqual(c.networkStatusSummary, "数据连接离线，请检查信号和套餐")
-
-        link.setStatus("trialWaitingForTime", nil)
-        await c.refresh()
-        XCTAssertNil(c.status?.trialWaitingForTime, "旧固件缺字段必须保持 nil")
-        XCTAssertEqual(c.autoControlSummary, "常驻网络暂时离线，请检查网络与流量。")
-        XCTAssertEqual(c.networkStatusSummary, "数据连接离线，请检查信号和套餐")
-
-        link.setStatus("trialWaitingForTime", "true")
-        await c.refresh()
-        XCTAssertNil(c.status?.trialWaitingForTime, "畸形值不得被推断成等待校时")
-        XCTAssertEqual(c.autoControlSummary, "常驻网络暂时离线，请检查网络与流量。")
 
         link.setStatus("pdpOnline", true)
-        link.setStatus("trialWaitingForTime", true)
+        link.setFlowTripped(true)
         await c.refresh()
-        XCTAssertFalse(c.autoControlAllowed, "校时未完成时 autoControlAllowed 不得为 true")
-
-        link.setStatus("trialWaitingForTime", false)
+        XCTAssertFalse(c.autoControlAllowed)
+        XCTAssertEqual(c.networkStatusSummary, "数据连接在线 · 已触发流量保护")
+        link.setFlowTripped(false)
         await c.refresh()
         XCTAssertTrue(c.autoControlAllowed)
         XCTAssertEqual(c.autoControlSummary, "靠近解锁，离开闭锁")
 
-        link.setStatus("trialWaitingForTime", true)
         link.setStatus("pdpOnline", false)
         link.updateCurrentDevice { $0["autoEnabled"] = false }
         await c.refresh()
@@ -2492,7 +2537,7 @@ final class BoardKeyControllerTests: XCTestCase {
         XCTAssertFalse(c.autoControlAllowed)
         link.setFlowTripped(false)
         await c.refresh()
-        XCTAssertEqual(c.autoControlSummary, "等待同步时间，常驻连接暂未启动。")
+        XCTAssertEqual(c.autoControlSummary, "4G 当前离线，请检查信号和套餐。")
     }
 
     // MARK: CoreBluetooth pure helpers (no radio touched)

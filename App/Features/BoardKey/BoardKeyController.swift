@@ -32,7 +32,7 @@ final class BoardKeyController {
     /// Only one foreground operation may own the management link at a time.
     enum Operation: Equatable, Sendable {
         case connect, bind, refresh
-        case provision, clearCloud, trial, ackQuota, cloudReconcile
+        case provision, clearCloud, ackQuota, cloudReconcile
         case ota, otaVerify
         case config, device, pair, reset, logs, curve
     }
@@ -41,6 +41,7 @@ final class BoardKeyController {
 
     var phase: Phase = .idle
     var status: BoardStatus?
+    var statusReadAtMs: Int64?
     var incompletePolicy = false
     var policyNeedsVerification: Bool { incompletePolicy || record?.pendingPolicy != nil }
     var unverifiedDeviceID: String? {
@@ -216,17 +217,22 @@ final class BoardKeyController {
         connected && status?.hasCompletePolicy == true && currentPhone?.autoEnabled == true
             && currentPhone?.enabled == true && currentPhone?.blocked == false && !requiresRePairing
             && record?.pendingOta == nil && record?.pendingCloudOp == nil && !pairWindowTrackingActive
-            && !(status?.trialState == .active && status?.pdpOnline == false)
-            && !(status?.trialState == .active && status?.trialWaitingForTime == true)
+            && status?.pdpOnline == true && status?.hasCurrentAuthorizations == true
             && status?.maintenance == .normal && status?.storageState == .ok
             && status?.cloudProvisioned == true && status?.controlReady == true
             && status?.targetMatch == .match && status?.flow?.tripped == false
             && !policyNeedsVerification && confirmedDistances != nil && !distancePendingActivation
     }
 
+    var flowProtectionWarning: String? {
+        guard status?.flow?.tripped == true else { return nil }
+        return "流量保护已暂停自动解闭锁，请立即确认车门。核对运营商余量后再解除。"
+    }
+
     var autoControlSummary: String {
         guard connected, let s = status else { return "连接后可核对" }
         if !hasPolicyProtocol { return "当前固件不支持新版设置" }
+        if s.flow?.tripped == true { return flowProtectionWarning ?? "流量保护已暂停自动解闭锁，请立即确认车门。" }
         if resetPendingVerification || record?.pendingOta != nil { return "维护结果待核对，请查看固件与重置。" }
         if record?.pendingCloudOp != nil { return "车辆写入待核对，请查看连接与车辆。" }
         if policyNeedsVerification { return "上次设置待核对，不会自动重发。" }
@@ -238,19 +244,10 @@ final class BoardKeyController {
         if !phone.enabled { return "当前手机已停用" }
         if !s.cloudProvisioned { return "请先在设备管理中写入车辆配置。" }
         if s.targetMatch != .match { return "请先核对车辆，开关不会随 App 换车。" }
-        if s.flow?.tripped == true { return "已达流量上限，自动控制暂停" }
         if !phone.autoEnabled { return "本机自动解闭锁已关闭" }
-        if s.trialState == .active && s.pdpOnline == false {
-            return s.trialWaitingForTime == true ? "等待同步时间，常驻连接暂未启动。" : "常驻网络暂时离线，请检查网络与流量。"
-        }
+        if s.pdpOnline == false { return "4G 当前离线，请检查信号和套餐。" }
+        if !s.hasCurrentAuthorizations { return "自动功能已开启，板端授权待核对" }
         return autoControlAllowed ? "靠近解锁，离开闭锁" : "自动功能已开启，当前暂不可用"
-    }
-
-    var activeTrialState: BoardTrialState? {
-        guard connected, hasPolicyProtocol, !policyNeedsVerification,
-              let status, let state = status.trialState, let start = status.trialStartedAtMs,
-              (state == .unverified ? start == 0 : start > 0) else { return nil }
-        return state
     }
 
     private var networkVisit: UUID?
@@ -284,10 +281,15 @@ final class BoardKeyController {
               !Task.isCancelled, read.hasCompletePolicy, read.maintenance == .normal else { return }
         applyStatusSnapshot(read)
         if read.targetMatch != .match || read.lastAction == nil { clearPersistedSnapshotLastAction() }
-        if let pending = record?.pendingPolicy, pending.scope == .trial || pending.scope == .quota {
+        if let pending = record?.pendingPolicy, pending.scope == .quota {
             guard settlePolicy(pending, read: read) else { return }
         }
         networkVerified = true
+    }
+
+    var networkModeSummary: String? {
+        guard networkPageCurrent, !policyNeedsVerification, let status else { return nil }
+        return status.networkMode == .resident ? "常驻" : "未报告联网模式，请升级固件"
     }
 
     var networkStatusSummary: String {
@@ -295,12 +297,9 @@ final class BoardKeyController {
             return networkReading ? "正在读取设备状态…" : "网络状态待核对，请重新读取"
         }
         guard connected, !policyNeedsVerification, let s = status, let online = s.pdpOnline else { return "未知，待核对" }
-        if s.flow?.tripped == true { return "流量保护已停用联网" }
-        if online { return "数据连接在线" }
-        if activeTrialState == .active {
-            return s.trialWaitingForTime == true ? "等待同步时间，常驻连接暂未启动" : "数据连接离线，请检查信号和套餐"
-        }
-        return "数据连接未建立"
+        let connection = online ? "数据连接在线" : "数据连接离线"
+        if s.flow?.tripped == true { return "\(connection) · 已触发流量保护" }
+        return online ? connection : "\(connection)，请检查信号和套餐"
     }
 
     var nextStepText: String {
@@ -335,7 +334,11 @@ final class BoardKeyController {
         )
         let input = BoardDiagnosticExportInput(
             appVersion: appVersion, status: status, devices: devices,
-            samples: rssiSamples, curveHealthy: curveStatus.isHealthy, logs: logPager.items
+            samples: rssiSamples, curveHealthy: curveStatus.isHealthy, logs: logPager.items,
+            capturedAtMs: clock(), statusReadAtMs: statusReadAtMs,
+            pagerHasMore: logPager.hasMore, pagerGap: logPager.gap,
+            pagerBootId: logPager.bootId, pagerOldestSeq: logPager.oldestSeq,
+            pagerSnapshotSeq: logPager.snapshotSeq, devicesLoaded: phonesVisible
         )
         return BoardDiagnosticExport.makeJSON(input: input)
     }
@@ -455,7 +458,7 @@ final class BoardKeyController {
         case .quota:
             if let tripped = event.tripped { status?.flow?.tripped = tripped }
             if event.tripped == true {
-                notice = "已达 4G 流量上限，自动控制暂停。请在“网络与流量”手动解除限制。"
+                notice = flowProtectionWarning ?? "流量保护已暂停自动解闭锁，请立即确认车门。核对运营商余量后再解除。"
             }
         case .rssiTrace:
             guard rssiCurveState == .waiting || rssiCurveState == .live else { return }
@@ -820,6 +823,7 @@ final class BoardKeyController {
             || status?.slotDeviceId != incoming.slotDeviceId { lastEventText = nil }
         if status?.bootId != incoming.bootId { logPager = BoardLogPager() }
         status = incoming
+        statusReadAtMs = clock()
         timeTracker.record(status: incoming, receivedAtMs: clock())
         if incoming.isModernBoard, let remaining = incoming.pairRemainingMs {
             updatePairDeadline(remainingMs: remaining)

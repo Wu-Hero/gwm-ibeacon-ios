@@ -100,9 +100,9 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
     init(maxWriteLength: Int = 244) {
         self.maxWriteLength = maxWriteLength
         self.statusFields = [
-            "caps": 3, "boardId": boardId, "bootId": "boot-1", "fwVersion": "1.2.3",
-            "initGeneration": 1, "initComplete": true, "trialState": "unverified", "trialStartedAtMs": 0,
-            "pdpOnline": false, "trialWaitingForTime": false, "lastAction": "lockSent",
+            "caps": 3, "boardId": boardId, "bootId": "boot-1", "fwVersion": "2.0.3",
+            "initGeneration": 1, "initComplete": true, "networkMode": "resident",
+            "pdpOnline": false, "lastAction": "lockSent",
             "uptimeMs": 123_456, "hidMode": 1, "activeHidMode": 1, "pendingRestart": false,
             "blockedDevices": [String](),
             "cloudProvisioned": false,
@@ -320,12 +320,21 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
         envelopeData(id: id, cmd: cmd, ok: false, data: nil, error: code, message: message)
     }
 
+    /// Unmodified board_status_json outputs from test/test_cross.c (synthetic identities).
+    /// Use setReplyData to bypass simulated status merging, including default token days.
+    static let firmwareStatuses: [(id: Int, payload: String)] = [
+        (46, #"{"caps":3,"boardId":"0000000000000002","bootId":"0000000000000003","uptimeMs":6000,"storageState":"ok","maintenance":"normal","fwVersion":"fixture","runningProject":"gwmkey_c3","runningBuildId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","otaState":"VALID","lastOta":null,"cloudRev":1,"cloudProvisioned":true,"controlReady":true,"lastCommit":{"batchId":"one","result":"committed","rev":1},"vehicleHint":"ock1","targetMatch":"match","slotDeviceId":"060504030201","blockedDevices":[],"logSeq":3,"pairRemainingMs":0,"configRev":1,"unlockDistance":"standard","lockDistance":"standard","effectiveRev":1,"effectiveUnlockDistance":"standard","effectiveLockDistance":"standard","currentDevice":{"id":"060504030201","label":"手机","connected":true,"blocked":false,"enabled":true,"autoEnabled":true,"deviceRev":2},"hidMode":1,"activeHidMode":1,"pendingRestart":false,"initGeneration":1,"initComplete":true,"networkMode":"resident","pdpOnline":true,"tokens":{"accessDays":2335,"securityDays":2335},"flow":{"today":0,"todayTx":0,"todayRx":0,"windowTotal":0,"windowTx":0,"windowRx":0,"soft":62914560,"hard":83886080,"sinceAck":0,"tripped":false,"softExceeded":false}}"#),
+        (47, #"{"caps":3,"boardId":"0000000000000002","bootId":"0000000000000003","uptimeMs":6000,"storageState":"ok","maintenance":"normal","fwVersion":"fixture","runningProject":"gwmkey_c3","runningBuildId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","otaState":"VALID","lastOta":null,"cloudRev":1,"cloudProvisioned":true,"controlReady":true,"lastCommit":{"batchId":"one","result":"committed","rev":1},"vehicleHint":"ock1","targetMatch":"match","slotDeviceId":"060504030201","blockedDevices":[],"logSeq":4,"pairRemainingMs":0,"configRev":1,"unlockDistance":"standard","lockDistance":"standard","effectiveRev":1,"effectiveUnlockDistance":"standard","effectiveLockDistance":"standard","currentDevice":{"id":"060504030201","label":"手机","connected":true,"blocked":false,"enabled":true,"autoEnabled":true,"deviceRev":2},"hidMode":1,"activeHidMode":1,"pendingRestart":false,"initGeneration":1,"initComplete":true,"networkMode":"resident","pdpOnline":true,"tokens":{"securityDays":2335},"flow":{"today":1509,"todayTx":1236,"todayRx":273,"windowTotal":1509,"windowTx":1236,"windowRx":273,"soft":62914560,"hard":83886080,"sinceAck":1509,"tripped":false,"softExceeded":false}}"#),
+        (48, #"{"caps":3,"boardId":"0000000000000002","bootId":"0000000000000003","uptimeMs":6000,"storageState":"ok","maintenance":"normal","fwVersion":"fixture","runningProject":"gwmkey_c3","runningBuildId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","otaState":"VALID","lastOta":null,"cloudRev":1,"cloudProvisioned":true,"controlReady":true,"lastCommit":{"batchId":"one","result":"committed","rev":1},"vehicleHint":"ock1","targetMatch":"match","slotDeviceId":"060504030201","blockedDevices":[],"logSeq":3,"pairRemainingMs":0,"configRev":1,"unlockDistance":"standard","lockDistance":"standard","effectiveRev":1,"effectiveUnlockDistance":"standard","effectiveLockDistance":"standard","currentDevice":{"id":"060504030201","label":"手机","connected":true,"blocked":false,"enabled":true,"autoEnabled":true,"deviceRev":2},"hidMode":1,"activeHidMode":1,"pendingRestart":false,"initGeneration":1,"initComplete":true,"networkMode":"resident","pdpOnline":true,"tokens":{},"flow":{"today":0,"todayTx":0,"todayRx":0,"windowTotal":0,"windowTx":0,"windowRx":0,"soft":62914560,"hard":83886080,"sinceAck":0,"tripped":false,"softExceeded":false}}"#),
+        (60, #"{"caps":3,"boardId":"0000000000000002","bootId":"0000000000000003","uptimeMs":6000,"storageState":"ok","maintenance":"normal","fwVersion":"fixture","runningProject":"gwmkey_c3","runningBuildId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","otaState":"VALID","lastOta":null,"cloudRev":1,"cloudProvisioned":true,"controlReady":true,"lastCommit":{"batchId":"one","result":"committed","rev":1},"vehicleHint":"ock1","targetMatch":"match","slotDeviceId":"060504030201","blockedDevices":[],"logSeq":3,"pairRemainingMs":0,"configRev":1,"unlockDistance":"standard","lockDistance":"standard","effectiveRev":1,"effectiveUnlockDistance":"standard","effectiveLockDistance":"standard","currentDevice":{"id":"060504030201","label":"手机","connected":true,"blocked":false,"enabled":true,"autoEnabled":true,"deviceRev":2},"hidMode":1,"activeHidMode":1,"pendingRestart":false,"initGeneration":1,"initComplete":true,"networkMode":"resident","pdpOnline":true,"tokens":{"accessDays":0,"securityDays":0},"flow":{"today":0,"todayTx":0,"todayRx":0,"windowTotal":0,"windowTx":0,"windowRx":0,"soft":62914560,"hard":83886080,"sinceAck":0,"tripped":false,"softExceeded":false}}"#),
+        (85, #"{"caps":3,"boardId":"0000000000000002","bootId":"0000000000000003","uptimeMs":6000,"storageState":"ok","maintenance":"normal","fwVersion":"fixture","runningProject":"gwmkey_c3","runningBuildId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","otaState":"VALID","lastOta":null,"cloudRev":1,"cloudProvisioned":true,"controlReady":true,"lastCommit":{"batchId":"one","result":"committed","rev":1},"vehicleHint":"ock1","targetMatch":"match","slotDeviceId":"060504030201","blockedDevices":[],"logSeq":4,"pairRemainingMs":0,"configRev":1,"unlockDistance":"standard","lockDistance":"standard","effectiveRev":1,"effectiveUnlockDistance":"standard","effectiveLockDistance":"standard","currentDevice":{"id":"060504030201","label":"手机","connected":true,"blocked":false,"enabled":true,"autoEnabled":true,"deviceRev":2},"hidMode":1,"activeHidMode":1,"pendingRestart":false,"initGeneration":1,"initComplete":true,"networkMode":"resident","pdpOnline":true,"tokens":{"accessDays":0,"securityDays":2335},"flow":{"today":1509,"todayTx":1236,"todayRx":273,"windowTotal":1509,"windowTx":1236,"windowRx":273,"soft":62914560,"hard":83886080,"sinceAck":1509,"tripped":false,"softExceeded":false}}"#),
+    ]
+
     private func statusData(params: [String: Any]) -> [String: Any] {
         var d = statusFields
         if !supportsPolicy {
             for key in ["unlockDistance", "lockDistance", "effectiveUnlockDistance", "effectiveLockDistance", "currentDevice",
-                        "initGeneration", "initComplete", "installProof", "trialState", "trialStartedAtMs", "pdpOnline",
-                        "trialWaitingForTime", "lastAction"] {
+                        "initGeneration", "initComplete", "installProof", "networkMode", "pdpOnline", "lastAction"] {
                 d[key] = nil
             }
         }
@@ -419,9 +428,6 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
         statusFields["installProof"] = nil
         statusFields["cloudProvisioned"] = false
         statusFields["controlReady"] = false
-        statusFields["trialState"] = "unverified"
-        statusFields["trialWaitingForTime"] = false
-        statusFields["trialStartedAtMs"] = 0
         statusFields["pdpOnline"] = false
         for field in ["unlockDistance", "lockDistance", "effectiveUnlockDistance", "effectiveLockDistance"] {
             statusFields[field] = "standard"
@@ -594,22 +600,6 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
                 throw BoardKeyError(code: .transport, message: "模拟 cloud.clear 回执丢失")
             }
             return okData(id: id, cmd: cmd, data: ["cleared": true, "batchId": batch, "rev": newRev])
-        case "trial.start":
-            guard supportsPolicy, params.count == 2, BoardJSON.strictBool(params["confirmed"]) == true,
-                  let start = BoardJSON.revision(params["startedAtMs"]), start > 0,
-                  BoardJSON.string(statusFields["trialState"]) == "unverified" else {
-                return errData(id: id, cmd: cmd, code: "invalid")
-            }
-            statusFields["trialState"] = "active"
-            statusFields["trialStartedAtMs"] = start
-            return okData(id: id, cmd: cmd, data: [String: Any]())
-        case "trial.end":
-            guard supportsPolicy, params.isEmpty, BoardJSON.string(statusFields["trialState"]) == "active" else {
-                return errData(id: id, cmd: cmd, code: "invalid")
-            }
-            statusFields["trialState"] = "ended"
-            statusFields["pdpOnline"] = false
-            return okData(id: id, cmd: cmd, data: [String: Any]())
         case "install.ack":
             guard supportsPolicy, params.count == 2, BoardJSON.string(params["attemptId"]) == otaAttempt,
                   BoardJSON.revision(params["initGeneration"]) == BoardJSON.revision(statusFields["initGeneration"]) else {
@@ -690,7 +680,7 @@ final class SimulatedBoardLink: BoardConnection, @unchecked Sendable {
             case "failed":
                 statusFields["bootId"] = UUID().uuidString
                 statusFields["runningBuildId"] = String(repeating: "a", count: 64)
-                statusFields["fwVersion"] = "1.2.3"
+                statusFields["fwVersion"] = "2.0.3"
                 statusFields["otaState"] = "VALID"
                 statusFields["maintenance"] = "normal"
                 statusFields["lastOta"] = ["attemptId": otaAttempt, "targetBuildId": otaTargetBuild,

@@ -142,6 +142,9 @@ extension BoardKeyController {
     func setAutomatic(_ enabled: Bool) async {
         guard let phone = currentPhone else { return }
         await update(phone, autoEnabled: enabled, fromHome: true)
+        if enabled, currentPhone?.autoEnabled == true {
+            notice = "原地开启不会立即解锁：首次或重建基线请先走远再靠近。"
+        }
     }
 
     func update(_ device: BoardBoundDevice, label: String? = nil, enabled: Bool? = nil,
@@ -255,59 +258,6 @@ extension BoardKeyController {
     func canManage(_ phone: BoardBoundDevice) -> Bool {
         canEditBoard && phone.permissionsKnown && phone.deviceRev > 0
             && devices.contains { $0.id == phone.id && $0.deviceRev == phone.deviceRev }
-    }
-
-    func startTrial(confirmed: Bool) async {
-        guard confirmed, canEditBoard, let before = status, before.trialState == .unverified,
-              before.cloudProvisioned, before.controlReady == true, before.flow?.tripped == false,
-              before.targetMatch == .match, record?.pendingCloudOp == nil,
-              let target = sessionContext.target else { return }
-        let epoch = connectionEpoch
-        await perform(.trial) { service in
-            let fresh = await currentTargetIdentityFresh()
-            guard connectionEpoch == epoch else { return }
-            guard fresh == target else {
-                status?.targetMatch = .unknown
-                errorMessage = "车辆或账号已切换，请重新核对后开始试用。"
-                return
-            }
-            let start = clock()
-            do {
-                try await sendPolicy(.trial, before: before) {
-                    try await service.startTrial(startedAtMs: start)
-                }
-                guard connectionEpoch == epoch else { return }
-                let read = try await verifyHome(before, epoch: epoch)
-                guard read.trialState == .active, read.trialStartedAtMs == start else {
-                    errorMessage = "未能确认常驻试用的开始时间，请重新核对。"
-                    return
-                }
-                notice = "已开始一个月的常驻试用，请按运营商账期核对用量。"
-            } catch {
-                await recoverPolicyWrite(error, epoch: epoch, list: false)
-            }
-        }
-    }
-
-    func endTrial() async {
-        guard canEditBoard, let before = status, before.trialState == .active else { return }
-        let epoch = connectionEpoch
-        await perform(.trial) { service in
-            do {
-                try await sendPolicy(.trial, before: before) {
-                    try await service.endTrial()
-                }
-                guard connectionEpoch == epoch else { return }
-                let read = try await verifyHome(before, epoch: epoch)
-                guard read.trialState == .ended, read.trialStartedAtMs == before.trialStartedAtMs else {
-                    errorMessage = "未能确认试用已结束，请重新核对。"
-                    return
-                }
-                notice = "已结束常驻试用，后续按需联网。流量保护不变。"
-            } catch {
-                await recoverPolicyWrite(error, epoch: epoch, list: false)
-            }
-        }
     }
 
     func acknowledgeQuota() async {

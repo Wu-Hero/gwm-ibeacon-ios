@@ -517,8 +517,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         )
         status.savedConfig = BoardConfig()
         status.effectiveConfig = BoardConfig()
-        status.trialState = .unverified
-        status.trialStartedAtMs = 0
+        status.networkMode = .resident
         status.pdpOnline = false
         status.flow = BoardFlowStatus(
             todayBytes: 100, windowBytes: 2_000,
@@ -1299,7 +1298,7 @@ final class BoardKeyTransactionTests: XCTestCase {
                 _ = sleeps.increment()
             }
         )
-        XCTAssertEqual(result, .confirmed(version: "1.2.3"))
+        XCTAssertEqual(result, .confirmed(version: "2.0.3"))
         XCTAssertEqual(reconnects.value, 1, "重启核对中断链后通过 reconnect 恢复")
         XCTAssertGreaterThan(sleeps.value, 0)
         let beginCount = link.commandCount("ota.begin")

@@ -363,7 +363,9 @@ struct BoardKeyCloudView: View {
                     Text(reason).font(.footnote).foregroundStyle(.secondary)
                 }
                 if let status = controller.status, status.cloudStateKnown, status.cloudProvisioned {
-                    BoardSummaryRow(title: "授权由车载板续期", value: status.tokenSummary)
+                    BoardSummaryRow(title: "板端授权", value: status.tokenSummary)
+                    Text("新版固件在每次蓝牙连接通过验证后分别检查登录授权和车控授权，临近到期时自动续期，无需打开 App。")
+                        .font(.footnote).foregroundStyle(.secondary)
                     Button("清除车辆凭据", role: .destructive) {
                         confirmation = controller.cloudConfirmation
                         showClearConfirm = confirmation != nil
@@ -376,35 +378,23 @@ struct BoardKeyCloudView: View {
     }
 }
 
-// MARK: - Network and one-time trial
+// MARK: - Network and data usage
 
 struct BoardKeyNetworkView: View {
     @State private var visit = UUID()
     let controller: BoardKeyController
-    @State private var showStart = false
-    @State private var showEnd = false
     @State private var showAck = false
-
-    private var trial: BoardTrialState? { controller.activeTrialState }
-
-    private var canStart: Bool {
-        controller.canEditBoard && trial == .unverified && controller.status?.flow?.tripped == false
-            && controller.status?.targetMatch == .match && controller.status?.cloudProvisioned == true
-            && controller.status?.controlReady == true && controller.sessionContext.target != nil
-            && controller.record?.pendingCloudOp == nil
-    }
-
-    private var network: String { controller.networkStatusSummary }
 
     var body: some View {
         List {
             Section("4G 网络") {
-                BoardSummaryRow(title: "当前状态", value: network)
+                if let mode = controller.networkModeSummary {
+                    BoardSummaryRow(title: "联网模式", value: mode)
+                }
+                BoardSummaryRow(title: "当前状态", value: controller.networkStatusSummary)
                 if controller.connected {
-                    if controller.activeOperation == .trial || controller.activeOperation == .ackQuota {
+                    if controller.activeOperation == .ackQuota {
                         ProgressView("正在核对板端结果…")
-                    } else if controller.networkPageCurrent {
-                        trialControls
                     }
                     Button("重新核对网络状态") {
                         let current = visit
@@ -425,54 +415,11 @@ struct BoardKeyNetworkView: View {
             visit = UUID()
         }
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("确认已核对运营商账单？", isPresented: $showStart, titleVisibility: .visible) {
-            Button("已核对，开始一次性试用") { Task { await controller.startTrial(confirmed: true) } }
-                .disabled(!canStart)
-        } message: {
-            Text("请确认本账期、已用量和剩余量。清空板端账本不会增加套餐余量。试用会消耗流量和电量，持续一个月，不自动续试。")
-        }
-        .confirmationDialog("提前结束常驻试用？", isPresented: $showEnd, titleVisibility: .visible) {
-            Button("结束试用", role: .destructive) { Task { await controller.endTrial() } }
-                .disabled(!controller.canEditBoard || trial != .active)
-        } message: {
-            Text("当前请求收尾后改为按需联网，不再续试。不会修改手机开关或清除流量记录，已触发的流量停用仍有效。")
-        }
         .confirmationDialog("已核对运营商实际余量？", isPresented: $showAck, titleVisibility: .visible) {
             Button("已核对，解除流量停用") { Task { await controller.acknowledgeQuota() } }
                 .disabled(!controller.canEditBoard || controller.status?.flow?.tripped != true)
         } message: {
             Text("请确认账期和剩余额度足够。解除后重新累计本轮用量，保留近 30 天记录，不增加运营商额度，不补发旧指令。")
-        }
-    }
-
-    @ViewBuilder
-    private var trialControls: some View {
-        switch trial {
-        case .unverified:
-            Text("尚未核对套餐，当前按需联网。请先确认运营商本账期、已用量和剩余量，再开始常驻试用。")
-            Button("核对并开始常驻试用") { showStart = true }
-                .disabled(!canStart)
-                .accessibilityIdentifier("boardkey.trial.start")
-            if !canStart && !controller.isUiBusy {
-                Text("请先核对车辆配置、设备和流量停用状态。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        case .active, .ended:
-            if let start = controller.status?.trialStartedAtMs {
-                BoardSummaryRow(title: "试用开始时间", value: BoardKeyCopy.dateText(start))
-            }
-            if trial == .active {
-                Text("常驻试用中 · 一个月后按需联网，不自动续试。余量不足、耗电异常或频繁掉线时可提前结束。")
-                    .font(.footnote)
-                Button("提前结束常驻试用", role: .destructive) { showEnd = true }
-                    .disabled(!controller.canEditBoard)
-                    .accessibilityIdentifier("boardkey.trial.end")
-            } else {
-                Text("常驻试用已结束，仅按需联网。")
-            }
-        case nil:
-            Text("常驻试用状态未知，待核对。不会自动重复申请。")
-                .foregroundStyle(.orange)
         }
     }
 
@@ -492,6 +439,8 @@ struct BoardKeyNetworkView: View {
                 }
                 BoardSummaryRow(title: "流量提醒 · \(usage(flow.softBytes))", value: flow.stateText)
                 if flow.tripped {
+                    Text("流量保护已暂停自动解闭锁，请立即确认车门。核对运营商余量后再解除。")
+                        .foregroundStyle(.red)
                     Button("解除流量停用") { showAck = true }
                         .disabled(!controller.canEditBoard)
                         .accessibilityIdentifier("boardkey.quota.ack")
