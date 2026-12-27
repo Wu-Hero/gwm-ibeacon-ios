@@ -414,7 +414,7 @@ public enum BoardDiagnosticExport {
             meta["statusReadAtMs"] = read
             if let captured = input.capturedAtMs { meta["statusAgeMs"] = max(0, captured - read) }
         }
-        if let boot = input.pagerBootId, BoardKeyAuth.isHex(boot, count: 16) { meta["bootId"] = boot.lowercased() }
+        if let boot = input.pagerBootId, BoardKeyAuth.isHex(boot, count: 16) { meta["sessionBoot"] = boot.lowercased() }
         if let seq = input.pagerOldestSeq { meta["oldestSeq"] = seq }
         if let seq = input.pagerSnapshotSeq { meta["snapshotSeq"] = seq }
         meta["completeCoverage"] = !input.pagerHasMore && !input.pagerGap && input.pagerBootId != nil

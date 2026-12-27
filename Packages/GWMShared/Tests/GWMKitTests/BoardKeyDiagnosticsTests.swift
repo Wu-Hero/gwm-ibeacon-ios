@@ -307,8 +307,12 @@ final class BoardKeyDiagnosticsTests: XCTestCase {
 
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         // Keys whitelist check at top level and nested levels.
-        let allowedTopKeys: Set<String> = ["schemaVersion", "appVersion", "status", "flowEstimate", "devices", "samples", "logs"]
+        let allowedTopKeys: Set<String> = ["schemaVersion", "appVersion", "exportInfo", "status", "flowEstimate", "devices", "samples", "logs"]
         XCTAssertTrue(Set(object.keys).isSubset(of: allowedTopKeys))
+        let exportInfo = try XCTUnwrap(object["exportInfo"] as? [String: Any])
+        XCTAssertEqual(exportInfo["completeCoverage"] as? Bool, false)
+        XCTAssertEqual(exportInfo["hasMore"] as? Bool, true)
+        XCTAssertEqual(exportInfo["gap"] as? Bool, false)
         XCTAssertEqual(object["appVersion"] as? String, "unknown")
 
         let statusObj = try XCTUnwrap(object["status"] as? [String: Any])
