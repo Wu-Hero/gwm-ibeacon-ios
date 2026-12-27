@@ -138,17 +138,17 @@ final class BoardManualExitTests: XCTestCase {
 
         let stop = stopRecord(kind: .ota, tx: "attempt-1", phase: .confirmed)
         let confirmed = BoardLocalAutoStopEvaluator.readback(
-            status: status(auto: false, rev: 3), record: stop, currentTarget: target()
+            status(auto: false, rev: 3), record: stop, currentTarget: target()
         )
         XCTAssertEqual(confirmed, .confirmed(deviceRevAfter: 3))
         XCTAssertEqual(BoardLocalAutoStopEvaluator.readback(
-            status: status(auto: true, rev: 2), record: stop, currentTarget: target()
+            status(auto: true, rev: 2), record: stop, currentTarget: target()
         ), .unchanged)
         if case .conflict = BoardLocalAutoStopEvaluator.readback(
-            status: status(auto: false, rev: 3), record: stop, currentTarget: nil
+            status(auto: false, rev: 3), record: stop, currentTarget: nil
         ) {} else { XCTFail("目标缺失不得确认关闭") }
         if case .conflict = BoardLocalAutoStopEvaluator.readback(
-            status: status(auto: false, rev: 4), record: stop, currentTarget: target()
+            status(auto: false, rev: 4), record: stop, currentTarget: target()
         ) {} else { XCTFail("关闭版本与回执不一致不得确认") }
     }
 
