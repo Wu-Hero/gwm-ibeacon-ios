@@ -33,7 +33,7 @@ final class BoardKeyController {
     enum Operation: Equatable, Sendable {
         case connect, bind, refresh
         case provision, clearCloud, ackQuota, cloudReconcile
-        case ota, otaVerify
+        case ota, otaVerify, manualExit, localStop
         case config, device, pair, reset, logs, curve
     }
 
@@ -233,6 +233,8 @@ final class BoardKeyController {
         guard connected, let s = status else { return "连接后可核对" }
         if !hasPolicyProtocol { return "当前固件不支持新版设置" }
         if s.flow?.tripped == true { return flowProtectionWarning ?? "流量保护已暂停自动解闭锁，请立即确认车门。" }
+        if localAutoStopConfirmed { return "本机自动权限已读回确认关闭；升级/重置核对仍待处理。" }
+        if localAutoStopPendingOrUncertain { return "本机自动权限关闭结果待核对；请确认车门，不会自动重发。" }
         if resetPendingVerification || record?.pendingOta != nil { return "维护结果待核对，请查看固件与重置。" }
         if record?.pendingCloudOp != nil { return "车辆写入待核对，请查看连接与车辆。" }
         if policyNeedsVerification { return "上次设置待核对，不会自动重发。" }

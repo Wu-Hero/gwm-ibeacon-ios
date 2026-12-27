@@ -160,6 +160,13 @@ struct BoardKeySettingsView: View {
             if let warning = controller.flowProtectionWarning {
                 Text(warning).foregroundStyle(.red)
             }
+            if controller.localAutoStopConfirmed {
+                Text("本机自动权限已读回确认关闭；升级/重置核对仍待处理，请勿依赖自动解闭锁。")
+                    .foregroundStyle(.orange)
+            } else if controller.localAutoStopPendingOrUncertain {
+                Text("本机自动权限关闭结果待核对；请确认车门，不会自动重发。")
+                    .foregroundStyle(.orange)
+            }
             if controller.connected {
                 Text("已连接 · \(controller.currentPhoneSummary)")
                 Text(controller.status?.cloudStateKnown == true ? controller.vehicleTargetSummary : "车辆待核对")

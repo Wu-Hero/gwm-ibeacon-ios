@@ -239,6 +239,9 @@ struct BoardKeyCloudView: View {
     @State private var showClearConfirm = false
     @State private var cloudEnd: BoardKeyController.CloudEnd?
     @State private var showCloudEnd = false
+    @State private var manualExitPrompt: BoardManualExitPrompt?
+    @State private var showManualExit = false
+    @State private var showStopLocal = false
 
     private var needsCheck: Bool {
         controller.policyNeedsVerification || controller.distancePendingActivation || controller.errorMessage != nil
@@ -251,6 +254,33 @@ struct BoardKeyCloudView: View {
         List {
             connectionSection
             if controller.connected && controller.hasPolicyProtocol && !controller.requiresRePairing {
+                if controller.canStopLocalAutomatic || controller.canPrepareManualExit ||
+                    controller.localAutoStopConfirmed || controller.localAutoStopPendingOrUncertain {
+                    Section("本机安全出口") {
+                        Text("仅处理本机本次待核对记录或只关闭当前手机自动权限；不改其他手机、车辆目标或绑定，不会重发。关闭不等于车门已锁，请人工确认车门。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        if controller.canStopLocalAutomatic {
+                            Button("仅关闭本机自动权限", role: .destructive) { showStopLocal = true }
+                        }
+                        if controller.localAutoStopConfirmed {
+                            Text("本机自动权限已读回确认关闭；升级/重置核对仍待处理。")
+                                .font(.footnote).foregroundStyle(.orange)
+                        } else if controller.localAutoStopPendingOrUncertain {
+                            Text("本机自动权限关闭结果待核对；不会自动重发。")
+                                .font(.footnote).foregroundStyle(.orange)
+                        }
+                        if controller.canPrepareManualExit {
+                            Button("仅结束本机核对（不写板、不重发）") {
+                                Task {
+                                    if let prompt = await controller.prepareManualExit() {
+                                        manualExitPrompt = prompt
+                                        showManualExit = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 vehicleSection
             }
         }
@@ -290,6 +320,24 @@ struct BoardKeyCloudView: View {
         } message: { _ in
             Text("清除后所有手机的自动解闭锁均关闭，手机配对和管理绑定会保留。")
         }
+        .confirmationDialog("仅结束本机核对？", isPresented: $showManualExit, titleVisibility: .visible, presenting: manualExitPrompt) { prompt in
+            Button("确认结束本机核对", role: .destructive) {
+                let pending = prompt
+                manualExitPrompt = nil
+                Task { _ = await controller.confirmManualExit(pending) }
+            }
+            Button("取消", role: .cancel) { manualExitPrompt = nil }
+        } message: { prompt in
+            Text(prompt.summary)
+        }
+        .confirmationDialog("仅关闭本机自动权限？", isPresented: $showStopLocal, titleVisibility: .visible) {
+            Button("确认关闭本机自动权限", role: .destructive) {
+                Task { await controller.stopLocalAutomatic() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只会向当前手机提交一次 autoEnabled=false，并读回确认；不改其他手机、车辆目标或绑定，不会重发。关闭不等于车门已锁，请人工确认车门。")
+        }
     }
 
     private var connectionSection: some View {
@@ -301,10 +349,34 @@ struct BoardKeyCloudView: View {
                 if !controller.resetPendingVerification {
                     Text(BoardKeyCopy.rePair).font(.footnote)
                 }
+                if controller.canStopLocalAutomatic {
+                    Button("仅关闭本机自动权限", role: .destructive) { showStopLocal = true }
+                }
+                if controller.localAutoStopConfirmed {
+                    Text("本机自动权限已读回确认关闭；车门实际状态未核实，请确认车门。")
+                        .font(.footnote).foregroundStyle(.orange)
+                } else if controller.localAutoStopPendingOrUncertain {
+                    Text("本机自动权限关闭结果待核对；不会自动重发。")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+                if controller.canPrepareManualExit {
+                    Button("仅结束本机核对（不写板、不重发）") {
+                        Task {
+                            if let prompt = await controller.prepareManualExit() {
+                                manualExitPrompt = prompt
+                                showManualExit = true
+                            }
+                        }
+                    }
+                }
             } else if !controller.connected {
                 Text(BoardKeyCopy.firstPairSteps).font(.footnote)
             } else if !controller.hasPolicyProtocol {
                 Text("当前固件不支持新版设置，请到「固件与重置」查看升级说明。")
+            }
+            if let readAt = controller.statusReadAtMs, controller.connected {
+                Text("状态读取于 \(BoardKeyCopy.dateText(readAt))")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             if controller.phase == .needsBinding {
                 Button(controller.record == nil ? "绑定管理" : "重新绑定并核验") {
@@ -392,6 +464,10 @@ struct BoardKeyNetworkView: View {
                     BoardSummaryRow(title: "联网模式", value: mode)
                 }
                 BoardSummaryRow(title: "当前状态", value: controller.networkStatusSummary)
+                if let readAt = controller.statusReadAtMs {
+                    Text("状态读取于 \(BoardKeyCopy.dateText(readAt))")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if controller.connected {
                     if controller.activeOperation == .ackQuota {
                         ProgressView("正在核对板端结果…")
@@ -682,6 +758,9 @@ struct BoardKeyUpgradeView: View {
     @State private var showFirmwarePicker = false
     @State private var resetConnection: UUID?
     @State private var firmwareFileError: String?
+    @State private var manualExitPrompt: BoardManualExitPrompt?
+    @State private var showManualExit = false
+    @State private var showStopLocal = false
 
     private struct FirmwareConfirmation {
         let connection: UUID
@@ -726,6 +805,33 @@ struct BoardKeyUpgradeView: View {
                         .accessibilityIdentifier("boardkey.factoryreset")
                 }
             }
+            if controller.canStopLocalAutomatic || controller.canPrepareManualExit ||
+                controller.localAutoStopConfirmed || controller.localAutoStopPendingOrUncertain {
+                Section("本机安全出口") {
+                    Text("仅处理本机本次待核对记录或只关闭当前手机自动权限；不会写入车辆配置、改绑或自动重发。关闭不等于车门已锁，请人工确认车门。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if controller.canStopLocalAutomatic {
+                        Button("仅关闭本机自动权限", role: .destructive) { showStopLocal = true }
+                    }
+                    if controller.localAutoStopConfirmed {
+                        Text("本机自动权限已读回确认关闭（升级/重置核对仍待处理）。")
+                            .font(.footnote).foregroundStyle(.orange)
+                    } else if controller.localAutoStopPendingOrUncertain {
+                        Text("本机自动权限关闭结果待核对；不会自动重发。")
+                            .font(.footnote).foregroundStyle(.orange)
+                    }
+                    if controller.canPrepareManualExit {
+                        Button("仅结束本机核对（不写板、不重发）") {
+                            Task {
+                                if let prompt = await controller.prepareManualExit() {
+                                    manualExitPrompt = prompt
+                                    showManualExit = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             BoardFeedback(controller: controller)
         }
         .navigationTitle("固件与重置")
@@ -764,6 +870,24 @@ struct BoardKeyUpgradeView: View {
             Button("取消", role: .cancel) {}
         } message: { _ in
             Text("\(BoardKeyCopy.eraseScope)同时删除临时安装核验信息。\n\(BoardKeyCopy.rePair)")
+        }
+        .confirmationDialog("仅结束本机核对？", isPresented: $showManualExit, titleVisibility: .visible, presenting: manualExitPrompt) { prompt in
+            Button("确认结束本机核对", role: .destructive) {
+                let pending = prompt
+                manualExitPrompt = nil
+                Task { _ = await controller.confirmManualExit(pending) }
+            }
+            Button("取消", role: .cancel) { manualExitPrompt = nil }
+        } message: { prompt in
+            Text(prompt.summary)
+        }
+        .confirmationDialog("仅关闭本机自动权限？", isPresented: $showStopLocal, titleVisibility: .visible) {
+            Button("确认关闭本机自动权限", role: .destructive) {
+                Task { await controller.stopLocalAutomatic() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只会向当前手机提交一次 autoEnabled=false，并读回确认；不改其他手机、车辆目标或绑定，不会重发。关闭不等于车门已锁，请人工确认车门。")
         }
     }
 

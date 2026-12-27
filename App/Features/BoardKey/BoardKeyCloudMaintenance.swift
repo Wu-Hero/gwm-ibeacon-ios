@@ -55,7 +55,7 @@ extension BoardKeyController {
         }
     }
 
-    private func makeReconnect(
+    func makeReconnect(
         service svc: BoardKeyService, adminKeyHex: String, flags: [BoardCancelBox], requireDisconnect: Bool = false
     ) -> @Sendable () async throws -> Void {
         let epoch = connectionEpoch
@@ -382,6 +382,8 @@ extension BoardKeyController {
     func reconcilePersistedMetadataIfNeeded(_ read: (status: BoardStatus, comparedTo: BoardCloudTargetIdentity?)) async {
         guard !isExitingFeature, let store, let service else { return }
         let epoch = connectionEpoch
+        await reconcilePendingLocalAutoStop(read.status, store: store)
+        guard epoch == connectionEpoch else { return }
         if resetPendingVerification {
             await reconcilePendingFactoryReset(read.status, store: store)
             guard epoch == connectionEpoch else { return }
@@ -527,6 +529,7 @@ extension BoardKeyController {
             next.resetGeneration = nil
             next.resetBootId = nil
             next.pendingResetBaseline = nil
+            next.localAutoStop = nil
             next.updatedAtMs = clock()
             if let saved = BoardHomeSnapshot(status: read, receivedAtMs: next.updatedAtMs) {
                 next.boardId = read.boardId ?? next.boardId
@@ -569,14 +572,19 @@ extension BoardKeyController {
         pending.pendingFactoryReset = true
         pending.resetGeneration = generation
         pending.resetBootId = boot
+        let resetRecordVersion = clock()
         pending.pendingResetBaseline = BoardPendingResetBaseline(
             boardId: boardId, bootId: boot, initGeneration: generation,
             cloudRev: cloudRev, cloudProvisioned: s.cloudProvisioned, lastCommit: s.lastCommit,
             configRev: configRev, effectiveRev: effectiveRev,
             savedConfig: savedConfig, effectiveConfig: effectiveConfig,
-            phoneId: device.id, autoEnabled: device.autoEnabled
+            phoneId: device.id, autoEnabled: device.autoEnabled,
+            phoneEnabled: device.enabled, phoneDeviceRev: device.deviceRev,
+            targetDigest: sessionContext.target?.digest,
+            recordUpdatedAtMs: resetRecordVersion, operationId: UUID().uuidString
         )
-        pending.updatedAtMs = clock()
+        pending.updatedAtMs = resetRecordVersion
+        pending.localAutoStop = nil
         do {
             try store.replace(record, with: pending)
             record = pending
@@ -599,6 +607,7 @@ extension BoardKeyController {
                 pending.resetBootId = nil
                 pending.resetGeneration = nil
                 pending.pendingResetBaseline = nil
+                pending.localAutoStop = nil
                 do {
                     try store.replace(record, with: pending)
                     record = pending
@@ -699,6 +708,7 @@ extension BoardKeyController {
                 throw BoardKeyError(code: .cancelled, message: "升级记录已变化，未解除另一笔升级冻结。")
             }
             current.pendingOta = nil
+            current.localAutoStop = nil
             cleared = current
         }
         guard let cleared else { throw BoardKeyError(code: .storage) }
@@ -744,6 +754,22 @@ extension BoardKeyController {
             errorMessage = "无法获取设备或开机信息，请重新连接后再升级。"
             return
         }
+        let before = status
+        let ordinary = before?.caps == 3
+        let baselinePhone = before?.currentDevice
+        let baselineTarget = sessionContext.target
+        let recordVersion = record?.updatedAtMs
+        if ordinary {
+            guard let before, before.initialized, before.storageState == .ok, before.maintenance == .normal,
+                  before.cloudStateKnown, let device = before.currentDevice, device.permissionsKnown,
+                  device.id == before.slotDeviceId, device.enabled, device.deviceRev > 0,
+                  before.cloudRev != nil, before.configRev != nil, before.effectiveRev != nil,
+                  before.savedConfig != nil, before.effectiveConfig != nil,
+                  let target = baselineTarget, !target.digest.isEmpty, recordVersion != nil else {
+                errorMessage = "缺少升级前完整基线（设备、权限版本或车辆目标），未开始上传。"
+                return
+            }
+        }
 
         let attemptID = UUID().uuidString
         let pending = BoardPendingOta(
@@ -751,7 +777,19 @@ extension BoardKeyController {
             beforeBuildId: status?.runningBuildId, targetBuildId: image.buildId,
             targetProject: image.project, targetVersion: image.version,
             otaEndSent: false, createdAtMs: clock(), firstInstall: status?.caps == 2,
-            previousGeneration: status?.initGeneration
+            previousGeneration: status?.initGeneration,
+            phoneId: ordinary ? baselinePhone?.id : nil,
+            cloudRev: ordinary ? before?.cloudRev : nil,
+            cloudProvisioned: ordinary ? before?.cloudProvisioned : nil,
+            configRev: ordinary ? before?.configRev : nil,
+            effectiveRev: ordinary ? before?.effectiveRev : nil,
+            savedConfig: ordinary ? before?.savedConfig : nil,
+            effectiveConfig: ordinary ? before?.effectiveConfig : nil,
+            phoneEnabled: ordinary ? baselinePhone?.enabled : nil,
+            phoneAutoEnabled: ordinary ? baselinePhone?.autoEnabled : nil,
+            phoneDeviceRev: ordinary ? baselinePhone?.deviceRev : nil,
+            targetDigest: ordinary ? baselineTarget?.digest : nil,
+            recordUpdatedAtMs: ordinary ? recordVersion : nil
         )
         do {
             try store.update { record in

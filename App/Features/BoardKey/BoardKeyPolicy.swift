@@ -130,6 +130,9 @@ extension BoardKeyController {
               let s = status, s.cloudRev != nil else { return false }
         // Revoking an existing permission must not require a live vehicle session.
         if phone.autoEnabled {
+            if record?.pendingFactoryReset == true || (record?.pendingOta != nil && record?.pendingOta?.firstInstall != true) {
+                return phone == currentPhone && canStopLocalAutomatic
+            }
             guard let pending = record?.pendingCloudOp else { return true }
             return pending.boardId == s.boardId && phone == currentPhone
                 && (pending.phoneId == nil || pending.phoneId == phone.id)
@@ -141,6 +144,11 @@ extension BoardKeyController {
 
     func setAutomatic(_ enabled: Bool) async {
         guard let phone = currentPhone else { return }
+        if !enabled, record?.pendingFactoryReset == true || (record?.pendingOta != nil && record?.pendingOta?.firstInstall != true) {
+            // P1-07: only the local off switch is allowed while ordinary OTA/reset evidence is pending.
+            await stopLocalAutomatic()
+            return
+        }
         await update(phone, autoEnabled: enabled, fromHome: true)
         if enabled, currentPhone?.autoEnabled == true {
             notice = "原地开启不会立即解锁：首次或重建基线请先走远再靠近。"

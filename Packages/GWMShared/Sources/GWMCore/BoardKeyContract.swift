@@ -412,6 +412,36 @@ public enum BoardLastAction: String, Sendable, Codable {
     }
 }
 
+/// Optional versioned board-local maintenance proof for safe manual exits.
+/// Missing or malformed evidence is treated as unknown and never guessed.
+public struct BoardMaintenanceEvidence: Equatable, Sendable {
+    public let version: Int
+    public let initComplete: Bool
+    public let storageOk: Bool
+    public let normal: Bool
+    public let uploadActive: Bool
+    public let rebootPending: Bool
+    public let resetPending: Bool
+    public let runningBuildValid: Bool
+    public let selectedMatchesRunning: Bool
+    public let runningBuildId: String?
+
+    public init(version: Int, initComplete: Bool, storageOk: Bool, normal: Bool,
+                uploadActive: Bool, rebootPending: Bool, resetPending: Bool,
+                runningBuildValid: Bool, selectedMatchesRunning: Bool, runningBuildId: String? = nil) {
+        self.version = version
+        self.initComplete = initComplete
+        self.storageOk = storageOk
+        self.normal = normal
+        self.uploadActive = uploadActive
+        self.rebootPending = rebootPending
+        self.resetPending = resetPending
+        self.runningBuildValid = runningBuildValid
+        self.selectedMatchesRunning = selectedMatchesRunning
+        self.runningBuildId = runningBuildId
+    }
+}
+
 public struct BoardStatus: Equatable, Sendable {
     public var firmwareVersion: String
     public var uptimeMs: Int64
@@ -454,6 +484,7 @@ public struct BoardStatus: Equatable, Sendable {
     public var pdpOnline: Bool?
     public var lastAction: BoardLastAction?
     public var cloudStateKnown: Bool
+    public var maintenanceEvidence: BoardMaintenanceEvidence?
 
     public init(
         firmwareVersion: String, uptimeMs: Int64, hidMode: Int, slotDeviceId: String?,
@@ -471,7 +502,8 @@ public struct BoardStatus: Equatable, Sendable {
         savedConfig: BoardConfig? = nil, effectiveConfig: BoardConfig? = nil, currentDevice: BoardBoundDevice? = nil,
         initGeneration: Int? = nil, initComplete: Bool? = nil, installProof: BoardInstallProof? = nil,
         networkMode: BoardNetworkMode? = nil, pdpOnline: Bool? = nil,
-        lastAction: BoardLastAction? = nil, cloudStateKnown: Bool = true
+        lastAction: BoardLastAction? = nil, cloudStateKnown: Bool = true,
+        maintenanceEvidence: BoardMaintenanceEvidence? = nil
     ) {
         self.firmwareVersion = firmwareVersion
         self.uptimeMs = uptimeMs
@@ -514,6 +546,7 @@ public struct BoardStatus: Equatable, Sendable {
         self.pdpOnline = pdpOnline
         self.lastAction = lastAction
         self.cloudStateKnown = cloudStateKnown
+        self.maintenanceEvidence = maintenanceEvidence
     }
 
     public var isModernBoard: Bool { caps == 2 || caps == 3 }
@@ -676,6 +709,27 @@ public enum BoardJSON {
         }()
         let maintenance = string(d["maintenance"]).flatMap(BoardMaintenance.init(rawValue:))
         let storageState = string(d["storageState"]).flatMap(BoardStorageState.init(rawValue:))
+        let evidence: BoardMaintenanceEvidence? = {
+            guard supportsDistances, let e = dict(d["maintenanceEvidence"]),
+                  let version = revision(e["version"]), version >= 1,
+                  let initComplete = strictBool(e["initComplete"]),
+                  let storageOk = strictBool(e["storageOk"]),
+                  let normal = strictBool(e["normal"]),
+                  let uploadActive = strictBool(e["uploadActive"]),
+                  let rebootPending = strictBool(e["rebootPending"]),
+                  let resetPending = strictBool(e["resetPending"]),
+                  let runningBuildValid = strictBool(e["runningBuildValid"]),
+                  let selectedMatchesRunning = strictBool(e["selectedMatchesRunning"]) else { return nil }
+            let build: String?
+            if let raw = e["runningBuildId"], !(raw is NSNull) {
+                guard let normalized = normalizedBuildId(raw) else { return nil }
+                build = normalized
+            } else { build = nil }
+            return BoardMaintenanceEvidence(version: version, initComplete: initComplete, storageOk: storageOk,
+                normal: normal, uploadActive: uploadActive, rebootPending: rebootPending,
+                resetPending: resetPending, runningBuildValid: runningBuildValid,
+                selectedMatchesRunning: selectedMatchesRunning, runningBuildId: build)
+        }()
         return BoardStatus(
             firmwareVersion: string(d["fwVersion"]) ?? "未知",
             uptimeMs: int64(d["uptimeMs"]) ?? 0,
@@ -716,7 +770,8 @@ public enum BoardJSON {
             networkMode: supportsDistances ? string(d["networkMode"]).flatMap(BoardNetworkMode.init(rawValue:)) : nil,
             pdpOnline: supportsDistances ? strictBool(d["pdpOnline"]) : nil,
             lastAction: supportsDistances ? string(d["lastAction"]).flatMap(BoardLastAction.init(rawValue:)) : nil,
-            cloudStateKnown: strictBool(d["cloudProvisioned"]) != nil
+            cloudStateKnown: strictBool(d["cloudProvisioned"]) != nil,
+            maintenanceEvidence: evidence
         )
     }
 

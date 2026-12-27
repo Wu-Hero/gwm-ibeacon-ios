@@ -80,6 +80,8 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
     public var resetBootId: String?
     public var pendingResetBaseline: BoardPendingResetBaseline?
     public var pendingInstallAck: BoardInstallAck?
+    public var localAutoStop: BoardLocalAutoStopRecord? = nil
+    public var lastManualExit: BoardManualExitRecord? = nil
 
     public init(
         adminKeyHex: String, peripheralId: String? = nil, label: String = "车载蓝牙钥匙",
@@ -100,7 +102,7 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         case adminKeyHex, peripheralId, label, updatedAtMs, boardId
         case pendingCloudOp, pendingOta, pendingFactoryReset, pendingPolicy
         case stagedAdminKeyHex, phoneId, snapshot, resetGeneration, resetBootId, pendingInstallAck
-        case pendingResetBaseline
+        case pendingResetBaseline, localAutoStop, lastManualExit
     }
 
     private struct PolicyHeader: Decodable { let scope: String }
@@ -126,6 +128,8 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         resetBootId = try container.decodeIfPresent(String.self, forKey: .resetBootId)
         pendingResetBaseline = try container.decodeIfPresent(BoardPendingResetBaseline.self, forKey: .pendingResetBaseline)
         pendingInstallAck = try container.decodeIfPresent(BoardInstallAck.self, forKey: .pendingInstallAck)
+        localAutoStop = try container.decodeIfPresent(BoardLocalAutoStopRecord.self, forKey: .localAutoStop)
+        lastManualExit = try container.decodeIfPresent(BoardManualExitRecord.self, forKey: .lastManualExit)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -146,6 +150,8 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         try container.encodeIfPresent(resetBootId, forKey: .resetBootId)
         try container.encodeIfPresent(pendingResetBaseline, forKey: .pendingResetBaseline)
         try container.encodeIfPresent(pendingInstallAck, forKey: .pendingInstallAck)
+        try container.encodeIfPresent(localAutoStop, forKey: .localAutoStop)
+        try container.encodeIfPresent(lastManualExit, forKey: .lastManualExit)
     }
 }
 
