@@ -3,6 +3,7 @@ import Foundation
 import GWMCore
 import GWMKit
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 private struct BoardFeedback: View {
@@ -751,6 +752,40 @@ struct BoardKeyRssiCurveView: View {
 
 // MARK: - 5. Upgrade & maintenance
 
+/// UIKit copy-mode document picker. SwiftUI's `fileImporter` opens the picker in place
+/// (`asCopy == false`), where a self-signed install cannot select any file; copy mode works.
+private struct FirmwareDocumentPicker: UIViewControllerRepresentable {
+    let onFinish: @MainActor (Result<[URL], Error>) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let onFinish: @MainActor (Result<[URL], Error>) -> Void
+
+        init(onFinish: @escaping @MainActor (Result<[URL], Error>) -> Void) {
+            self.onFinish = onFinish
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onFinish(.success(urls))
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onFinish(.failure(CocoaError(.userCancelled)))
+        }
+    }
+}
+
 struct BoardKeyUpgradeView: View {
     let controller: BoardKeyController
 
@@ -836,8 +871,8 @@ struct BoardKeyUpgradeView: View {
         }
         .navigationTitle("固件与重置")
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(isPresented: $showFirmwarePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
-            handleFirmwarePick(result)
+        .sheet(isPresented: $showFirmwarePicker) {
+            FirmwareDocumentPicker { handleFirmwarePick($0) }
         }
         .alert(firstInstall ? "确认已隔离并允许首次清空？" : "开始蓝牙升级？", isPresented: Binding(
             get: { firmwareConfirmation != nil }, set: { if !$0 { firmwareConfirmation = nil } }
@@ -951,6 +986,7 @@ struct BoardKeyUpgradeView: View {
     }
 
     private func handleFirmwarePick(_ result: Result<[URL], Error>) {
+        showFirmwarePicker = false
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
