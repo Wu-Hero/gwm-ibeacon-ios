@@ -4,11 +4,12 @@ import SwiftUI
 import UIKit
 
 enum BoardKeyCopy {
-    static let firstPairSteps = "短按车载板 BOOT，在 120 秒内到系统蓝牙配对 GWM-Key C3，再回到这里连接并绑定管理。"
-    static let rePair = "请核对同一块实物。必要时先在系统蓝牙中忽略旧设备，再短按 BOOT 重新配对，回到「连接与车辆」连接并重新绑定管理。核验前保留本机旧记录，不要重复上传或重置。"
-    static let resetPending = "出厂重置待核验：不会自动再次发送重置。请连接原板核对；若板端已重启或原管理密钥失效，请短按 BOOT 重新配对并绑定管理。"
-    static let handover = "交接暂停自动动作，原手机会让出连接。请在 120 秒内用新手机到系统蓝牙配对 GWM-Key C3。成功后新手机让位，原管理员有最多 30 秒优先回连核对。新手机默认关闭自动解闭锁，需另行授权。退出前请核对实际车门状态。"
-    static let eraseScope = "清除板端车辆凭据和暂存、管理密钥、手机名单和蓝牙配对、流量账本和停用记录、历史升级记录、旧设置、日志及备份。保留板子身份、固件和启动信息，不清除 App 账号，不重置运营商账单。自动解闭锁默认关闭，两个距离恢复标准。"
+    static let firstPairSteps = "已在系统蓝牙配对的手机可直接连接。首次配对时短按车载板 BOOT，在 120 秒内到系统蓝牙配对 GWM-Key C3，再回来连接。"
+    static let rePair = "请连接原板核对。仅在系统配对失效时，短按 BOOT 重新配对。核对前保留本机记录，不要重复上传或重置。"
+    static let resetPending = "出厂重置待核对：请连接原板核对；如果系统配对已失效，请短按 BOOT 重新配对。不会自动再次重置。"
+    static let handover = "添加期间暂停自动动作，原手机会让出连接。请在 120 秒内用新手机到系统蓝牙配对 GWM-Key C3，再用原手机回连核对。新手机默认关闭自动解闭锁。请核对实际车门状态。"
+    static let bondedHandover = "添加期间暂停自动动作，原手机会让出连接。请在 120 秒内用新手机到系统蓝牙配对 GWM-Key C3。保存后约 5 秒新手机让位，从实际断开起原手机优先回连 30 秒。新手机默认关闭自动解闭锁。请核对实际车门状态。"
+    static let eraseScope = "清除板端车辆凭据和暂存、旧版管理数据、手机名单和蓝牙配对、流量账本和停用记录、历史升级记录、旧设置、日志及备份。保留板子身份、固件和启动信息，不清除 App 账号，不重置运营商账单。自动解闭锁默认关闭，两个距离恢复标准。"
     static let migrationGuide = "首次换代会一次性清空板端业务数据。必须先隔离真实车控，升级、回滚和重新核验期间保持隔离。"
     static let distanceRule = "闭锁距离可与解锁距离相同，但不能更近。调远时先调闭锁，调近时先调解锁。"
 
@@ -183,7 +184,7 @@ struct BoardKeySettingsView: View {
                 Text("正在保存并核对，请稍候…")
             } else if controller.pairWindowTrackingActive {
                 Text(controller.pairPendingReadback
-                    ? "配对窗口已关闭，待回连核对新增手机；请到手机管理查看并核对车门。"
+                    ? "添加结果待核对，请到手机管理核对名单及实际车门状态。"
                     : "交接待核对，请到手机管理查看并核对车门。")
             } else if let pairNote = controller.pairWindowNote {
                 Text(pairNote)

@@ -403,19 +403,20 @@ public enum BoardResetRecoveryOutcome: Equatable, Sendable {
 }
 
 public enum BoardResetReconciler {
-    /// Exits pending factory-reset verification only when the old admin key still authenticates
-    /// the same board and every reset-relevant field exactly matches the pre-request baseline.
+    /// A fresh read must identify the original board and phone and match the reset baseline.
     public static func evaluate(
         status: BoardStatus,
         baseline: BoardPendingResetBaseline?,
         expectedBoardId: String? = nil,
-        authenticatedWithStoredKey: Bool,
+        expectedPhoneId: String?,
         legacyBootId: String? = nil,
         legacyGeneration: Int? = nil,
         legacySnapshot: BoardHomeSnapshot? = nil
     ) -> BoardResetRecoveryOutcome {
-        guard authenticatedWithStoredKey else {
-            return .pendingVerification("未确认以原管理密钥完成认证，重置结果仍待核对；请重新连接核对，不会自动再次重置。")
+        guard let expectedPhoneId, !expectedPhoneId.isEmpty, status.slotDeviceId == expectedPhoneId,
+              let phone = status.currentDevice, phone.id == expectedPhoneId, phone.connected,
+              phone.enabled, !phone.blocked else {
+            return .pendingVerification("未能核对原手机身份，重置结果仍待核对，不会自动再次重置。")
         }
         guard status.caps == 3, status.initialized, status.storageState == .ok,
               status.maintenance == .normal, status.cloudStateKnown,
@@ -449,7 +450,7 @@ public enum BoardResetReconciler {
         } else {
             // Older builds persisted only identifiers plus a verified home snapshot. Same board,
             // boot and generation with storage ok/normal already rules out reset_begin, but require
-            // the snapshot to match as well instead of accepting the old key alone.
+            // the snapshot to match as well before concluding that the reset never started.
             guard let legacyBootId, !legacyBootId.isEmpty,
                   let legacyGeneration, legacyGeneration > 0,
                   let snapshot = legacySnapshot,
@@ -458,10 +459,10 @@ public enum BoardResetReconciler {
                   status.currentDevice?.id == snapshot.phoneId,
                   status.currentDevice?.autoEnabled == snapshot.autoEnabled,
                   status.savedConfig == snapshot.distances else {
-                return .pendingVerification("本机缺少重置前状态基线，无法确认重置未开始；请连接核对，若旧密钥失效请短按 BOOT 重新配对绑定，不会自动再次重置。")
+                return .pendingVerification("本机缺少重置前状态基线，无法确认重置未开始；请连接核对，如系统配对已失效请重新配对，不会自动再次重置。")
             }
         }
-        return .notStarted("未发现本次重置已开始：同一块板端仍以原管理密钥响应，启动标识、初始化代次和原车辆配置及权限均未变化，存储正常且无维护。不会自动再次重置；如需重置请重新确认。")
+        return .notStarted("未发现本次重置已开始：已核对原板和原手机，启动标识、初始化代次和原车辆配置及权限均未变化，存储正常且无维护。不会自动再次重置；如需重置请重新确认。")
     }
 }
 
@@ -508,7 +509,7 @@ public enum BoardOtaVerifier {
                   status.runningBuildId == metadata.targetBuildId,
                   status.installProof?.attemptId == metadata.attemptId,
                   status.installProof?.targetBuildId == metadata.targetBuildId else {
-                return .pendingVerification("首次换代待核对，请重新配对、绑定后确认本次安装。")
+                return .pendingVerification("首次换代待核对，请完成系统配对后连接原板确认本次安装。")
             }
             return .confirmed(version: status.firmwareVersion)
         }
@@ -1024,7 +1025,7 @@ public enum BoardManualExitEvaluator {
             return .blocked("缺少版本化板端维护证据（无上传/切换/重启/重置未决且原构建有效），保持隔离。")
         }
         let reconciler = BoardResetReconciler.evaluate(status: status, baseline: baseline,
-            expectedBoardId: baseline.boardId, authenticatedWithStoredKey: true,
+            expectedBoardId: baseline.boardId, expectedPhoneId: baseline.phoneId,
             legacyBootId: baseline.bootId, legacyGeneration: baseline.initGeneration, legacySnapshot: nil)
         if case .notStarted = reconciler {
             return .blocked("已有可确认的重置未开始证据，请使用正常核对流程，无需人工结束。")

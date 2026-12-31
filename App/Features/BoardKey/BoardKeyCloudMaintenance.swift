@@ -55,8 +55,18 @@ extension BoardKeyController {
         }
     }
 
+    private func identifyReconnect(_ svc: BoardKeyService, epoch: UUID, flags: [BoardCancelBox]) async throws {
+        guard epoch == connectionEpoch, !isExitingFeature, let saved = record,
+              !flags.contains(where: { $0.isCancelled }) else { throw BoardKeyError(code: .cancelled) }
+        let mode = try await svc.beginManagement(record: saved, reconnecting: true)
+        guard epoch == connectionEpoch, !isExitingFeature, !Task.isCancelled,
+              !flags.contains(where: { $0.isCancelled }) else { throw BoardKeyError(code: .cancelled) }
+        guard mode != .needsLegacyBinding else { throw BoardKeyError(code: .notBound) }
+        managementMode = mode
+    }
+
     func makeReconnect(
-        service svc: BoardKeyService, adminKeyHex: String, flags: [BoardCancelBox], requireDisconnect: Bool = false
+        service svc: BoardKeyService, flags: [BoardCancelBox], requireDisconnect: Bool = false
     ) -> @Sendable () async throws -> Void {
         let epoch = connectionEpoch
         return { [weak self] in
@@ -80,8 +90,8 @@ extension BoardKeyController {
                     await svc.close()
                     throw BoardKeyError(code: .cancelled)
                 }
-                try await svc.authenticate(adminKeyHex: adminKeyHex)
-                try await BoardKeyController.subscribeEventsWithRetry(svc)
+                guard let self else { throw BoardKeyError(code: .cancelled) }
+                try await self.identifyReconnect(svc, epoch: epoch, flags: flags)
             } catch {
                 await svc.close()
                 let text = (error as? BoardKeyError)?.message ?? error.localizedDescription
@@ -114,7 +124,7 @@ extension BoardKeyController {
     }
 
     private func makeCloudHooks(
-        service svc: BoardKeyService, adminKeyHex: String, store: BoardKeyStore,
+        service svc: BoardKeyService, store: BoardKeyStore,
         sessionGuard: @escaping @Sendable () async -> Bool, flags: [BoardCancelBox]
     ) -> BoardCloudHooks {
         let target = sessionContext.target
@@ -122,7 +132,7 @@ extension BoardKeyController {
         let epoch = connectionEpoch
         return BoardCloudHooks(
             sessionGuard: sessionGuard,
-            reconnect: makeReconnect(service: svc, adminKeyHex: adminKeyHex, flags: flags),
+            reconnect: makeReconnect(service: svc, flags: flags),
             currentTarget: { [weak self] in
                 await self?.currentTargetIdentityFresh()
             },
@@ -243,7 +253,7 @@ extension BoardKeyController {
         }
         guard canEditBoard, let snapshot = confirmed ?? cloudConfirmation, snapshot == cloudConfirmation,
               status?.storageState == .ok, status?.maintenance == .normal,
-              record?.pendingCloudOp == nil, let key = record?.adminKeyHex else {
+              record != nil, record?.pendingCloudOp == nil else {
             errorMessage = "车辆或连接状态已变化，或有写入结果待核对。请刷新后重新确认。"
             return
         }
@@ -256,7 +266,7 @@ extension BoardKeyController {
         let flags = [exitBox]
         let guardSession = makeSessionGuard(layout: layout, target: snapshot.target,
                                             expectedRevision: snapshot.sessionRevision, flags: flags)
-        let hooks = makeCloudHooks(service: service, adminKeyHex: key, store: store,
+        let hooks = makeCloudHooks(service: service, store: store,
                                    sessionGuard: guardSession, flags: flags)
         let baseline = cloudTargetBaseline()
         errorMessage = nil
@@ -304,7 +314,7 @@ extension BoardKeyController {
     func checkCloudEnd(confirming previous: CloudEnd? = nil) async -> CloudEnd? {
         guard let store, let saved = record, let op = saved.pendingCloudOp, op.commitSent,
               !op.batchId.isEmpty, saved.boardId == op.boardId, !requiresRePairing,
-              saved.pendingOta == nil, saved.pendingInstallAck == nil, saved.stagedAdminKeyHex == nil,
+              saved.pendingOta == nil, saved.pendingInstallAck == nil, canUseRecord(saved),
               !bindingSavePending, !policyNeedsVerification, unverifiedDeviceID == nil,
               !pairWindowTrackingActive, !Self.cloudWriters.contains(op.boardId),
               previous == nil || (previous?.epoch == connectionEpoch && previous?.op == op) else {
@@ -315,7 +325,7 @@ extension BoardKeyController {
         let epoch = connectionEpoch
         await perform(.cloudReconcile) { svc in
             if previous == nil {
-                let reconnect = makeReconnect(service: svc, adminKeyHex: saved.adminKeyHex, flags: [exitBox], requireDisconnect: true)
+                let reconnect = makeReconnect(service: svc, flags: [exitBox], requireDisconnect: true)
                 try await reconnect()
             }
             guard epoch == connectionEpoch, !isExitingFeature else { return }
@@ -368,8 +378,8 @@ extension BoardKeyController {
         _ metadata: BoardPendingCloudOp, service svc: BoardKeyService, store: BoardKeyStore,
         initialRead: (status: BoardStatus, comparedTo: BoardCloudTargetIdentity?)? = nil
     ) async {
-        guard let key = record?.adminKeyHex else { return }
-        let hooks = makeCloudHooks(service: svc, adminKeyHex: key, store: store,
+        guard record != nil else { return }
+        let hooks = makeCloudHooks(service: svc, store: store,
                                    sessionGuard: { true }, flags: [exitBox])
         let epoch = connectionEpoch
         var baseline = cloudTargetBaseline()
@@ -394,7 +404,7 @@ extension BoardKeyController {
             // before sending ota.end; never discard an attempt that advanced during this read.
             let s = read.status
             guard !bindingSavePending, var saved = record, saved.boardId == ota.boardId,
-                  saved.stagedAdminKeyHex == nil, s.boardId == ota.boardId, s.hasUpgradeBaseline,
+                  canUseRecord(saved), s.boardId == ota.boardId, s.hasUpgradeBaseline,
                   s.runningProject == ota.targetProject, s.runningBuildId == ota.beforeBuildId,
                   s.lastOta?.attemptId != ota.attemptId,
                   (ota.firstInstall == true && s.caps == 2) ||
@@ -429,15 +439,15 @@ extension BoardKeyController {
         }
     }
 
-    // MARK: Re-pairing and staged binding promotion
+    // Initialization evidence is shared; only a legacy handshake may promote a candidate.
 
-    func promoteCandidate(_ s: BoardStatus) throws {
-        guard let store, var next = record, let key = next.stagedAdminKeyHex,
+    func saveVerifiedBinding(_ s: BoardStatus, legacyKey: String?) throws {
+        guard let store, var next = record,
               let board = s.boardId, !board.isEmpty, s.bootId?.isEmpty == false,
               s.storageState == .ok, s.maintenance == .normal,
               s.caps == 2 || s.hasCompletePolicy,
               next.boardId == nil || next.boardId == board else {
-            throw BoardKeyError(code: .invalid, message: "设备身份或初始化待核对。已保留原记录和新管理密钥，请重新连接。")
+            throw BoardKeyError(code: .invalid, message: "设备身份或初始化待核对。已保留原记录，请重新连接。")
         }
         let firstInstall = next.pendingOta?.firstInstall == true
         let reset = next.pendingFactoryReset
@@ -470,10 +480,12 @@ extension BoardKeyController {
             next.pendingPolicy = nil
             next.pendingOta = nil
         }
-        next.adminKeyHex = key
-        next.stagedAdminKeyHex = nil
+        if let legacyKey {
+            next.adminKeyHex = legacyKey
+            next.stagedAdminKeyHex = nil
+        }
         next.boardId = board
-        next.peripheralId = currentPeripheralUUIDString()
+        if let peripheral = currentPeripheralUUIDString() { next.peripheralId = peripheral }
         next.updatedAtMs = clock()
         if next.pendingPolicy == nil {
             next.snapshot = BoardHomeSnapshot(status: s, receivedAtMs: next.updatedAtMs,
@@ -485,13 +497,13 @@ extension BoardKeyController {
         bindingSavePending = false
         if firstInstall {
             otaProgress.phase = .done(s.firmwareVersion)
-            otaNotice = "已核对首次换代并保存新绑定。"
+            otaNotice = "已核对首次换代并保存本机记录。"
         }
-        notice = reset ? "已核对出厂重置并保存新绑定。" : "已核对设备，新管理绑定已保存在本机。"
+        notice = reset ? "已核对出厂重置并保存本机记录。" : "已核对设备，已保存本机记录。"
     }
 
     private func finishInstallAck(_ s: BoardStatus, service: BoardKeyService, store: BoardKeyStore) async {
-        guard let ack = record?.pendingInstallAck, record?.stagedAdminKeyHex == nil,
+        guard let ack = record?.pendingInstallAck, canUseRecord(record),
               s.boardId == record?.boardId, s.initialized, s.initGeneration == ack.initGeneration,
               s.storageState == .ok, s.maintenance == .normal,
               s.installProof == nil || s.installProof?.attemptId == ack.attemptId else { return }
@@ -504,7 +516,7 @@ extension BoardKeyController {
             record = saved
             status?.installProof = nil
         } catch {
-            if epoch == connectionEpoch { notice = "新绑定已保存，安装确认回执待核对。下次连接仅重试确认。" }
+            if epoch == connectionEpoch { notice = "本机记录已保存，安装确认回执待核对。下次连接仅重试确认。" }
         }
     }
 
@@ -515,7 +527,7 @@ extension BoardKeyController {
         let outcome = BoardResetReconciler.evaluate(
             status: read, baseline: current.pendingResetBaseline,
             expectedBoardId: current.boardId,
-            authenticatedWithStoredKey: current.stagedAdminKeyHex == nil,
+            expectedPhoneId: current.phoneId ?? current.pendingResetBaseline?.phoneId ?? current.snapshot?.phoneId,
             legacyBootId: current.resetBootId,
             legacyGeneration: current.resetGeneration,
             legacySnapshot: current.snapshot
@@ -795,7 +807,8 @@ extension BoardKeyController {
             try store.update { record in
                 guard record.pendingOta == nil, !record.pendingFactoryReset, record.boardId == boardID,
                       record.pendingCloudOp == nil, record.pendingPolicy == nil, record.pendingInstallAck == nil,
-                      record.stagedAdminKeyHex == nil, record.adminKeyHex == self.record?.adminKeyHex else {
+                      record == self.record, self.canUseRecord(record),
+                      !ordinary || record.phoneId == baselinePhone?.id else {
                     throw BoardKeyError(code: .busy)
                 }
                 record.pendingOta = pending
@@ -808,7 +821,6 @@ extension BoardKeyController {
         let box = BoardCancelBox()
         otaCancelBox = box
         let flags = [box, exitBox]
-        let keyHex = record?.adminKeyHex ?? (try? store.load())?.adminKeyHex ?? ""
         activeOperation = .ota
         defer {
             if connectionEpoch == epoch, activeOperation == .ota { activeOperation = nil }
@@ -852,7 +864,7 @@ extension BoardKeyController {
                 return
             }
             if committed.firstInstall == true {
-                otaProgress.phase = .pendingVerification("首次换代待核对。请重新配对并绑定管理。")
+                otaProgress.phase = .pendingVerification("首次换代待核对。请完成系统配对后连接原板核对。")
                 otaNotice = BoardKeyCopy.rePair
                 await disconnect()
                 return
@@ -869,7 +881,7 @@ extension BoardKeyController {
                 ? "未收到完整确认，正在核对设备状态，不会重新上传。"
                 : nil
             await runOtaVerificationLoop(
-                service: service, metadata: committed, keyHex: keyHex, flags: flags
+                service: service, metadata: committed, flags: flags
             )
         } catch {
             // A thrown error is pre-commit or a definite refusal. Never clear an unrelated attempt.
@@ -919,7 +931,7 @@ extension BoardKeyController {
             return
         }
         if metadata.firstInstall == true {
-            otaNotice = "请重新配对并绑定，换代核对不会再次上传。"
+            otaNotice = "请完成系统配对后连接原板，换代核对不会再次上传。"
             return
         }
         let epoch = connectionEpoch
@@ -927,12 +939,12 @@ extension BoardKeyController {
         defer { if epoch == connectionEpoch { activeOperation = nil } }
         errorMessage = nil
         await runOtaVerificationLoop(
-            service: service, metadata: metadata, keyHex: saved.adminKeyHex, flags: [exitBox]
+            service: service, metadata: metadata, flags: [exitBox]
         )
     }
 
     private func runOtaVerificationLoop(
-        service svc: BoardKeyService, metadata: BoardPendingOta, keyHex: String, flags: [BoardCancelBox]
+        service svc: BoardKeyService, metadata: BoardPendingOta, flags: [BoardCancelBox]
     ) async {
         otaProgress.phase = .checking
         let epoch = connectionEpoch
@@ -940,7 +952,7 @@ extension BoardKeyController {
         let target = sessionContext.target
         let result = await svc.verifyOtaAfterRestart(
             metadata: metadata,
-            reconnect: makeReconnect(service: svc, adminKeyHex: keyHex, flags: flags),
+            reconnect: makeReconnect(service: svc, flags: flags),
             shouldContinue: {
                 for flag in flags where flag.isCancelled { return false }
                 return true
@@ -968,7 +980,7 @@ extension BoardKeyController {
             return
         }
         if metadata.firstInstall == true, case .confirmed = result {
-            otaProgress.phase = .pendingVerification("请重新配对并完成新管理绑定，核对本次安装。")
+            otaProgress.phase = .pendingVerification("请完成系统配对并连接原板，核对本次安装。")
             return
         }
         otaProgress.phase = BoardOtaVerifier.phase(for: result)

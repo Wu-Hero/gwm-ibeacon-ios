@@ -909,7 +909,7 @@ public struct BoardKeyError: Error, Equatable, Sendable, LocalizedError {
 
     public static func defaultMessage(_ code: BoardKeyErrorCode) -> String {
         switch code {
-        case .authRequired: return "管理鉴权未通过：请重新连接板子；如已重装 App，请在上电 5 分钟管理窗口内或按 BOOT 短按后的管理恢复窗口内重新绑定管理密钥。"
+        case .authRequired: return "管理会话未通过，请确认系统蓝牙配对仍有效并重新连接原板。"
         case .busy: return "板子正忙，请稍后再试。"
         case .invalid: return "请求参数无效。"
         case .notProvisioned: return "板子尚未写入云端凭据。"
@@ -920,7 +920,7 @@ public struct BoardKeyError: Error, Equatable, Sendable, LocalizedError {
         case .otaInProgress: return "固件更新进行中，请稍候。"
         case .otaBadImage: return "固件校验失败，板子保持原固件。"
         case .transport: return "与板子的蓝牙通信失败，请靠近后重试。"
-        case .notBound: return "尚未绑定这块板子。"
+        case .notBound: return "请重新连接原车载板，按提示核对旧版管理绑定。"
         case .cancelled: return "操作已取消。"
         case .timeout: return "等待板子响应超时。"
         }

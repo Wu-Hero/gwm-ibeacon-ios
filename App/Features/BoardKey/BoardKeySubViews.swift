@@ -66,7 +66,7 @@ struct BoardKeyPhonesView: View {
             Button("暂停自动动作并添加") { Task { await controller.addPhone() } }
                 .disabled(!canAdd)
         } message: {
-            Text(BoardKeyCopy.handover)
+            Text(controller.handoverText)
         }
         .confirmationDialog("停用此手机？", isPresented: Binding(
             get: { disableCandidate != nil }, set: { if !$0 { disableCandidate = nil } }
@@ -126,7 +126,7 @@ struct BoardKeyPhonesView: View {
             if let note = controller.pairWindowNote {
                 Text(note).font(.footnote).foregroundStyle(.orange)
             } else {
-                Text("无需先断开系统蓝牙。添加期间暂停自动动作，配对不等于授权，也不会替换管理密钥。")
+                Text("无需先断开系统蓝牙。添加期间暂停自动动作，新手机默认关闭自动解闭锁。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if let deadline = controller.pairExpiresAtMs {
@@ -139,21 +139,10 @@ struct BoardKeyPhonesView: View {
                 if controller.pairExpiresAtMs != nil {
                     Button("取消配对窗口") { Task { await controller.closePairWindow() } }
                         .disabled(!controller.canCancelPair)
-                    Button("核对配对结果") {
-                        Task {
-                            await controller.refresh()
-                            if controller.connected { await controller.loadPhones() }
-                        }
-                    }
-                    .disabled(controller.isUiBusy)
-                } else if controller.pairPendingReadback {
-                    Button("核对配对结果") {
-                        Task {
-                            await controller.refresh()
-                            if controller.connected { await controller.loadPhones() }
-                        }
-                    }
-                    .disabled(controller.isUiBusy)
+                }
+                if controller.pairWindowTrackingActive {
+                    Button("核对配对结果") { Task { await controller.loadPhones() } }
+                        .disabled(controller.isUiBusy)
                 } else {
                     Button("添加手机") { showAddConfirm = true }
                         .disabled(!canAdd)
@@ -162,19 +151,12 @@ struct BoardKeyPhonesView: View {
                 }
             } else if controller.pairWindowTrackingActive {
                 Text(controller.pairPendingReadback
-                    ? "配对窗口已关闭，待回连核对新增手机名单。"
+                    ? "添加结果待核对，请用原手机回连查看名单。"
                     : "新手机配对后用本机回连。无法回连时等待窗口超时，不要重复发起添加。")
                     .font(.footnote)
-                Button("管理员回连核对") {
-                    Task {
-                        await controller.connect()
-                        if controller.connected && controller.phonesVisible && !controller.pairWindowTrackingActive {
-                            await controller.loadPhones()
-                        }
-                    }
-                }
-                .disabled(controller.isUiBusy || controller.phase == .needsBinding)
-                .accessibilityIdentifier("boardkey.pair.reconnect")
+                Button("原手机回连核对") { Task { await controller.connect() } }
+                    .disabled(controller.isUiBusy || controller.phase == .needsBinding)
+                    .accessibilityIdentifier("boardkey.pair.reconnect")
             }
         }
     }
@@ -298,7 +280,7 @@ struct BoardKeyCloudView: View {
             }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("请确认刚刚短按 BOOT 的实物与系统配对的设备一致。将写入管理密钥。若换代或重置，只有核验同板初始化结果后才替换本机旧绑定。不能确认请取消。")
+            Text("旧版车载板需要写入管理密钥。请确认系统配对的实物；恢复旧板管理时需短按 BOOT 开启恢复窗口。不能确认请取消。")
         }
         .confirmationDialog("确认写入或更换车辆？", isPresented: $showProvisionConfirm, titleVisibility: .visible, presenting: confirmation) { snapshot in
             Button("确认写入") { Task { await controller.provisionCloud(confirmed: snapshot) } }
@@ -319,7 +301,7 @@ struct BoardKeyCloudView: View {
             Button("确认清除", role: .destructive) { Task { await controller.clearCloud(confirmed: snapshot) } }
                 .disabled(!controller.canClearCloud)
         } message: { _ in
-            Text("清除后所有手机的自动解闭锁均关闭，手机配对和管理绑定会保留。")
+            Text("清除后所有手机的自动解闭锁均关闭，系统配对和手机名单会保留。")
         }
         .confirmationDialog("仅结束本机核对？", isPresented: $showManualExit, titleVisibility: .visible, presenting: manualExitPrompt) { prompt in
             Button("确认结束本机核对", role: .destructive) {
@@ -390,7 +372,7 @@ struct BoardKeyCloudView: View {
                     .disabled(controller.isUiBusy)
                     .accessibilityIdentifier("boardkey.connect")
             } else if controller.bindingSavePending || controller.requiresRePairing || controller.record?.pendingInstallAck != nil {
-                Button(controller.resetPendingVerification ? "重新连接并核对重置" : "重新连接并核对绑定") {
+                Button(controller.resetPendingVerification ? "重新连接并核对重置" : "重新连接并核对记录") {
                     Task {
                         await controller.disconnect()
                         await controller.connect()
@@ -817,7 +799,7 @@ struct BoardKeyUpgradeView: View {
                     Text(controller.resetPendingVerification ? BoardKeyCopy.resetPending : BoardKeyCopy.rePair)
                 }
             } else if controller.record?.pendingInstallAck != nil {
-                Text("已保存新绑定，安装确认回执待核对。请到「连接与车辆」重新连接。")
+                Text("已保存本机记录，安装确认回执待核对。请到「连接与车辆」重新连接。")
             } else if !controller.connected {
                 Text("请先到「连接与车辆」连接原设备。核对结果不会重新上传。")
             } else if !controller.hasUpgradeProtocol {

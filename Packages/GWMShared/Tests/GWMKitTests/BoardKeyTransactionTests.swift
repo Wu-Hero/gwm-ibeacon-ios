@@ -556,7 +556,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         let baseline = resetBaseline(from: status)
 
         let outcome = BoardResetReconciler.evaluate(
-            status: status, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: true
+            status: status, baseline: baseline, expectedBoardId: boardId, expectedPhoneId: status.slotDeviceId
         )
         guard case .notStarted(let detail) = outcome else {
             return XCTFail("同板、认证通过且状态完全未变时应退出本次待核对，实际 \(outcome)")
@@ -569,20 +569,20 @@ final class BoardKeyTransactionTests: XCTestCase {
         var targetChanged = status
         targetChanged.targetMatch = .mismatch
         if case .notStarted = BoardResetReconciler.evaluate(
-            status: targetChanged, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: true
+            status: targetChanged, baseline: baseline, expectedBoardId: boardId, expectedPhoneId: status.slotDeviceId
         ) {} else {
             XCTFail("本地目标变化不应被当成重置已开始的证据")
         }
 
-        // Not using the stored admin key, missing baseline, or another board must remain pending.
+        // Missing original phone identity, missing baseline, or another board must remain pending.
         assertResetPending(BoardResetReconciler.evaluate(
-            status: status, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: false
-        ), "未确认原管理密钥认证必须保留待核对")
+            status: status, baseline: baseline, expectedBoardId: boardId, expectedPhoneId: nil
+        ), "未确认原手机身份必须保留待核对")
         assertResetPending(BoardResetReconciler.evaluate(
-            status: status, baseline: nil, expectedBoardId: boardId, authenticatedWithStoredKey: true
+            status: status, baseline: nil, expectedBoardId: boardId, expectedPhoneId: status.slotDeviceId
         ), "缺少重置前基线必须保留待核对")
         assertResetPending(BoardResetReconciler.evaluate(
-            status: status, baseline: baseline, expectedBoardId: "OTHER-BOARD", authenticatedWithStoredKey: true
+            status: status, baseline: baseline, expectedBoardId: "OTHER-BOARD", expectedPhoneId: status.slotDeviceId
         ), "预期板标识不一致必须保留待核对")
 
         let mutations: [(String, (inout BoardStatus) -> Void)] = [
@@ -615,7 +615,7 @@ final class BoardKeyTransactionTests: XCTestCase {
             var altered = status
             mutate(&altered)
             assertResetPending(BoardResetReconciler.evaluate(
-                status: altered, baseline: baseline, expectedBoardId: boardId, authenticatedWithStoredKey: true
+                status: altered, baseline: baseline, expectedBoardId: boardId, expectedPhoneId: status.slotDeviceId
             ), "\(name)时不得确认重置未开始")
         }
     }
@@ -627,7 +627,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         guard let snapshot else { return }
         let outcome = BoardResetReconciler.evaluate(
             status: status, baseline: nil, expectedBoardId: boardId,
-            authenticatedWithStoredKey: true,
+            expectedPhoneId: status.slotDeviceId,
             legacyBootId: status.bootId, legacyGeneration: status.initGeneration,
             legacySnapshot: snapshot
         )
@@ -636,19 +636,19 @@ final class BoardKeyTransactionTests: XCTestCase {
         }
         assertResetPending(BoardResetReconciler.evaluate(
             status: status, baseline: nil, expectedBoardId: boardId,
-            authenticatedWithStoredKey: true,
+            expectedPhoneId: status.slotDeviceId,
             legacyBootId: "boot-other", legacyGeneration: status.initGeneration,
             legacySnapshot: snapshot
         ), "旧版记录 bootId 不一致不得恢复")
         assertResetPending(BoardResetReconciler.evaluate(
             status: status, baseline: nil, expectedBoardId: boardId,
-            authenticatedWithStoredKey: true,
+            expectedPhoneId: status.slotDeviceId,
             legacyBootId: status.bootId, legacyGeneration: 9,
             legacySnapshot: snapshot
         ), "旧版记录初始化代次不一致不得恢复")
         assertResetPending(BoardResetReconciler.evaluate(
             status: status, baseline: nil, expectedBoardId: boardId,
-            authenticatedWithStoredKey: true,
+            expectedPhoneId: status.slotDeviceId,
             legacyBootId: status.bootId, legacyGeneration: status.initGeneration,
             legacySnapshot: nil
         ), "旧版记录缺少已核对快照时不得恢复")
@@ -661,7 +661,7 @@ final class BoardKeyTransactionTests: XCTestCase {
         )
         assertResetPending(BoardResetReconciler.evaluate(
             status: changed, baseline: nil, expectedBoardId: boardId,
-            authenticatedWithStoredKey: true,
+            expectedPhoneId: status.slotDeviceId,
             legacyBootId: status.bootId, legacyGeneration: status.initGeneration,
             legacySnapshot: snapshot
         ), "旧版记录手机权限快照不一致不得恢复")

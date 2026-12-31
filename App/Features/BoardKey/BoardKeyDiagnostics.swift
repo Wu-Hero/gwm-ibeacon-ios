@@ -60,7 +60,7 @@ extension BoardKeyController {
         lastRssiSampleAtPhoneMs = nil
         curveNotice = nil
         do {
-            try await BoardKeyController.subscribeEventsWithRetry(service)
+            try await service.subscribeEventsWithRetry()
             guard epoch == connectionEpoch, rssiCurveState == .waiting else { return }
             try await service.setProxTrace(perMs: 1000)
             guard epoch == connectionEpoch, rssiCurveState == .waiting else { return }

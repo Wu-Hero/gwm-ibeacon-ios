@@ -21,7 +21,7 @@ extension BoardKeyController {
         connected && !isUiBusy && !isExitingFeature && !bindingSavePending && activeOperation == nil
             && !policyNeedsVerification && !pairWindowTrackingActive
             && rec.pendingCloudOp == nil && rec.pendingPolicy == nil && rec.pendingInstallAck == nil
-            && rec.stagedAdminKeyHex == nil && pendingLocalTransaction != nil
+            && canUseRecord(rec) && pendingLocalTransaction != nil
             && s.storageState == .ok && s.maintenance == .normal && s.targetMatch == .match
     }
 
@@ -289,7 +289,7 @@ extension BoardKeyController {
             guard let disk = try? store.load(), disk == saved, record == saved else {
                 throw BoardKeyError(code: .busy, message: "本机记录已变化，请重新核对。")
             }
-            let reconnect = makeReconnect(service: service, adminKeyHex: saved.adminKeyHex,
+            let reconnect = makeReconnect(service: service,
                                           flags: [exitBox], requireDisconnect: true)
             try await reconnect()
             guard epoch == connectionEpoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }
@@ -338,7 +338,7 @@ extension BoardKeyController {
             guard let disk = try? store.load(), disk == saved, record == saved else {
                 throw BoardKeyError(code: .busy, message: "本机记录已变化，请重新核对。")
             }
-            let reconnect = makeReconnect(service: service, adminKeyHex: saved.adminKeyHex,
+            let reconnect = makeReconnect(service: service,
                                           flags: [exitBox], requireDisconnect: true)
             try await reconnect()
             guard epoch == connectionEpoch, !isExitingFeature else { throw BoardKeyError(code: .cancelled) }

@@ -11,7 +11,7 @@ extension BoardKeyController {
                           deviceId: String? = nil, revision: Int? = nil) throws -> BoardPendingPolicy {
         guard let store, let current = record, current.pendingPolicy == nil,
               !current.pendingFactoryReset, current.pendingOta == nil, current.pendingInstallAck == nil,
-              current.stagedAdminKeyHex == nil, current.boardId == before.boardId,
+              canUseRecord(current), current.boardId == before.boardId,
               current.phoneId == before.slotDeviceId, !bindingSavePending,
               before.storageState == .ok, before.maintenance == .normal,
               current.pendingCloudOp == nil || scope == .phone,

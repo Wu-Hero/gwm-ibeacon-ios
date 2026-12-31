@@ -55,6 +55,123 @@ final class BoardKeyControllerTests: XCTestCase {
 
     // MARK: Lifecycle & navigation
 
+    func testBondedFirstConnectReinstallAndStaleCandidateNeverWriteAKey() async throws {
+        let layout = try makeLayout(), link = SimulatedBoardLink()
+        let store = BoardKeyStore(layout: layout)
+        link.setReplyData("hello", ["managementMode": "bonded"])
+        let c = try makeController(layout: layout, link: link, preBindRecord: false)
+        await c.connect()
+        XCTAssertEqual(link.commandList(), ["hello", "status.get", "event.subscribe"])
+        XCTAssertTrue(c.connected)
+        let saved = try XCTUnwrap(try store.load())
+        XCTAssertNil(saved.adminKeyHex)
+        XCTAssertNil(saved.stagedAdminKeyHex)
+        XCTAssertEqual(saved.boardId, link.boardId)
+        XCTAssertEqual(saved.phoneId, "phone-aaaa1111")
+        XCTAssertTrue(c.handoverText.contains("5 秒"))
+        await c.disconnect()
+        try store.remove()
+        await c.connect()
+        XCTAssertTrue(c.connected)
+        await c.disconnect()
+        let old = String(repeating: "1", count: 64), candidate = String(repeating: "2", count: 64)
+        try store.update { $0.adminKeyHex = old; $0.stagedAdminKeyHex = candidate }
+        await c.connect()
+        XCTAssertTrue(c.canEditBoard)
+        XCTAssertEqual(try store.load()?.adminKeyHex, old)
+        XCTAssertEqual(try store.load()?.stagedAdminKeyHex, candidate)
+        XCTAssertEqual(link.commandCount("hello"), 3)
+        XCTAssertEqual(link.commandCount("auth"), 0)
+        XCTAssertTrue(link.adminKeyList().isEmpty)
+    }
+
+    func testBondedWrongBoardOrPhoneAndConcurrentFirstSavePreserveDisk() async throws {
+        let layout = try makeLayout(), link = SimulatedBoardLink()
+        let store = BoardKeyStore(layout: layout)
+        let other = BoardKeyRecord(updatedAtMs: 17, boardId: "other-board")
+        link.setReplyData("hello", ["managementMode": "bonded"])
+        let c = try makeController(layout: layout, link: link, preBindRecord: false)
+        link.setAfterStatus { try? store.save(other) }
+        await c.connect()
+        XCTAssertFalse(c.connected)
+        link.setAfterStatus(nil)
+        await c.connect()
+        XCTAssertFalse(c.connected)
+        XCTAssertEqual(try store.load(), other)
+        try store.update { $0.boardId = link.boardId; $0.phoneId = "other-phone" }
+        await c.connect()
+        XCTAssertFalse(c.connected)
+        XCTAssertEqual(try store.load()?.phoneId, "other-phone")
+        XCTAssertEqual(link.commandCount("event.subscribe"), 0)
+        XCTAssertTrue(link.adminKeyList().isEmpty)
+    }
+
+    func testBondedResetUsesNewGenerationOrUnchangedBaselineWithoutWritingAKey() async throws {
+        for mode in ["dropBeforeBoard", "dropReply"] {
+            let layout = try makeLayout(), link = SimulatedBoardLink()
+            link.setReplyData("hello", ["managementMode": "bonded"])
+            link.setFactoryResetMode(mode)
+            let c = try makeController(layout: layout, link: link, preBindRecord: false)
+            await c.connect()
+            let before = try XCTUnwrap(c.status?.initGeneration)
+            await c.factoryReset()
+            XCTAssertTrue(c.resetPendingVerification)
+            await c.connect()
+            XCTAssertTrue(c.connected)
+            XCTAssertFalse(c.resetPendingVerification)
+            XCTAssertEqual(c.status?.initGeneration, mode == "dropReply" ? before + 1 : before)
+            XCTAssertEqual(link.commandCount("factoryReset"), 1)
+            XCTAssertEqual(link.commandCount("auth"), 0)
+            XCTAssertTrue(link.adminKeyList().isEmpty)
+        }
+    }
+
+    func testBondedFirstInstallSavesProofBeforeAckWithoutManagementBinding() async throws {
+        let layout = try makeLayout(), link = SimulatedBoardLink()
+        link.setStatus("caps", 2)
+        link.setOtaEndMode("firstInstall")
+        let c = try makeController(layout: layout, link: link)
+        await c.connect()
+        XCTAssertNil(c.prepareFirmware(BoardFirmwareOta.validate(data: makeSyntheticFirmwareBin())))
+        await c.startFirmwareUpdate(confirmedFirstInstall: true)
+        link.setReplyData("hello", ["managementMode": "bonded"])
+        link.setCommandError("install.ack", code: "busy")
+        await c.connect()
+        let saved = try XCTUnwrap(try BoardKeyStore(layout: layout).load())
+        XCTAssertNil(saved.pendingOta)
+        XCTAssertNotNil(saved.pendingInstallAck)
+        XCTAssertEqual(link.commandCount("install.ack"), 1)
+        XCTAssertEqual(link.commandCount("auth"), 1)
+        XCTAssertTrue(link.adminKeyList().isEmpty)
+    }
+
+    func testBondedManualOtaExitRequiresDisconnectedReadAndRetainsUnprovenAttempt() async throws {
+        for disconnected in [false, true] {
+            let layout = try makeLayout(), link = SimulatedBoardLink()
+            link.setReplyData("hello", ["managementMode": "bonded"])
+            link.setProvisionedState(vin: sessionVin, account: sessionAccount, provisioned: true, cloudRev: 4)
+            let c = try makeController(layout: layout, link: link, preBindRecord: false)
+            await c.connect()
+            let pending = BoardPendingOta(
+                attemptId: UUID().uuidString, boardId: link.boardId, preBootId: "boot-1",
+                beforeBuildId: String(repeating: "a", count: 64), targetBuildId: String(repeating: "b", count: 64),
+                targetProject: "gwmkey_c3", targetVersion: "9.9.9", otaEndSent: true, createdAtMs: 1,
+                firstInstall: false, previousGeneration: 1
+            )
+            let store = BoardKeyStore(layout: layout)
+            try store.update { $0.pendingOta = pending }
+            c.record = try store.load()
+            link.setDisconnectConfirmed(disconnected)
+            XCTAssertTrue(c.canPrepareManualExit)
+            let before = link.commandList().count
+            let prompt = await c.prepareManualExit()
+            XCTAssertNil(prompt)
+            let sent = Array(link.commandList().dropFirst(before))
+            XCTAssertEqual(sent, disconnected ? ["hello", "status.get", "event.subscribe"] : [])
+            XCTAssertEqual(try store.load()?.pendingOta, pending)
+        }
+    }
+
     func testConnectBindAndRootNavigationLifecycle() async throws {
         let layout = try makeLayout()
         let link = SimulatedBoardLink()
@@ -704,11 +821,18 @@ final class BoardKeyControllerTests: XCTestCase {
     // MARK: Cloud transactions with fresh on-disk guard
 
     func testInterruptedCloudManualCloseRequiresFreshEvidenceAndNeverResends() async throws {
+        for bonded in [false, true] {
+            try await exerciseCloudManualClose(bonded: bonded)
+        }
+    }
+
+    private func exerciseCloudManualClose(bonded: Bool) async throws {
         for kind in [BoardCloudOperationKind.commit, .clear] {
             let layout = try makeLayout(), link = SimulatedBoardLink()
+            if bonded { link.setReplyData("hello", ["managementMode": "bonded"]) }
             link.setProvisionedState(vin: "OLD", account: "other", cloudRev: 4)
             link.updateCurrentDevice { $0["autoEnabled"] = true }
-            let first = try makeController(layout: layout, link: link)
+            let first = try makeController(layout: layout, link: link, preBindRecord: !bonded)
             await first.connect()
             let target = try XCTUnwrap(first.sessionContext.target)
             let board = try XCTUnwrap(first.status?.boardId)
@@ -730,7 +854,9 @@ final class BoardKeyControllerTests: XCTestCase {
             let prepared = await app.checkCloudEnd()
             let prompt = try XCTUnwrap(prepared)
             XCTAssertEqual(link.closeCount(), closes + 1)
-            XCTAssertEqual(link.commandList().filter { $0 == "auth" }.count, 3)
+            XCTAssertEqual(link.commandCount("auth"), bonded ? 0 : 3)
+            XCTAssertEqual(link.commandCount("hello"), 3)
+            XCTAssertTrue(link.adminKeyList().isEmpty)
             XCTAssertEqual(try store.load()?.pendingCloudOp, op, "取消确认不删记录")
             link.setStatus("cloudRev", 7)
             _ = await app.checkCloudEnd(confirming: prompt)
@@ -950,6 +1076,59 @@ final class BoardKeyControllerTests: XCTestCase {
                 XCTAssertFalse(link.commandList().contains { $0.hasPrefix("ota.") || $0 == "setAdminKey" })
                 XCTAssertTrue(link.otaFramesSnapshot().isEmpty)
             }
+        }
+    }
+
+    func testOrdinaryOtaReidentifiesBondedFirmwareAndLegacyRollback() async throws {
+        for rollback in [false, true] {
+            let layout = try makeLayout(), link = SimulatedBoardLink()
+            let c = try makeController(layout: layout, link: link)
+            await c.connect()
+            XCTAssertEqual(c.managementMode, .legacy)
+            let original = try XCTUnwrap(c.record?.adminKeyHex)
+            let bin = makeSyntheticFirmwareBin(size: 450, version: "2.0.6", buildByte: 0x42)
+            XCTAssertNil(c.prepareFirmware(BoardFirmwareOta.validate(data: bin)))
+            c.otaVerifyMaxAttempts = 4
+            c.otaVerifyIntervalNs = 1_000_000
+            link.setOtaEndMode(rollback ? "pendingVerify" : "confirmed")
+            link.setStatusFailures(1)
+            link.setReplyData("hello", ["managementMode": "bonded"])
+            if rollback {
+                // Return the new image's pending first boot once, then drop the link to the old image.
+                link.setAfterStatus {
+                    link.setAfterStatus(nil)
+                    link.setStatusFailures(1)
+                    link.setReplyData("hello", nil)
+                    link.updateStatus { fields in
+                        var last = fields["lastOta"] as? [String: Any] ?? [:]
+                        last["result"] = "rolledBack"
+                        fields["lastOta"] = last
+                        fields["bootId"] = "rollback-boot"
+                        fields["runningBuildId"] = String(repeating: "a", count: 64)
+                        fields["fwVersion"] = "2.0.3"
+                        fields["otaState"] = "VALID"
+                        fields["maintenance"] = "normal"
+                    }
+                }
+            }
+            await c.startFirmwareUpdate()
+            let commands = link.commandList()
+            let end = try XCTUnwrap(commands.firstIndex(of: "ota.end"))
+            var expected = ["status.get", "hello", "status.get", "event.subscribe"]
+            if rollback {
+                expected += ["status.get", "hello", "auth", "status.get", "event.subscribe"]
+                guard case .rolledBack = c.otaProgress.phase else { return XCTFail("缺少本次回滚核对结果") }
+            } else {
+                XCTAssertEqual(c.otaProgress.phase, .done("2.0.6"))
+            }
+            XCTAssertEqual(Array(commands.dropFirst(end + 1)), expected)
+            XCTAssertEqual(c.managementMode, rollback ? .legacy : .bonded)
+            XCTAssertEqual(link.commandCount("ota.begin"), 1)
+            XCTAssertEqual(link.commandCount("ota.end"), 1)
+            XCTAssertTrue(link.adminKeyList().isEmpty)
+            let saved = try XCTUnwrap(try BoardKeyStore(layout: layout).load())
+            XCTAssertNil(saved.pendingOta)
+            XCTAssertEqual(saved.adminKeyHex, original)
         }
     }
 
@@ -2214,6 +2393,56 @@ final class BoardKeyControllerTests: XCTestCase {
     }
 
     // MARK: P2-02 handover result reconciliation
+
+    func testBondedHandoverReconnectReadsOneFreshRosterWithoutResending() async throws {
+        let layout = try makeLayout(), link = SimulatedBoardLink()
+        link.setReplyData("hello", ["managementMode": "bonded"])
+        let c = try makeController(layout: layout, link: link, preBindRecord: false)
+        await c.connect()
+        await c.loadPhones()
+        await c.addPhone()
+        XCTAssertEqual(c.pairWindowNote, BoardKeyCopy.bondedHandover)
+        c.handleLinkDropped()
+        link.finishHandover(addDeviceId: "new-device", label: "新增手机")
+        let start = link.commandList().count
+        await c.connect()
+        XCTAssertEqual(Array(link.commandList().dropFirst(start)),
+                       ["hello", "status.get", "event.subscribe", "devices.list"])
+        XCTAssertEqual(c.pairWindowNote, "已配对“新增手机”，配对窗口已关闭。")
+        XCTAssertEqual(link.commandCount("pair.add"), 1)
+    }
+
+    func testBondedHandoverNeedsFreshStatusAndRosterNotCachedDevices() async throws {
+        let layout = try makeLayout(), link = SimulatedBoardLink()
+        link.setReplyData("hello", ["managementMode": "bonded"])
+        let c = try makeController(layout: layout, link: link, preBindRecord: false)
+        await c.connect()
+        await c.loadPhones()
+        await c.addPhone()
+        c.handleLinkDropped()
+        link.setStatus("pairRemainingMs", 0)
+        let start = link.commandList().count
+        await c.connect()
+        XCTAssertEqual(Array(link.commandList().dropFirst(start)), ["hello", "status.get"])
+        XCTAssertTrue(c.pairPendingReadback)
+        c.devices.append(BoardBoundDevice(id: "cached-only", label: "旧缓存"))
+        link.finishHandover(addDeviceId: "fresh-id", label: "本次新增")
+        link.setStatusFailures(1)
+        await c.loadPhones()
+        XCTAssertEqual(link.commandList().last, "status.get")
+        XCTAssertTrue(c.pairPendingReadback)
+        link.setCommandError("devices.list", code: "busy")
+        await c.loadPhones()
+        XCTAssertEqual(Array(link.commandList().suffix(3)), ["status.get", "event.subscribe", "devices.list"])
+        XCTAssertTrue(c.pairPendingReadback)
+        XCTAssertFalse(c.pairWindowNote?.contains("已配对") == true)
+        link.setCommandError("devices.list", code: nil)
+        await c.loadPhones()
+        XCTAssertEqual(Array(link.commandList().suffix(2)), ["status.get", "devices.list"])
+        XCTAssertEqual(link.commandCount("event.subscribe"), 2, "初次连接和维护结束各订阅一次")
+        XCTAssertEqual(c.pairWindowNote, "已配对“本次新增”，配对窗口已关闭。")
+        XCTAssertEqual(link.commandCount("pair.add"), 1)
+    }
 
     func testAddPhoneReportsAddedDeviceAfterReconnectRosterRead() async throws {
         let layout = try makeLayout()

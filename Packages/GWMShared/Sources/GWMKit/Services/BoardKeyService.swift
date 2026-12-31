@@ -63,7 +63,7 @@ public struct BoardPendingPolicy: Codable, Equatable, Sendable {
 }
 
 public struct BoardKeyRecord: Codable, Equatable, Sendable {
-    public var adminKeyHex: String
+    public var adminKeyHex: String?
     public var peripheralId: String?
     public var label: String
     public var updatedAtMs: Int64
@@ -84,7 +84,7 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
     public var lastManualExit: BoardManualExitRecord? = nil
 
     public init(
-        adminKeyHex: String, peripheralId: String? = nil, label: String = "车载蓝牙钥匙",
+        adminKeyHex: String? = nil, peripheralId: String? = nil, label: String = "车载蓝牙钥匙",
         updatedAtMs: Int64, boardId: String? = nil, pendingCloudOp: BoardPendingCloudOp? = nil,
         pendingOta: BoardPendingOta? = nil, pendingFactoryReset: Bool = false
     ) {
@@ -109,7 +109,7 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        adminKeyHex = try container.decode(String.self, forKey: .adminKeyHex)
+        adminKeyHex = try container.decodeIfPresent(String.self, forKey: .adminKeyHex)
         peripheralId = try container.decodeIfPresent(String.self, forKey: .peripheralId)
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? "车载蓝牙钥匙"
         updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
@@ -122,6 +122,10 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
         pendingOta = try container.decodeIfPresent(BoardPendingOta.self, forKey: .pendingOta)
         pendingFactoryReset = try container.decodeIfPresent(Bool.self, forKey: .pendingFactoryReset) ?? false
         stagedAdminKeyHex = try container.decodeIfPresent(String.self, forKey: .stagedAdminKeyHex)
+        guard adminKeyHex != nil || stagedAdminKeyHex != nil || boardId?.isEmpty == false else {
+            throw DecodingError.dataCorruptedError(forKey: .boardId, in: container,
+                debugDescription: "本机记录缺少车载板身份。")
+        }
         phoneId = try container.decodeIfPresent(String.self, forKey: .phoneId)
         snapshot = try container.decodeIfPresent(BoardHomeSnapshot.self, forKey: .snapshot)
         resetGeneration = try container.decodeIfPresent(Int.self, forKey: .resetGeneration)
@@ -134,7 +138,7 @@ public struct BoardKeyRecord: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(adminKeyHex, forKey: .adminKeyHex)
+        try container.encodeIfPresent(adminKeyHex, forKey: .adminKeyHex)
         try container.encodeIfPresent(peripheralId, forKey: .peripheralId)
         try container.encode(label, forKey: .label)
         try container.encode(updatedAtMs, forKey: .updatedAtMs)
@@ -173,7 +177,7 @@ public struct BoardKeyStore: Sendable {
     public func update(_ transform: (inout BoardKeyRecord) throws -> Void) throws {
         try db.transaction { files in
             guard var record = try files.load(BoardKeyRecord.self, from: Self.fileName) else {
-                throw BoardKeyError(code: .notBound, message: "本机板子绑定记录不存在，无法保存进度。")
+                throw BoardKeyError(code: .notBound, message: "本机车载板记录不存在，无法保存进度。")
             }
             try transform(&record)
             try files.save(record, to: Self.fileName)
@@ -261,8 +265,57 @@ public enum BoardOtaUploadResult: Equatable, Sendable {
 
 // MARK: - Service (JSON-RPC mapping of docs/gatt-contract.md v1)
 
+public enum BoardManagementMode: Sendable, Equatable {
+    case bonded, legacy, needsLegacyBinding
+}
+
+/// Shared by copies of a service. Reconnect uses the caller's first targeted status,
+/// not an extra status request or a cached snapshot from the previous link.
+private actor ManagementReadback {
+    private var mode: BoardManagementMode?
+    private var boardId: String?
+    private var phoneId: String?
+    // The controller subscribes after initial persistence. During pair maintenance
+    // the board only accepts status and cancellation, so defer to the next usable read.
+    private enum Subscription { case initial, pending, handled }
+    private var subscription: Subscription = .initial
+
+    func begin(_ mode: BoardManagementMode, record: BoardKeyRecord?, reconnecting: Bool) {
+        self.mode = mode
+        boardId = record?.boardId
+        let rePair = record?.pendingFactoryReset == true || record?.pendingOta?.firstInstall == true
+        phoneId = rePair ? nil : record?.phoneId
+        subscription = reconnecting ? .pending : .initial
+    }
+
+    func verify(_ status: BoardStatus) throws -> Bool {
+        guard let mode else { return false }
+        if mode == .bonded || subscription == .pending {
+            guard let id = status.boardId, !id.isEmpty, boardId == nil || id == boardId else {
+                throw BoardKeyError(code: .invalid, message: "连接的不是原车载板，已保留本机记录。")
+            }
+            if mode == .bonded || status.caps == 3 {
+                guard let phone = status.currentDevice, !phone.id.isEmpty, phone.id == status.slotDeviceId,
+                      phone.connected, phone.enabled, !phone.blocked,
+                      phoneId == nil || phone.id == phoneId else {
+                    throw BoardKeyError(code: .invalid, message: "未能核对当前手机，已保留本机记录。")
+                }
+                phoneId = phone.id
+            }
+            boardId = id
+        }
+        if status.caps == 3, status.maintenance == .pair, subscription != .handled {
+            subscription = .pending
+            return false
+        }
+        defer { subscription = .handled }
+        return subscription == .pending && status.caps == 3
+    }
+}
+
 public struct BoardKeyService: Sendable {
     public let link: any BoardConnection
+    private let readback = ManagementReadback()
     private let now: @Sendable () -> Int64
 
     public init(
@@ -283,16 +336,43 @@ public struct BoardKeyService: Sendable {
         _ = try await request("setAdminKey", ["key": keyHex])
     }
 
-    public func authenticate(adminKeyHex: String) async throws {
-        guard BoardKeyAuth.isHex(adminKeyHex, count: 64) else {
-            throw BoardKeyError(code: .invalid, message: "本地管理密钥记录损坏，请重新绑定板子。")
+    public func beginManagement(record: BoardKeyRecord?, reconnecting: Bool = false) async throws -> BoardManagementMode {
+        let data = try await request("hello")
+        guard let fields = BoardJSON.dict(data) else { throw BoardKeyError(code: .transport) }
+        let mode: BoardManagementMode
+        if fields.keys.contains("managementMode") {
+            guard fields["managementMode"] as? String == "bonded", !fields.keys.contains("nonce") else {
+                throw BoardKeyError(code: .transport, message: "无法识别车载板管理协议。")
+            }
+            mode = .bonded
+        } else {
+            guard let nonce = fields["nonce"] as? String, BoardKeyAuth.isHex(nonce, count: 32) else {
+                throw BoardKeyError(code: .transport, message: "旧板握手回复无效。")
+            }
+            guard let key = record?.stagedAdminKeyHex ?? record?.adminKeyHex, !key.isEmpty else {
+                return .needsLegacyBinding
+            }
+            guard let mac = BoardKeyAuth.authenticationMAC(adminKeyHex: key, nonceHex: nonce) else {
+                throw BoardKeyError(code: .invalid, message: "旧板管理密钥记录损坏，已保留本机记录。")
+            }
+            do {
+                _ = try await request("auth", ["mac": mac])
+            } catch let failure as BoardKeyError where failure.isBoardErrorReply &&
+                    (failure.code == .authRequired || failure.code == .notBound) {
+                return .needsLegacyBinding
+            }
+            mode = .legacy
         }
-        let helloData = try await request("hello")
-        let nonce = BoardJSON.string(helloData) ?? BoardJSON.string(BoardJSON.dict(helloData)?["nonce"])
-        guard let nonce, let mac = BoardKeyAuth.authenticationMAC(adminKeyHex: adminKeyHex, nonceHex: nonce) else {
-            throw BoardKeyError(code: .authRequired)
+        await readback.begin(mode, record: record, reconnecting: reconnecting)
+        return mode
+    }
+
+    public func subscribeEventsWithRetry() async throws {
+        do { try await subscribeEvents(true) }
+        catch {
+            try Task.checkCancellation()
+            try await subscribeEvents(true)
         }
-        _ = try await request("auth", ["mac": mac])
     }
 
     // MARK: Generic request (strict id/cmd/ok validation; never auto-retried)
@@ -324,6 +404,8 @@ public struct BoardKeyService: Sendable {
         guard let status = BoardJSON.status(data) else {
             throw BoardKeyError(code: .transport, message: "板端状态返回无法解析。")
         }
+        let subscribe = try await readback.verify(status)
+        if subscribe { try await subscribeEventsWithRetry() }
         return status
     }
 

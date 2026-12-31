@@ -638,11 +638,56 @@ final class BoardKeyTests: XCTestCase {
         }
     }
 
+    func testBondedHandshakeDoesNotUseKeysAndRechecksModeAfterRollback() async throws {
+        let link = SimulatedBoardLink()
+        let service = BoardKeyService(link: link)
+        let record = BoardKeyRecord(adminKeyHex: String(repeating: "1", count: 64), updatedAtMs: 1)
+        link.setReplyData("hello", ["managementMode": "bonded"])
+        let mode = try await service.beginManagement(record: record, reconnecting: true)
+        XCTAssertEqual(mode, .bonded)
+        _ = try await service.status()
+        XCTAssertEqual(link.commandList(), ["hello", "status.get", "event.subscribe"])
+        link.setReplyData("hello", ["nonce": String(repeating: "a", count: 32)])
+        let rollback = try await service.beginManagement(record: record, reconnecting: true)
+        XCTAssertEqual(rollback, .legacy)
+        _ = try await service.status()
+        XCTAssertEqual(Array(link.commandList().suffix(4)), ["hello", "auth", "status.get", "event.subscribe"])
+        XCTAssertTrue(link.adminKeyList().isEmpty)
+    }
+
+    func testInvalidHelloDoesNotFallBackToAuthenticationOrBinding() async throws {
+        let nonce = String(repeating: "a", count: 32)
+        let invalid: [[String: Any]] = [[:], ["nonce": "abc"], ["nonce": String(repeating: "g", count: 32)],
+            ["managementMode": "other"], ["managementMode": NSNull(), "nonce": nonce],
+            ["managementMode": "bonded", "nonce": nonce], ["managementMode": "bonded", "nonce": NSNull()]]
+        for fields in invalid {
+            let link = SimulatedBoardLink()
+            link.setReplyData("hello", fields)
+            let service = BoardKeyService(link: link)
+            do {
+                _ = try await service.beginManagement(record: nil)
+                XCTFail("Malformed hello must not select a mode")
+            } catch { XCTAssertEqual((error as? BoardKeyError)?.code, .transport) }
+            XCTAssertEqual(link.commandList(), ["hello"])
+        }
+    }
+
+    func testKeylessRecordRoundTrip() throws {
+        XCTAssertThrowsError(try JSONDecoder().decode(BoardKeyRecord.self, from: Data("{}".utf8)))
+        let record = BoardKeyRecord(updatedAtMs: 1, boardId: "board")
+        let data = try JSONEncoder().encode(record)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(fields["adminKeyHex"])
+        XCTAssertNil(fields["stagedAdminKeyHex"])
+        XCTAssertEqual(try JSONDecoder().decode(BoardKeyRecord.self, from: data), record)
+    }
+
     func testServiceAuthenticationHelloAuthAndErrorMapping() async throws {
         let link = SimulatedBoardLink()
         let service = BoardKeyService(link: link)
         let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-        try await service.authenticate(adminKeyHex: key)
+        let mode = try await service.beginManagement(record: BoardKeyRecord(adminKeyHex: key, updatedAtMs: 1))
+        XCTAssertEqual(mode, .legacy)
         let commands = link.commandList()
         XCTAssertEqual(commands, ["hello", "auth"])
         let mac = link.stringParam("auth", "mac")
